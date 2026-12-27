@@ -89,6 +89,8 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Compare direct and vector reads of one record | `python tools/bench.py --single` |
 | Compare 59 patterns of changed rows | `python tools/bench.py --sweep` |
 | Compare indexes, scans, lookups and range copies | `python tools/bench.py --index` |
+| Compare fresh writes, prepared pages and replacement | `python tools/bench.py --pages` |
+| Compare change packets with matching prepared controls | `python tools/bench.py --revisions` |
 | Check a saved application study | `python tools/pilot.py --verify docs/measurements/pilot-primary` |
 | Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
 | Create the Rust archives and source ZIP | `python tools/package.py` |

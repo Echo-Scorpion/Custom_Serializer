@@ -78,6 +78,9 @@ impl Study {
 
     pub(super) fn time(&self, count: usize, ownership: &str, op: &str, mut cases: Vec<Timed<'_>>) {
         let batch = match count {
+            _ if ownership == "revisions" && op.ends_with("_none") => 96,
+            _ if ownership == "revisions" && op.ends_with("_sparse") => 16,
+            _ if ownership == "revisions" && op.ends_with("_tenth") => 8,
             _ if ownership == "index" && matches!(op, "lookup" | "page" | "serialize_page") => 96,
             0..=1 => 96,
             2..=16 => 8,

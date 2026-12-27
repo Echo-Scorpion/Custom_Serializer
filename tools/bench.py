@@ -56,11 +56,22 @@ def page_cases():
                     yield "pages", n, f"{op}_{fraction}", codec
 
 
+def revision_cases():
+    for n in ("1", "200", "500", "4096"):
+        changes = ("none", "all") if n == "1" else ("none", "sparse", "tenth", "all")
+        for codec in ("json", "postcard", "general"):
+            for fraction in changes:
+                for op in ("fresh", "select"):
+                    yield "revisions", n, f"{op}_{fraction}", codec
+
+
 def fresh_page(operation):
     return operation.replace("select_", "fresh_").replace("replace_", "rebuild_")
 
 
 def calls(key):
+    if key[0] == "revisions" and key[1] != "1":
+        return {"none": 96, "sparse": 16, "tenth": 8, "all": 1}[key[2].split("_")[1]]
     if key[0] == "index" and key[2] in ("lookup", "page", "serialize_page"):
         return 96
     return CALLS_PER_SAMPLE.get(key[1], 1)
@@ -153,6 +164,8 @@ def load_samples(path):
         cases = index_cases()
     elif all(key[0] == "pages" for key in data):
         cases = page_cases()
+    elif all(key[0] == "revisions" for key in data):
+        cases = revision_cases()
     elif counts == {"1"}:
         cases = single_cases()
     elif sweep:
@@ -164,7 +177,7 @@ def load_samples(path):
     if set(data) != set(cases):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
-        if key[0] == "pages":
+        if key[0] in ("pages", "revisions"):
             fresh = fresh_page(key[2])
             if sizes[key] != sizes[(*key[:2], fresh, key[3])]:
                 raise ValueError("prepared page length differs from fresh output")
@@ -244,7 +257,7 @@ def summarize(path, *, seen=None):
         post = medians.get((*key[:3], "postcard"))
         post_gain = median(post[t] / medians[key][t] for t in trials) if post else None
         extra = {}
-        if key[0] == "pages":
+        if key[0] in ("pages", "revisions"):
             ref = (*key[:2], fresh_page(key[2]))
 
             def relative(times, codec, ref=ref, key=key):
@@ -283,6 +296,7 @@ def run(folder, runs, workload, offline):
         "--single": "serializer-single",
         "--index": "serializer-index",
         "--pages": "serializer-pages",
+        "--revisions": "serializer-pages",
     }.get(workload, "serializer-bench")
     cargo = [
         "cargo",
@@ -368,8 +382,8 @@ def compare(first, second):
         if codec in ("json", "postcard", "copy_frame", "clone_rows", "decoded"):
             continue
         group = model if model in ("update", "index") else "codec"
-        if model == "pages":
-            group = "pages_" + operation.split("_")[0]
+        if model in ("pages", "revisions"):
+            group = model + "_" + operation.split("_")[0]
         if operation.startswith(("direct_", "vector_")):
             group = operation.split("_")[0]
         pair = (left, right)
@@ -397,6 +411,8 @@ def print_comparison(first, second):
         "pages_select",
         "pages_rebuild",
         "pages_replace",
+        "revisions_fresh",
+        "revisions_select",
     ):
         for size in ("1", "16", "200", "500", "4096", "all"):
             if (group, size) in counts:
@@ -407,6 +423,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--revisions",
+        dest="workload",
+        action="store_const",
+        const="--revisions",
+        help="Write full and sparse change packets from ordinary and prepared records",
+    )
     workload.add_argument(
         "--pages",
         dest="workload",

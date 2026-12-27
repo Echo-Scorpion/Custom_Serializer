@@ -1,5 +1,6 @@
 //! Preparing, selecting and replacing rows with equally prepared controls.
 //! All frames are compared to the corresponding ordinary writer before timing.
+mod revisions;
 mod shared;
 
 use custom_serializer::{Compact, General, PreparedBatch};
@@ -93,6 +94,9 @@ impl Parts {
     }
     fn select(&self, positions: &[usize], out: &mut Vec<u8>) {
         out.clear();
+        self.append_selection(positions, out);
+    }
+    fn append_selection(&self, positions: &[usize], out: &mut Vec<u8>) {
         if self.json {
             out.push(b'[');
         } else {
@@ -282,9 +286,21 @@ fn exercise(study: &Study, n: usize) {
 
 fn main() {
     let raw = std::env::args().skip(1).any(|s| s == "--raw");
+    let changes = std::env::args().skip(1).any(|s| s == "--revisions");
     let study = Study::new(false, raw);
     for n in [1, 200, 500, 4096] {
-        exercise(&study, n);
+        if changes {
+            revisions::exercise(&study, n);
+        } else {
+            exercise(&study, n);
+        }
+    }
+}
+
+#[test]
+fn prepared_deltas_match_fresh_packets_and_advance_the_expected_rows() {
+    for n in [1, 200, 500] {
+        revisions::exercise(&shared::Study::new(true, false), n);
     }
 }
 

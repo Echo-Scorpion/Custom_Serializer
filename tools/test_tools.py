@@ -491,6 +491,36 @@ class Conformance(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_revision_evidence_requires_all_matching_delta_writers(self):
+        records = []
+        for key in bench.revision_cases():
+            model, count, op, codec = key
+            for i in range(51 if count == "4096" else 101):
+                ns = 200 if codec == "json" else 100
+                if op.startswith("select_"):
+                    ns //= 10
+                records.append(
+                    [1, model, count, op, codec, 200, bench.calls(key), i, ns]
+                )
+        rows = self.report(records)
+        self.assertEqual(len(rows), 84)
+        paired = bench.compare(rows, rows)
+        self.assertEqual(paired["revisions_select", "all"], (14, 0, 0, 0))
+        self.assertTrue(
+            all(
+                r["same_codec_x"] == 10
+                for r in rows
+                if r["operation"].startswith("select_")
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.report(records[:-1])
+        for r in records:
+            if r[3] == "select_sparse" and r[4] == "postcard":
+                r[5] += 1
+        with self.assertRaisesRegex(ValueError, "prepared"):
+            self.report(records)
+
     def test_prepared_and_fresh_pages_have_paired_controls_and_identical_lengths(self):
         rows = []
         for key in bench.page_cases():
