@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+import io
 import json
 import subprocess
 import tarfile
@@ -44,6 +45,20 @@ class PrivateCandidate(unittest.TestCase):
                 candidate.save(root / "unrelated.zip", dict(files, extra=b"no"))
 
 
+def repack(root, header, records):
+    # Both files contain identical observations with different gzip headers and
+    # CSV line endings. A compressed checksum alone cannot identify a repeat.
+    folders = [Path(root) / "first", Path(root) / "second"]
+    for i, folder in enumerate(folders):
+        folder.mkdir()
+        out = io.StringIO()
+        csv.writer(out, lineterminator=("\n", "\r\n")[i]).writerows([header, *records])
+        (folder / "samples.csv.gz").write_bytes(
+            gzip.compress(out.getvalue().encode("ascii"), mtime=i)
+        )
+    return folders
+
+
 class PilotEvidence(unittest.TestCase):
     def test_paired_gain_rejects_repeated_samples_or_a_different_machine(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -67,7 +82,7 @@ class PilotEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different"):
                 pilot_results.compare(root / "a", root / "b")
 
-    def test_same_state_results_require_every_route_and_consistent_stage_times(self):
+    def samples(self):
         cases = pilot_results.scenarios()
         self.assertIn((200, "known", 1), cases)
         self.assertIn((200, "discover", 8), cases)
@@ -98,6 +113,25 @@ class PilotEvidence(unittest.TestCase):
         rows.extend(
             (1, 0, "empty", 0, "pipe", i, 0, 0, 0, 2, 0, 0, 5) for i in range(3)
         )
+        return rows
+
+    def test_repacked_pilot_cannot_count_twice(self):
+        design = dict(runs=1, samples=3, native=False, fast=False)
+        rows = self.samples()
+        summary = pilot_results.summary_bytes(pilot_results.summarize(rows, **design))
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = repack(tmp, pilot_results.HEADER, rows)
+            for folder in pair:
+                digest = pilot_results.checksum(folder / "samples.csv.gz")
+                info = dict(design=design, sample_sha256=digest)
+                (folder / "study.json").write_text(json.dumps(info), encoding="ascii")
+                (folder / "summary.csv").write_bytes(summary)
+            with self.assertRaisesRegex(ValueError, "same samples"):
+                pilot_results.compare(*pair)
+
+    def test_same_state_results_require_every_route_and_consistent_stage_times(self):
+        rows = self.samples()
+        cases = pilot_results.scenarios()
         result = pilot_results.summarize(
             rows, runs=1, samples=3, native=False, fast=False
         )
@@ -208,6 +242,18 @@ class Evidence(unittest.TestCase):
             self.assertEqual(row["runs_ge10"], int(expected == 10))
             self.assertEqual(row["p95_ge10"], int(expected == 10))
 
+    def test_repacked_rust_study_cannot_count_twice(self):
+        records = list(self.samples())
+        header = "trial ownership rows operation codec bytes batch iteration ns".split()
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = repack(tmp, header, records)
+            summary = bench.csv_text(self.report(records)).encode("ascii")
+            for folder in pair:
+                (folder / "summary.csv").write_bytes(summary)
+            for other in pair:
+                with self.assertRaisesRegex(ValueError, "same samples"):
+                    bench.print_comparison(pair[0], other)
+
     def test_comparison_counts_only_paired_binary_operations(self):
         a = self.report(self.samples())
         b = [row.copy() for row in reversed(a)]
@@ -220,6 +266,10 @@ class Evidence(unittest.TestCase):
         self.assertEqual(counts["update", "200"], (18, 18, 18, 18))
         with self.assertRaises(ValueError):
             bench.compare(a, b[:-1])
+        b[0]["runs"] += 1
+        with self.assertRaises(ValueError):
+            bench.compare(a, b)
+        b[0]["runs"] -= 1
         b[0]["bytes"] += 1
         with self.assertRaises(ValueError):
             bench.compare(a, b)

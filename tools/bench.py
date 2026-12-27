@@ -14,6 +14,11 @@ from collections import defaultdict
 from fractions import Fraction
 from pathlib import Path
 
+if __package__:
+    from .evidence import record_run
+else:
+    from evidence import record_run
+
 ROOT = Path(__file__).resolve().parents[1]
 CALLS_PER_SAMPLE = {"1": 96, "16": 8}
 CODECS = ("json", "postcard", "general", "compact", "columnar", "fixed")
@@ -176,7 +181,7 @@ def load_samples(path):
     return data, sizes
 
 
-def summarize(path):
+def summarize(path, *, seen=None):
     data, sizes = load_samples(path)
     trials = set(next(iter(data.values())))
     if trials != set(range(1, len(trials) + 1)):
@@ -198,6 +203,10 @@ def summarize(path):
             values = sorted(samples)
             medians[key][trial] = values[len(values) // 2]
             highs[key][trial] = values[math.ceil(len(values) * 0.95) - 1]
+
+    if seen is not None:
+        for trial in trials:
+            record_run(seen, ((key, series[trial]) for key, series in data.items()))
 
     for key in data:
         batch = calls(key)
@@ -281,8 +290,10 @@ def csv_text(rows):
     return out.getvalue()
 
 
-def verified(folder):
-    rows = list(summarize(folder / "samples.csv.gz"))
+def verified(folder, *, seen=None):
+    rows = list(
+        summarize(folder / "samples.csv.gz", seen=set() if seen is None else seen)
+    )
     if csv_text(rows) != (folder / "summary.csv").read_text(encoding="ascii"):
         raise ValueError("summary disagrees with samples")
     return rows
@@ -303,6 +314,8 @@ def compare(first, second):
     for key, left in a.items():
         right = b[key]
         model, size, operation, codec = key
+        if left["runs"] != right["runs"]:
+            raise ValueError("different trial counts in the two studies")
         if left["bytes"] != right["bytes"]:
             raise ValueError("different payload sizes in the two studies")
         if codec in ("json", "postcard", "copy_frame", "clone_rows", "decoded"):
@@ -321,7 +334,8 @@ def compare(first, second):
 
 
 def print_comparison(first, second):
-    counts = compare(verified(first), verified(second))
+    seen = set()
+    counts = compare(verified(first, seen=seen), verified(second, seen=seen))
     print("group,rows,cases,both_medians_ge10,all_run_medians_ge10,all_run_p95_ge10")
     for group in ("codec", "update", "direct", "vector", "index"):
         for size in ("1", "16", "200", "4096", "all"):

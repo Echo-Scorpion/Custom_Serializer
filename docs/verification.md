@@ -41,7 +41,7 @@ The offline browser test exercises the layout switch, filters, page navigation, 
 
 ## Releasing
 
-The standard benchmark, change-budget sweep, single-record study, index study and inventory pilot each have a pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All five comparisons run against the files unpacked from the release candidate.
+The standard benchmark, change-budget sweep, single-record study, index study and inventory pilot each have a pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All five comparisons run against the files unpacked from the release candidate. Each comparison rejects identical process samples even if a copy has different gzip metadata, line endings, case order or run numbers. The check can detect reused samples. It cannot prove how measurements were collected.
 
 The timing tool keeps integer nanoseconds for each batch of calls. It compares the median and p95 as exact ratios before rounding for display. A regression test covers a 96-call sample where dividing the two durations by 96 before calculating the ratio would incorrectly classify an exact 10× as a miss.
 

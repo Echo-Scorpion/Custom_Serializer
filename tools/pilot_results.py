@@ -9,6 +9,11 @@ from collections import defaultdict
 from fractions import Fraction
 from statistics import median
 
+if __package__:
+    from .evidence import record_run
+else:
+    from evidence import record_run
+
 HEADER = "run rows task changed route sample bytes prepare_ns write_ns relay_ns read_ns html_ns total_ns".split()
 TASKS = ("open", "full", "known", "discover", "fresh")
 PIPE = (0, "empty", 0, "pipe")
@@ -53,7 +58,7 @@ def size_key(n, task, k, name):
     return n, k, binary, patch
 
 
-def summarize(rows, *, runs, samples, native, fast):
+def summarize(rows, *, runs, samples, native, fast, seen=None):
     if (
         type(runs) is not int
         or not 1 <= runs <= 20
@@ -108,6 +113,9 @@ def summarize(rows, *, runs, samples, native, fast):
         len(g) != samples for g in groups.values()
     ):
         raise ValueError("incomplete study")
+    if seen is not None:
+        for run in range(1, runs + 1):
+            record_run(seen, ((case, groups[run, *case].values()) for case in expected))
     stats = {}
     for key, group in groups.items():
         columns = tuple(zip(*group.values(), strict=True))
@@ -205,8 +213,9 @@ def compare(first, second):
         raise ValueError("same samples cannot count twice")
     if a != b:
         raise ValueError("different designs, clients or runtime versions")
-    left = verify(first)
-    right = verify(second)
+    seen = set()
+    left = verify(first, seen=seen)
+    right = verify(second, seen=seen)
     # Summaries are in canonical case order. Count just General with
     # its matched control, then report the separate strategy comparison.
     pairs = []
@@ -216,22 +225,24 @@ def compare(first, second):
         if x["route"] == "general":
             pairs.append((x, y))
     for label, key in [
-        ("Matched JSON", "median_ge10"),
-        ("Patch vs full JSON", "full_median_ge10"),
+        ("General vs matched JSON", "median_ge10"),
+        ("General delta vs full JSON", "full_median_ge10"),
     ]:
         eligible = [pair for pair in pairs if pair[0][key] != ""]
         hits = sum(all(row[key] for row in pair) for pair in eligible)
         print(f"{label} reached 10x in {hits}/{len(eligible)} cases in both studies")
 
 
-def verify(directory):
+def verify(directory, *, seen=None):
     info = metadata(directory)
     if checksum(directory / "samples.csv.gz") != info["sample_sha256"]:
         raise ValueError("inventory sample digest does not match")
     with gzip.open(
         directory / "samples.csv.gz", "rt", encoding="ascii", newline=""
     ) as f:
-        summary = summarize(read_rows(f), **info["design"])
+        summary = summarize(
+            read_rows(f), **info["design"], seen=set() if seen is None else seen
+        )
     if summary_bytes(summary) != (directory / "summary.csv").read_bytes():
         raise ValueError("summary does not match saved samples")
     n = len(summary) * info["design"]["runs"] * info["design"]["samples"]
