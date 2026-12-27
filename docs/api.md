@@ -172,12 +172,22 @@ let batch = General::prepare_with_limits(&lines, Limits::portable())?;
 let mut page = Vec::new();
 batch.copy_selected_into(&[2, 0], &mut page)?;
 assert_eq!(General::decode::<Line>(&page)?, [Line { key: 6 }, Line { key: 7 }]);
+let changed = General::prepare_with_limits(&[Line { key: 20 }], Limits::portable())?;
+let updated = batch.replaced(&[1], &changed)?;
+let selected = updated.select(&[1, 0])?;
+let mut packet = vec![0; selected.byte_len()];
+selected.write_exact(&mut packet)?;
+assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }]);
 # Ok::<(), custom_serializer::Error>(())
 ```
 
 `General::prepare` and `Compact::prepare` encode every input once. The returned [`PreparedBatch`] owns the entire frame plus four bytes per row for offsets, excluding spare allocation capacity. The frame must fit the byte and dimension limits. Offsets count against the row storage limit. Preparation costs at least one full encode and makes sense when multiple requests reuse the same source. Use `Template::try_prepare` with the `bindings` feature for dynamic General inputs.
 
 Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Changing the source requires a new batch. Check authorization on each request and change streams whenever order, membership or authority changes.
+
+When a destination needs an exact allocation, use `select(positions)` to check the order and calculate the result size. This borrows the source and positions without allocating. With the `delta` feature, call `selected.snapshot(stream, revision)?` before asking for `byte_len()` to include the envelope. `write_exact` fills a slice of exactly that length. A size error leaves that slice untouched.
+
+For a small change to a stable sequence, prepare just the replacement records and call `batch.replaced(&positions, &patch)`. Positions must increase strictly, with one per patch record. The layout, field descriptors, schema ID, version and limits must match. The operation copies the resulting body and offsets once, preserving both inputs. Budget memory for the old, patch and new batch at the same time. Rebuilding is usually simpler when most records change. The caller verifies keys and invalidates affected selections, aggregates and caches before publishing a new revision.
 
 ## Read large responses a row at a time
 

@@ -32,6 +32,42 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_replace_updates_only_sorted_positions_without_changing_existing_pages(
+        self,
+    ):
+        codec = NamedCodec(TEMPLATE, NAMES, backend="portable")
+        batch = codec.prepare(ROWS)
+        prior = batch.pages([2, 1, 0])
+        for mask in range(8):
+            positions = [i for i in range(3) if mask & (1 << i)]
+            expected = [ROWS[2 - i] if i in positions else ROWS[i] for i in range(3)]
+            patch = codec.prepare([expected[i] for i in positions])
+            next_batch = batch.replaced(positions, patch)
+            self.assertEqual(next_batch.select(range(3)), codec.encode(expected))
+            self.assertEqual(
+                next_batch.select(positions), patch.select(range(len(patch)))
+            )
+            self.assertEqual(prior.frame(0, 3), codec.encode(ROWS[::-1]))
+        patch = codec.prepare(ROWS[:2])
+        for invalid in [
+            (),
+            (1,),
+            (0, 0),
+            (2, 1),
+            (-1, 1),
+            (0, 3),
+            (False, 1),
+            (0, 1.0),
+        ]:
+            with self.assertRaises(ValueError):
+                batch.replaced(invalid, patch)
+        other = NamedCodec(encode(Schema(10, 2, SCHEMA.fields), []), NAMES).prepare(
+            ROWS
+        )
+        with self.assertRaises(ValueError):
+            batch.replaced(range(3), other)
+        self.assertEqual(batch.select(range(3)), codec.encode(ROWS))
+
     def test_integer_projection_refuses_loss_or_coercion_and_can_be_disabled(self):
         class Wrapper(int):
             pass

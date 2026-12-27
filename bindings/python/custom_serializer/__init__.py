@@ -502,6 +502,34 @@ class _PortableBatch:
     def select(self, positions):
         return self._copy(positions, b"")
 
+    def replaced(self, positions, patch):
+        offsets = self.offsets
+        changed = patch.offsets
+        size = len(self.frame) + len(patch.frame) - changed[0]
+        last = -1
+        for i in self.order(positions):
+            _require(i > last, "replacement position")
+            size -= offsets[i + 1] - offsets[i]
+            last = i
+        _require(size <= _LIMIT, "byte limit")
+        src = memoryview(self.frame)
+        updates = memoryview(patch.frame)
+        out = bytearray(src[: offsets[0]])
+        ends = array("I", [len(out)])
+        start = 0
+        for j, i in enumerate(positions):
+            delta = len(out) - offsets[start]
+            out.extend(src[offsets[start] : offsets[i]])
+            ends.extend(end + delta for end in offsets[start + 1 : i + 1])
+            out.extend(updates[changed[j] : changed[j + 1]])
+            ends.append(len(out))
+            start = i + 1
+        delta = len(out) - offsets[start]
+        out.extend(src[offsets[start] :])
+        ends.extend(end + delta for end in offsets[start + 1 :])
+        struct.pack_into("<I", out, 20, size - offsets[0])
+        return _PortableBatch(bytes(out), memoryview(ends.tobytes()).cast("I"))
+
     def snapshot(self, stream, revision, positions):
         return self._copy(positions, _SNAPSHOT.pack(b"CSS1", stream, revision))
 
@@ -547,7 +575,7 @@ class PreparedPages:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class PreparedBatch:
-    """Immutable General records. Rebuild after the source changes."""
+    """Immutable General records. Rebuild or replace rows after a change."""
 
     _schema: Schema
     _batch: _PortableBatch
@@ -576,6 +604,24 @@ class PreparedBatch:
             return self._batch.select(self._positions(positions))
         except (TypeError, OverflowError) as exc:
             raise ValueError("row position") from exc
+
+    def replaced(
+        self, positions: Sequence[int], patch: "PreparedBatch"
+    ) -> "PreparedBatch":
+        """Copy the batch, replacing strictly increasing positions from a matching patch."""
+        _require(
+            type(patch) is PreparedBatch
+            and self._schema == patch._schema
+            and type(self._batch) is type(patch._batch),
+            "replacement schema or backend",
+        )
+        indices = self._positions(positions)
+        _require(len(indices) == len(patch), "replacement count")
+        try:
+            batch = self._batch.replaced(indices, patch._batch)
+        except (TypeError, OverflowError) as exc:
+            raise ValueError("replacement position") from exc
+        return PreparedBatch(self._schema, batch)
 
     def pages(self, positions: Sequence[int]) -> PreparedPages:
         """Freeze an authorized selection once for repeated pages in this order."""
@@ -646,7 +692,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 3:
+                if getattr(native, "BACKEND_API", None) != 4:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,

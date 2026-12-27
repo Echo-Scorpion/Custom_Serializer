@@ -1,6 +1,6 @@
 use crate::{wire, Error, Limits, Record, Result, RowReader};
 mod index;
-pub use index::{PreparedBatch, RowIndex};
+pub use index::{PreparedBatch, RowIndex, RowSelection};
 
 /// A fallible, forward-only scan of one frame, created with [`crate::rows`].
 ///

@@ -25,6 +25,25 @@ GOOD = {
 
 
 class NativeCodecTests(unittest.TestCase):
+    def test_sparse_replacement_agrees_across_backends_and_fails_atomically(self):
+        native = NamedCodec(TEMPLATE, NAMES, backend="native")
+        portable = native.with_backend("portable")
+        initial = [GOOD, {**GOOD, "bytes": None}, {**GOOD, "bytes": b"test"}]
+        expected = [initial[2], initial[1], {**GOOD, "label": "", "bytes": b""}]
+        for codec, other in ((native, portable), (portable, native)):
+            batch = codec.prepare(initial)
+            patch = codec.prepare(expected[::2])
+            next_batch = batch.replaced((0, 2), patch)
+            self.assertEqual(
+                next_batch.snapshot(78, 5, range(3)), other.snapshot(78, 5, expected)
+            )
+            for invalid in [(0, 0), (2, 0), (0, 3), (True, 2), (0,), (0, 1, 2)]:
+                with self.assertRaises(ValueError):
+                    batch.replaced(invalid, patch)
+            with self.assertRaises(ValueError):
+                batch.replaced((0, 2), other.prepare(expected[::2]))
+            self.assertEqual(batch.select((2, 0)), portable.encode(initial[2::-2]))
+
     def test_prepared_copies_match_both_clients_and_preserve_the_original(self):
         native = NamedCodec(TEMPLATE, NAMES, backend="native")
         portable = native.with_backend("portable")

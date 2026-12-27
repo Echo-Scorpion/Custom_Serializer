@@ -125,11 +125,18 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
         Ok(out)
     }
 
+    /// Validate an ordered selection and determine its precise output size
+    /// before writing into a caller-owned slice. Repeated positions are valid.
+    pub fn select<'s>(&'s self, positions: &'s [usize]) -> Result<RowSelection<'s>> {
+        self.view().select(positions)
+    }
+
     /// Copy whole records in caller order, including repeats. Positions are
     /// zero-based. The caller decides which rows the recipient may see.
     /// Invalid positions or resource failures leave the destination empty.
     pub fn copy_selected_into(&self, positions: &[usize], out: &mut Vec<u8>) -> Result<()> {
-        self.view().copy(positions, &[], out)
+        out.clear();
+        self.select(positions)?.append(out)
     }
 
     /// Copy a selection as a complete snapshot. Assign a new stream
@@ -142,7 +149,10 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
         positions: &[usize],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.view().snapshot(stream, revision, positions, out)
+        out.clear();
+        self.select(positions)?
+            .snapshot(stream, revision)?
+            .append(out)
     }
 
     fn view(&self) -> FrameRows<'_> {
@@ -162,7 +172,7 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
 }
 
 /// An immutable, owned General or Compact frame with row offsets captured
-/// during encoding. Drop and rebuild it when the source changes. Use
+/// during encoding. Rebuild it or apply verified replacements on a source change. Use
 /// [`RowIndex`] instead when receiving an existing frame.
 pub struct PreparedBatch {
     frame: Vec<u8>,
@@ -184,6 +194,59 @@ impl PreparedBatch {
     /// The ordinary, complete frame. It contains *every* input record.
     pub fn as_bytes(&self) -> &[u8] {
         &self.frame
+    }
+
+    /// Create a new batch by replacing whole records at strictly increasing
+    /// positions. The patch must have the same schema, layout and limits.
+    ///
+    /// The caller verifies that positions still identify the same records.
+    /// This copies the final bytes and offsets, without decoding the cells.
+    /// Both inputs are unchanged even when the new frame exceeds its limit.
+    pub fn replaced(&self, positions: &[usize], patch: &Self) -> Result<Self> {
+        let base = self.view();
+        let changed = patch.view();
+        if base.header[4] != changed.header[4] {
+            return Err(Error::LayoutMismatch);
+        }
+        // Only the row count and body length can differ within the header.
+        if base.header[..16] != changed.header[..16] || base.header[24..] != changed.header[24..] {
+            return Err(Error::SchemaMismatch);
+        }
+        if base.limits != changed.limits {
+            return Err(Error::Invalid("replacement limits"));
+        }
+        if positions.len() != patch.len() {
+            return Err(Error::Invalid("replacement count"));
+        }
+        let mut retained = base.body.len();
+        let mut first = 0;
+        for &i in positions {
+            if i < first || i >= self.len() {
+                return Err(Error::Invalid("replacement position"));
+            }
+            retained -= base.offset(i + 1) - base.offset(i);
+            first = i + 1;
+        }
+        let size = retained
+            .checked_add(changed.body.len())
+            .ok_or(Error::Capacity)?;
+        let payload = wire::len32(size)?;
+        let total = self.start.checked_add(size).ok_or(Error::Capacity)?;
+        self.limits.frame(total)?;
+        let mut frame = Vec::new();
+        let mut ends = Vec::new();
+        frame.try_reserve_exact(total)?;
+        ends.try_reserve_exact(self.len())?;
+        frame.extend_from_slice(base.header);
+        frame[20..24].copy_from_slice(&payload);
+        first = 0;
+        for (j, &i) in positions.iter().enumerate() {
+            base.append(first..i, &mut frame, &mut ends);
+            changed.append(j..j + 1, &mut frame, &mut ends);
+            first = i + 1;
+        }
+        base.append(first..self.len(), &mut frame, &mut ends);
+        Ok(Self::new(frame, self.start, ends, self.limits))
     }
 
     /// Number of records captured.
@@ -211,10 +274,17 @@ impl PreparedBatch {
         self.view().range(range, out)
     }
 
+    /// Validate an ordered selection and determine its precise output size
+    /// before writing into a caller-owned slice. Repeated positions are valid.
+    pub fn select<'s>(&'s self, positions: &'s [usize]) -> Result<RowSelection<'s>> {
+        self.view().select(positions)
+    }
+
     /// Copy authorized positions in caller order. Repeats are allowed.
     /// Errors leave the destination empty.
     pub fn copy_selected_into(&self, positions: &[usize], out: &mut Vec<u8>) -> Result<()> {
-        self.view().copy(positions, &[], out)
+        out.clear();
+        self.select(positions)?.append(out)
     }
 
     /// Write a complete snapshot of these positions. Assign a fresh stream
@@ -227,7 +297,10 @@ impl PreparedBatch {
         positions: &[usize],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.view().snapshot(stream, revision, positions, out)
+        out.clear();
+        self.select(positions)?
+            .snapshot(stream, revision)?
+            .append(out)
     }
 }
 
@@ -238,7 +311,23 @@ struct FrameRows<'a> {
     limits: Limits,
 }
 
-impl FrameRows<'_> {
+impl<'a> FrameRows<'a> {
+    // The caller has checked the final byte count, offsets and storage budget.
+    fn append(&self, rows: Range<usize>, frame: &mut Vec<u8>, ends: &mut Vec<u32>) {
+        if rows.is_empty() {
+            return;
+        }
+        let begin = self.offset(rows.start);
+        let written = ends.last().copied().unwrap_or(0);
+        frame.extend_from_slice(&self.body[begin..self.offset(rows.end)]);
+        let offsets = &self.ends[rows];
+        if begin == written as usize {
+            ends.extend_from_slice(offsets);
+        } else {
+            ends.extend(offsets.iter().map(|end| written + (end - begin as u32)));
+        }
+    }
+
     fn range(&self, range: Range<usize>, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
         if range.start > range.end || range.end > self.ends.len() {
@@ -264,24 +353,7 @@ impl FrameRows<'_> {
         }
     }
 
-    #[cfg(feature = "delta")]
-    fn snapshot(
-        &self,
-        stream: u64,
-        revision: u64,
-        positions: &[usize],
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        let page = crate::Checkpoint {
-            stream,
-            revision,
-            count: positions.len(),
-        };
-        self.copy(positions, &page.snapshot_header(), out)
-    }
-
-    fn copy(&self, positions: &[usize], prefix: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        out.clear();
+    fn select(self, positions: &'a [usize]) -> Result<RowSelection<'a>> {
         let fields = u16::from_le_bytes([self.header[6], self.header[7]]);
         self.limits.check(positions.len(), fields as usize)?;
         let count = wire::len32(positions.len())?;
@@ -293,20 +365,85 @@ impl FrameRows<'_> {
                 .ok_or(Error::Capacity)?;
         }
         let payload = wire::len32(size)?;
-        let total = self
-            .header
-            .len()
-            .checked_add(size)
-            .and_then(|n| n.checked_add(prefix.len()))
+        let frame_len = self.header.len().checked_add(size).ok_or(Error::Capacity)?;
+        self.limits.frame(frame_len)?;
+        Ok(RowSelection {
+            source: self,
+            positions,
+            count,
+            payload,
+            frame_len,
+            prefix: None,
+        })
+    }
+}
+
+/// A borrowed selection whose indices, payload size and limits have been checked.
+/// Preparing a selection takes one pass over positions and allocates no storage.
+pub struct RowSelection<'a> {
+    source: FrameRows<'a>,
+    positions: &'a [usize],
+    count: [u8; 4],
+    payload: [u8; 4],
+    frame_len: usize,
+    prefix: Option<[u8; 20]>,
+}
+
+impl RowSelection<'_> {
+    /// Attach or replace the complete snapshot header. The limit covers both
+    /// the header and the frame. Authority and stream assignment belong to the caller.
+    #[cfg(feature = "delta")]
+    pub fn snapshot(mut self, stream: u64, revision: u64) -> Result<Self> {
+        let page = crate::Checkpoint {
+            stream,
+            revision,
+            count: self.positions.len(),
+        };
+        let prefix = page.snapshot_header();
+        let len = self
+            .frame_len
+            .checked_add(prefix.len())
             .ok_or(Error::Capacity)?;
-        self.limits.frame(total)?;
-        out.try_reserve(total)?;
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(self.header);
-        let header = &mut out[prefix.len()..];
-        header[16..20].copy_from_slice(&count);
-        header[20..24].copy_from_slice(&payload);
-        let mut rows = positions;
+        self.source.limits.frame(len)?;
+        self.prefix = Some(prefix);
+        Ok(self)
+    }
+
+    /// Exact encoded length in bytes, including a requested snapshot header.
+    pub fn byte_len(&self) -> usize {
+        self.frame_len + self.prefix.as_ref().map_or(0, |header| header.len())
+    }
+
+    /// Fill the entire slice. A size mismatch leaves the destination untouched.
+    pub fn write_exact(&self, out: &mut [u8]) -> Result<()> {
+        if out.len() != self.byte_len() {
+            return Err(Error::Invalid("selection buffer size"));
+        }
+        let mut next = 0;
+        self.emit(|chunk| {
+            let end = next + chunk.len();
+            out[next..end].copy_from_slice(chunk);
+            next = end;
+        });
+        Ok(())
+    }
+
+    fn append(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.try_reserve(self.byte_len())?;
+        self.emit(|chunk| out.extend_from_slice(chunk));
+        Ok(())
+    }
+
+    fn emit(&self, mut write: impl FnMut(&[u8])) {
+        if let Some(prefix) = &self.prefix {
+            write(prefix);
+        }
+        let source = &self.source;
+        write(&source.header[..16]);
+        write(&self.count);
+        write(&self.payload);
+        write(&source.header[24..]);
+        let mut rows = self.positions;
         while let Some((&first, rest)) = rows.split_first() {
             rows = rest;
             let mut stop = first + 1;
@@ -314,8 +451,7 @@ impl FrameRows<'_> {
                 stop += 1;
                 rows = &rows[1..];
             }
-            out.extend_from_slice(&self.body[self.offset(first)..self.offset(stop)]);
+            write(&source.body[source.offset(first)..source.offset(stop)]);
         }
-        Ok(())
     }
 }

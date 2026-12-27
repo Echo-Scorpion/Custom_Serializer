@@ -38,7 +38,13 @@ pages = batch.pages([0])
 assert pages.frame(0, 1) == batch.select([0])
 packet = pages.snapshot(884, 7, 0, 1)
 assert packet == batch.snapshot(884, 7, [0])
+patch = codec.prepare([{**rows[0], "quantity": 9}])
+updated = batch.replaced([0], patch)
+assert codec.open(884, updated.snapshot(884, 8, [0])).rows[0]["quantity"] == 9
+assert pages.snapshot(884, 7, 0, 1) == packet
 ```
+
+`replaced` requires the same schema and backend and one strictly increasing position per patch record. It allocates a new batch and copies all output bytes. Old pages stay attached to the old batch. Verify that the changed records still have the expected identities, update any derived totals and rebuild affected selections before serving the new revision. Prefer preparing the complete input when most records change.
 
 Pass a list, tuple or range of positions. Descending positions and repeats are valid. Page bounds are strict half-open intervals. A page with `start > stop`, a negative position, a boolean or an out-of-bounds index raises `ValueError`. Keep inputs stable during preparation. Changing the original dictionaries afterwards has no effect on captured values. Invalidate the capture on a source change, recheck authorization before serving any page and assign each distinct page or authority its own stream. Avoid caching many selections without a memory budget.
 

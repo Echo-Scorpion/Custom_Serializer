@@ -33,6 +33,9 @@ def main():
     assert batch.select([2, 0, 2]) == codec.encode([original[i] for i in (2, 0, 2)])
     Path("prepared.bin").write_bytes(batch.snapshot(916, 2**64 - 1, (2, 0, 2)))
     updated = {**original[1], "note": "Revised"}
+    revised = batch.replaced([1], codec.prepare([updated]))
+    assert revised.select(range(3)) == codec.encode([original[0], updated, original[2]])
+    Path("revised.bin").write_bytes(revised.snapshot(915, 19, range(3)))
     assert codec.changes(first.checkpoint, 19, [(1, updated)]) == frames["Delta"]
     assert first.refresh(frames["Delta"]).rows[1] == updated
     stream = sys.stdin.buffer

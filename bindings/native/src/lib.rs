@@ -108,17 +108,13 @@ impl Prepared {
         indices: &[usize],
         identity: Option<(u64, u64)>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let mut out = Vec::new();
-        match identity {
-            Some((stream, revision)) => self
-                .batch
-                .copy_snapshot_into(stream, revision, indices, &mut out),
-            None => self.batch.copy_selected_into(indices, &mut out),
-        }
-        .map_err(invalid)?;
-        PyBytes::new_with(py, out.len(), |bytes| {
-            bytes.copy_from_slice(&out);
-            Ok(())
+        let page = self.batch.select(indices).map_err(invalid)?;
+        let page = match identity {
+            Some((stream, revision)) => page.snapshot(stream, revision).map_err(invalid)?,
+            None => page,
+        };
+        PyBytes::new_with(py, page.byte_len(), |bytes| {
+            page.write_exact(bytes).map_err(invalid)
         })
     }
 }
@@ -127,6 +123,16 @@ impl Prepared {
 impl Prepared {
     fn __len__(&self) -> usize {
         self.batch.len()
+    }
+
+    fn replaced(&self, positions: &Bound<'_, PyTuple>, patch: &Self) -> PyResult<Self> {
+        let positions = Self::positions(positions)?;
+        Ok(Self {
+            batch: self
+                .batch
+                .replaced(&positions, &patch.batch)
+                .map_err(invalid)?,
+        })
     }
 
     fn select<'py>(
@@ -451,6 +457,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 3)?;
+    module.add("BACKEND_API", 4)?;
     module.add_class::<Codec>()
 }

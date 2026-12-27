@@ -58,6 +58,12 @@ fn check<'a>(
             .map(|&i| fixture().remove(i))
             .collect::<Vec<_>>();
         assert_eq!(spare, encode(&expected));
+        let selected = index.select(positions).unwrap();
+        let mut exact = vec![0xa5; selected.byte_len()];
+        assert!(selected.write_exact(&mut exact[1..]).is_err());
+        assert!(exact.iter().all(|b| *b == 0xa5));
+        selected.write_exact(&mut exact).unwrap();
+        assert_eq!(exact, spare);
     }
     for invalid in [rows.len(), usize::MAX] {
         assert!(index.copy_selected_into(&[0, invalid], &mut spare).is_err());
@@ -86,6 +92,26 @@ macro_rules! exercise {
             let batch = <$codec>::prepare(&fixture()).unwrap();
             assert_eq!(batch.as_bytes(), raw);
             assert_eq!(batch.len(), 4);
+            // Position deltas preserve the original order and row count.
+            // Every subset exercises a different run of unchanged rows.
+            for mask in 0..16 {
+                let positions = (0..4).filter(|i| mask & (1 << i) != 0).collect::<Vec<_>>();
+                let mut expected = fixture();
+                let changes = positions
+                    .iter()
+                    .map(|&i| {
+                        expected[i] = fixture().remove(3 - i);
+                        fixture().remove(3 - i)
+                    })
+                    .collect::<Vec<_>>();
+                let patch = <$codec>::prepare(&changes).unwrap();
+                let next = batch.replaced(&positions, &patch).unwrap();
+                assert_eq!(next.as_bytes(), <$codec>::encode(&expected).unwrap());
+                let mut reply = Vec::new();
+                next.copy_selected_into(&positions, &mut reply).unwrap();
+                assert_eq!(reply, patch.as_bytes());
+                assert_eq!(batch.as_bytes(), raw);
+            }
             let mut out = Vec::new();
             batch.copy_selected_into(&[3, 1, 1], &mut out).unwrap();
             let expected = [
@@ -94,6 +120,24 @@ macro_rules! exercise {
                 fixture().remove(1),
             ];
             assert_eq!(out, <$codec>::encode(&expected).unwrap());
+            let selected = batch.select(&[3, 1, 1]).unwrap();
+            assert_eq!(selected.byte_len(), out.len());
+            let mut bytes = vec![0; out.len() + 1];
+            assert!(selected.write_exact(&mut bytes).is_err());
+            assert!(bytes.iter().all(|b| *b == 0));
+            selected.write_exact(&mut bytes[1..]).unwrap();
+            assert_eq!(bytes[1..], out);
+            #[cfg(feature = "delta")]
+            {
+                let snapshot = selected.snapshot(u64::MAX, 98765).unwrap();
+                assert_eq!(snapshot.byte_len(), out.len() + 20);
+                bytes.resize(snapshot.byte_len(), 0);
+                snapshot.write_exact(&mut bytes).unwrap();
+                batch
+                    .copy_snapshot_into(u64::MAX, 98765, &[3, 1, 1], &mut out)
+                    .unwrap();
+                assert_eq!(bytes, out);
+            }
             batch.copy_range_into(1..3, &mut out).unwrap();
             assert_eq!(out, <$codec>::encode(&fixture()[1..3]).unwrap());
             let tiny = Limits {
@@ -119,6 +163,64 @@ macro_rules! exercise {
     };
 }
 exercise!(General, general);
+
+#[test]
+fn replacement_rejects_incompatible_batches_and_preserves_both_inputs() {
+    use custom_serializer::Error;
+    let rows = fixture();
+    let base = General::prepare(&rows).unwrap();
+    let changes = General::prepare(&rows[..2]).unwrap();
+    for positions in [
+        &[2, 0][..],
+        &[0, 0],
+        &[1],
+        &[1, 2, 3],
+        &[0, 4],
+        &[0, usize::MAX],
+    ] {
+        assert!(base.replaced(positions, &changes).is_err());
+    }
+    #[derive(Record)]
+    #[record(id = 32, version = 4)]
+    struct Retagged<'a> {
+        #[field(id = 1, max_len = 33)]
+        code: &'a str,
+        #[field(id = 2)]
+        qty: i64,
+        #[field(id = 3, max_len = 12)]
+        label: Presence<&'a str>,
+        #[field(id = 4)]
+        ready: bool,
+    }
+    let alternate = General::prepare::<Retagged>(&[]).unwrap();
+    assert!(matches!(
+        base.replaced(&[], &alternate),
+        Err(Error::SchemaMismatch)
+    ));
+    #[cfg(feature = "compact")]
+    assert!(matches!(
+        base.replaced(
+            &[0, 1],
+            &custom_serializer::Compact::prepare(&rows[..2]).unwrap()
+        ),
+        Err(Error::LayoutMismatch)
+    ));
+    let limits = Limits {
+        max_frame_bytes: base.as_bytes().len(),
+        ..Limits::default()
+    };
+    let bounded = General::prepare_with_limits(&rows, limits).unwrap();
+    assert!(bounded.replaced(&[0, 1], &changes).is_err());
+    let larger = General::prepare_with_limits(&rows[1..2], limits).unwrap();
+    assert!(matches!(
+        bounded.replaced(&[0], &larger),
+        Err(Error::Limit("frame bytes"))
+    ));
+    assert_eq!(bounded.as_bytes(), base.as_bytes());
+    assert_eq!(changes.as_bytes(), General::encode(&rows[..2]).unwrap());
+    let recovered = bounded.replaced(&[1], &larger).unwrap();
+    assert_eq!(recovered.as_bytes(), base.as_bytes());
+}
 
 #[cfg(all(feature = "bindings", feature = "delta"))]
 #[test]
