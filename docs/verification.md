@@ -43,6 +43,8 @@ The offline browser test exercises the layout switch, filters, page navigation, 
 
 ## Releasing
 
+The Rust archive tests check the gzip trailer and reject truncation, trailing bytes and a second gzip member. This includes a candidate whose inner and outer checksums both describe the longer file. The package builder isolates Cargo's archive output so a previous build cannot supply those extra bytes.
+
 The portable wheel test builds equivalent archives with Windows and Unix permissions and metadata line endings, then requires identical bytes. It checks that normalization leaves Python source untouched. Verification recomputes every entry's SHA-256 and length in both kinds of wheel, including the empty type marker in the portable wheel. A missing or extra file fails the check.
 
 The [assembly check](development.md#verify-the-release-across-platforms) rejects missing, duplicate or unsupported native targets, stale checksums and disagreement about any portable file. It also checks that a portable package contains exactly the shared files and its manifest. Check the actual release ZIP on each target before distributing it.

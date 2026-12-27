@@ -75,6 +75,9 @@ def verify(path):
         sums = "".join(digest(data, name) for name, data in files.items())
         if sums.encode("ascii") != z.read(MANIFEST):
             raise ValueError("candidate content changed")
+        for name, data in files.items():
+            if name.endswith(".crate"):
+                package.verify_crate_stream(data)
         return files
 
 

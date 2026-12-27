@@ -110,6 +110,8 @@ python tools/package.py --verify
 
 A normal package build requires every distribution input to match HEAD. Files outside the distribution list such as local research are excluded. For a private rehearsal during development pass `--allow-dirty`. Choose a new output path with `--output PATH` to preserve past builds.
 
+Each invocation gives `cargo package` a fresh target directory for its two archives. Compiled checks and examples still share the build cache. Reusing an old archive path can retain bytes from a larger file even when Cargo reports success. The source and candidate verifiers require one complete gzip member per crate. Rebuild any rejected archive from its source.
+
 The tool checks Cargo's two package archives with a temporary local dependency override and runs the examples from a clean source ZIP. It recreates the eight Rust timing summaries, two inventory pilot reports and two request batching reports from the compressed synthetic samples in that ZIP, comparing each study with its repeat. It emits both crates, the ZIP and SHA256SUMS. The complete source ZIP is the simplest private distribution because it keeps the path dependency intact. A single crate file cannot resolve the unpublished derive dependency on crates.io.
 
 The source ZIP uses a stable entry order, timestamp and file mode. It normalizes UTF-8 text to LF and preserves the compressed samples byte for byte. Entries use the ZIP store method so different Deflate implementations can reproduce the same ZIP from identical inputs. This adds some space for source text and avoids compressing files again. Compare source ZIP checksums separately from the two Cargo archives, which also contain Cargo-generated metadata.

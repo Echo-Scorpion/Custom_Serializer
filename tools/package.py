@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+import zlib
 from pathlib import Path
 
 if __package__:
@@ -184,6 +185,21 @@ def write_zip(path):
             raise ValueError("source archive failed CRC check")
 
 
+def verify_crate_stream(data):
+    """Require exactly one complete gzip member, including its CRC and length."""
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        while data:
+            stream.decompress(data, 256 * 1024)
+            if stream.unused_data:
+                raise ValueError("trailing bytes after compressed crate")
+            data = stream.unconsumed_tail
+    except zlib.error as error:
+        raise ValueError("invalid compressed crate") from error
+    if not stream.eof:
+        raise ValueError("truncated compressed crate")
+
+
 def unpack_crate(path, dest):
     # Cargo adds manifest and VCS metadata. Everything else must also be
     # approved for the source ZIP, even if an include pattern regresses.
@@ -229,9 +245,13 @@ def checksums(dest):
     expected.add(f"custom-serializer-{VERSION}-source.zip")
     if {f.name for f in files} != expected or any(f.is_symlink() for f in files):
         raise ValueError("expected the two versioned crate files and one source ZIP")
-    return "".join(
-        hashlib.sha256(f.read_bytes()).hexdigest() + "  " + f.name + "\n" for f in files
-    )
+    lines = []
+    for file in files:
+        data = file.read_bytes()
+        if file.suffix == ".crate":
+            verify_crate_stream(data)
+        lines.append(f"{hashlib.sha256(data).hexdigest()}  {file.name}\n")
+    return "".join(lines)
 
 
 def build(temp, offline, dirty, native_clients=None):
@@ -266,11 +286,16 @@ def build(temp, offline, dirty, native_clients=None):
         ]
 
     cfg = []
+    # An older, longer .crate can leave a suffix when Cargo copies over it.
+    # Keep compilation cached, but create archives in this build's fresh tree.
+    archives = temp / "archives"
     for name in NAMES:
         cargo(
             "package",
             "--locked",
             "--no-verify",
+            "--target-dir",
+            str(archives),
             "-p",
             name,
             # Keep the patch identical to the workspace dependency during packaging.
@@ -279,7 +304,7 @@ def build(temp, offline, dirty, native_clients=None):
         )
         file = name + "-" + VERSION + ".crate"
         crate = stage / file
-        shutil.copyfile(TARGET / "packaging/package" / file, crate)
+        shutil.copyfile(archives / "package" / file, crate)
         extracted = unpack_crate(crate, temp / "crates")
         if name == NAMES[0]:
             cfg = local_derive(extracted)

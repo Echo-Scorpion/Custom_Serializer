@@ -16,13 +16,22 @@ from unittest.mock import patch
 from tools import bench, candidate, client_packages, interop, package, pilot_results
 
 
+def example_artifact(name):
+    if name.endswith(".crate"):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            tar.addfile(tarfile.TarInfo(name.removesuffix(".crate") + "/Cargo.toml"))
+        return gzip.compress(archive.getvalue(), mtime=0)
+    return name.encode()
+
+
 class PrivateCandidate(unittest.TestCase):
     def make_variant(self, root, target, overrides=None):
         folder = root / target
         folder.mkdir()
         tag = candidate.VERSION
         name = f"custom-serializer-{tag}-{target}.zip"
-        files = {path: path.encode() for path in candidate.FIXED}
+        files = {path: example_artifact(path) for path in candidate.FIXED}
         files[f"custom_serializer_native-{tag}-{target}.whl"] = target.encode()
         files.update(overrides or {})
         path = folder / name
@@ -54,7 +63,7 @@ class PrivateCandidate(unittest.TestCase):
                     set(z.namelist()), candidate.FIXED | {candidate.MANIFEST}
                 )
                 for name in candidate.FIXED:
-                    self.assertEqual(z.read(name), name.encode())
+                    self.assertEqual(z.read(name), example_artifact(name))
             for folder in folders:
                 file = next(folder.glob("*.zip"))
                 self.assertEqual((output / file.name).read_bytes(), file.read_bytes())
@@ -87,6 +96,16 @@ class PrivateCandidate(unittest.TestCase):
                 candidate.combine([a, b, ok], output)
             self.assertFalse(output.exists())
 
+    def test_stale_crate_tail_is_detected_even_with_valid_checksums(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            name = f"custom-serializer-derive-{package.VERSION}.crate"
+            folder = self.make_variant(
+                root, "cp313-cp313-win_amd64", {name: example_artifact(name) + b"H\0\0"}
+            )
+            with self.assertRaisesRegex(ValueError, "trailing"):
+                candidate.read_variant(folder)
+
     def test_variant_filename_must_match_the_native_wheel(self):
         with tempfile.TemporaryDirectory() as work:
             folder = self.make_variant(Path(work), "cp313-cp313-win_amd64")
@@ -103,7 +122,7 @@ class PrivateCandidate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             names = candidate.catalog(False, ())
-            files = {name: (name + "\n").encode() for name in names}
+            files = {name: example_artifact(name) for name in names}
             file = root / "demo.zip"
             candidate.save(file, files)
             candidate.verify(file)
@@ -660,6 +679,25 @@ class Evidence(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
+    def test_source_rejects_partial_or_multiple_gzip_members(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / f"custom-serializer-{package.VERSION}-source.zip").touch()
+            for name in package.NAMES:
+                path = root / f"{name}-{package.VERSION}.crate"
+                path.write_bytes(example_artifact(path.name))
+            package.checksums(root)
+            data = path.read_bytes()
+            for bad in (
+                data[:-1],
+                data + b"\0",
+                data + gzip.compress(b""),
+                data[:-8] + bytes([data[-8] ^ 1]) + data[-7:],
+            ):
+                with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                    path.write_bytes(bad)
+                    package.checksums(root)
+
     def test_source_zip_is_independent_of_the_host_compressor(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -786,7 +824,8 @@ class Distribution(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package.checksums(root)
             for name in package.NAMES:
-                (root / f"{name}-{package.VERSION}.crate").write_bytes(b"example")
+                path = root / f"{name}-{package.VERSION}.crate"
+                path.write_bytes(example_artifact(path.name))
             source = root / f"custom-serializer-{package.VERSION}-source.zip"
             source.write_bytes(b"example")
             expected = package.checksums(root)
