@@ -175,6 +175,21 @@ class Evidence(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
+    def test_source_zip_is_independent_of_the_host_compressor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "source.rs").write_bytes(b"pub fn example() {}\r\n" * 50)
+            path = root / "bundle.zip"
+            with patch.multiple(package, ROOT=root, FILES={"source.rs"}, SOURCES=()):
+                package.write_zip(path)
+            with zipfile.ZipFile(path) as archive:
+                [entry] = archive.infolist()
+                self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(entry.create_system, 3)
+                self.assertEqual(entry.external_attr >> 16, 0o100644)
+                self.assertEqual(archive.read(entry), b"pub fn example() {}\n" * 50)
+
     def test_all_comparisons_ship_table_and_raw_samples(self):
         included = set(package.source_list())
         self.assertIn("bindings/python/stress_vectors.py", included)

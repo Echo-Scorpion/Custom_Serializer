@@ -84,8 +84,10 @@ SOURCES = (
 def source_list():
     yield from sorted(FILES)
     for pattern in SOURCES:
-        for file in sorted(ROOT.glob(pattern)):
-            yield file.relative_to(ROOT).as_posix()
+        # Sort the archive names, independent of the host's path ordering.
+        yield from sorted(
+            file.relative_to(ROOT).as_posix() for file in ROOT.glob(pattern)
+        )
 
 
 def require_clean_source():
@@ -123,15 +125,17 @@ def write_zip(path):
             info = zipfile.ZipInfo("custom-serializer-" + VERSION + "/" + name)
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            # The only binary inputs are the named archives of synthetic
-            # timings. They are already compressed. Verify them after extraction.
+            # Most bytes are already compressed timing samples. Store every
+            # entry verbatim so the ZIP digest is independent of the host's
+            # Deflate implementation. Normalize only the UTF-8 text inputs.
             if name in TIMINGS:
-                z.writestr(info, f.read_bytes(), compress_type=zipfile.ZIP_STORED)
-                continue
-            data = f.read_text(encoding="utf-8")
-            if "\x00" in data:
-                raise ValueError(f"binary source file {name}")
-            z.writestr(info, data.encode("utf8"), compress_type=zipfile.ZIP_DEFLATED)
+                data = f.read_bytes()
+            else:
+                text = f.read_text(encoding="utf-8")
+                if "\x00" in text:
+                    raise ValueError(f"binary source file {name}")
+                data = text.encode("utf8")
+            z.writestr(info, data, compress_type=zipfile.ZIP_STORED)
     with zipfile.ZipFile(path) as z:
         if z.testzip() is not None:
             raise ValueError("source archive failed CRC check")

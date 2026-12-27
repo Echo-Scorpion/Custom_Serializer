@@ -17,5 +17,6 @@
 - Check independent Python and TypeScript implementations against shared Rust frames.
 - Reproduce the optional cross-language stress suite with a fixed seed.
 - Build, benchmark and verify private source archives with Cargo and the project tools.
+- Keep source ZIP checksums independent of the host compressor.
 
 The draft format has no stability commitment until a version is released.
