@@ -24,6 +24,33 @@ impl Parts {
         }
     }
 
+    // This benchmark exchanges widths in pairs, so the control can use a
+    // single overlapping move between each pair of changed records. Verify
+    // the premise for each codec and direction inside the timed operation.
+    fn swap_widths(&mut self, positions: &[usize], patch: &Self) {
+        let mut pairs = positions.chunks_exact(2);
+        for (k, pair) in pairs.by_ref().enumerate() {
+            let (i, j) = (pair[0], pair[1]);
+            let (from, stop) = (self.ends[i] as usize, self.ends[j + 1] as usize);
+            let a = patch.bytes(2 * k..2 * k + 1);
+            let b = patch.bytes(2 * k + 1..2 * k + 2);
+            let middle = self.ends[i + 1] as usize..self.ends[j] as usize;
+            let begin = from + a.len();
+            assert_eq!(begin + middle.len() + b.len(), stop);
+            self.body.copy_within(middle, begin);
+            self.body[from..begin].copy_from_slice(a);
+            self.body[stop - b.len()..stop].copy_from_slice(b);
+            let prior = self.ends[i + 1];
+            for end in &mut self.ends[i + 1..=j] {
+                *end = begin as u32 + (*end - prior);
+            }
+        }
+        if let &[last] = pairs.remainder() {
+            self.body[self.ends[last] as usize..self.ends[last + 1] as usize]
+                .copy_from_slice(patch.bytes(positions.len() - 1..positions.len()));
+        }
+    }
+
     fn duplicate(&self) -> Self {
         Self {
             body: self.body.clone(),
@@ -47,7 +74,7 @@ impl Batch {
                 } else if same {
                     batch.overwrite(positions, change);
                 } else {
-                    *batch = batch.replaced(positions, change);
+                    batch.swap_widths(positions, change);
                 }
             }
             _ => unreachable!(),

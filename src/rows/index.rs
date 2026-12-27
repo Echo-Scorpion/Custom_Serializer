@@ -264,14 +264,24 @@ impl PreparedBatch {
     /// The caller must establish that positions still denote the same records.
     ///
     /// If each replacement keeps its original byte length, only those bytes
-    /// change, with no extra allocation. Otherwise a new frame and offsets are
-    /// built before committing. An error leaves the batch unchanged.
+    /// change. Otherwise move the intervening rows inside the same buffer.
+    /// Only growth beyond the current capacity can allocate. An error leaves
+    /// the batch unchanged.
     pub fn replace_in_place(&mut self, positions: &[usize], patch: &Self) -> Result<()> {
         let plan = self.check_patch(positions, patch)?;
-        if plan.same_widths {
+        // Complete the only fallible allocation before touching any byte.
+        if plan.total > self.frame.len() {
+            self.frame
+                .try_reserve_exact(plan.total - self.frame.len())?;
+        }
+        if positions.len() == self.len() {
+            self.frame.clear();
+            self.frame.extend_from_slice(&patch.frame);
+            self.ends.copy_from_slice(&patch.ends);
+        } else if plan.same_widths {
             self.overwrite(positions, patch);
         } else {
-            *self = self.copy_with_patch(positions, patch, plan)?;
+            self.relocate(positions, patch, plan);
         }
         Ok(())
     }
@@ -291,6 +301,16 @@ impl PreparedBatch {
         }
         if positions.len() != patch.len() {
             return Err(Error::Invalid("replacement count"));
+        }
+        if positions.len() == self.len() {
+            if !positions.iter().copied().eq(0..self.len()) {
+                return Err(Error::Invalid("replacement position"));
+            }
+            return Ok(PatchPlan {
+                total: patch.frame.len(),
+                payload: wire::len32(changed.body.len())?,
+                same_widths: false,
+            });
         }
         let mut retained = base.body.len();
         let mut first = 0;
@@ -332,6 +352,64 @@ impl PreparedBatch {
             output[start..stop].copy_from_slice(&input[offset..end]);
             offset = end;
         }
+    }
+
+    // Each unmodified run after an edit moves by the cumulative change in
+    // length up to that edit. Do all leftward moves from the front, then all
+    // rightward moves from the back. These passes cannot clobber an unread
+    // run. Runs stay ordered, and a run that moves in the opposite direction
+    // has its source entirely outside this run's destination. Keep the old
+    // offsets until both passes finish, then fill the gaps from the patch.
+    fn relocate(&mut self, positions: &[usize], patch: &Self, plan: PatchPlan) {
+        let count = self.len();
+        let next = |j: usize| positions.get(j + 1).copied().unwrap_or(count);
+        if plan.total > self.frame.len() {
+            self.frame.resize(plan.total, 0);
+        }
+        let body = &mut self.frame[self.start..];
+        let at = |i: usize| if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        let run = |j: usize| {
+            let i = positions[j];
+            let start = at(i + 1);
+            (start..at(next(j)), start - at(i))
+        };
+        let mut removed = 0;
+        for (j, &end) in patch.ends.iter().enumerate() {
+            let (span, width) = run(j);
+            removed += width;
+            let inserted = end as usize;
+            if inserted < removed && !span.is_empty() {
+                let dest = span.start - (removed - inserted);
+                body.copy_within(span, dest);
+            }
+        }
+        for (j, &end) in patch.ends.iter().enumerate().rev() {
+            let (span, width) = run(j);
+            let inserted = end as usize;
+            if inserted > removed && !span.is_empty() {
+                let dest = span.start + (inserted - removed);
+                body.copy_within(span, dest);
+            }
+            removed -= width;
+        }
+
+        let input = &patch.frame[patch.start..];
+        let mut begin = 0;
+        for (j, &i) in positions.iter().enumerate() {
+            let from = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+            let end = patch.ends[j] as usize;
+            let stop = from + (end - begin);
+            body[from..stop].copy_from_slice(&input[begin..end]);
+            let old = self.ends[i];
+            if old != stop as u32 {
+                for value in &mut self.ends[i..next(j)] {
+                    *value = stop as u32 + (*value - old);
+                }
+            }
+            begin = end;
+        }
+        self.frame.truncate(plan.total);
+        self.frame[20..24].copy_from_slice(&plan.payload);
     }
 
     fn copy_with_patch(&self, positions: &[usize], patch: &Self, plan: PatchPlan) -> Result<Self> {

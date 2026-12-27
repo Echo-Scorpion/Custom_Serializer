@@ -432,6 +432,73 @@ macro_rules! exercise {
 }
 exercise!(General, general);
 
+// Changing one record can move runs in opposite directions on either side
+// of a later edit. Vary the pattern through several successive revisions.
+#[test]
+fn exclusive_changes_do_not_replace_a_sufficient_allocation_or_damage_untouched_runs() {
+    let labels = ["x", "tiny", "漢字", "", "Ø-longer", "⚙⚙⚙⚙"];
+    let make = |i: usize, g: usize| Part {
+        code: ["AA", "BB", "CC"][i % 3],
+        qty: (i as i64 - 21) * (g as i64 + 1),
+        label: Presence::Value(labels[g % labels.len()]),
+        ready: g % 3 != 0,
+    };
+    macro_rules! cycle {
+        ($codec:ty) => {{
+            let mut versions = (0..53).map(|i| i % 6).collect::<Vec<_>>();
+            let initial = versions
+                .iter()
+                .enumerate()
+                .map(|(i, &g)| make(i, g))
+                .collect::<Vec<_>>();
+            let mut current = <$codec>::prepare(&initial).unwrap();
+            let mut seed = 593u32;
+            let mut out = Vec::new();
+            for round in 0..256 {
+                let mut positions = Vec::new();
+                let mut edited = Vec::new();
+                for (i, version) in versions.iter_mut().enumerate() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if round < 2 || (seed >> 24) as usize <= round {
+                        let g = if round == 0 {
+                            5
+                        } else if round == 1 {
+                            3
+                        } else {
+                            (seed >> 8) as usize % 256
+                        };
+                        *version = g;
+                        positions.push(i);
+                        edited.push(make(i, g));
+                    }
+                }
+                let patch = <$codec>::prepare(&edited).unwrap();
+                let expected =
+                    <$codec>::encode_iter(versions.iter().enumerate().map(|(i, &g)| make(i, g)))
+                        .unwrap();
+                let before = current.as_bytes().as_ptr();
+                let fits = expected.len() <= current.as_bytes().len();
+                current.replace_in_place(&positions, &patch).unwrap();
+                if fits {
+                    assert_eq!(current.as_bytes().as_ptr(), before, "round {round}");
+                }
+                assert_eq!(current.as_bytes(), expected, "round {round}");
+                current.copy_selected_into(&positions, &mut out).unwrap();
+                assert_eq!(out, patch.as_bytes());
+                let reversed = (0..versions.len()).rev().collect::<Vec<_>>();
+                current.copy_selected_into(&reversed, &mut out).unwrap();
+                assert_eq!(
+                    out,
+                    <$codec>::encode_iter(reversed.iter().map(|&i| make(i, versions[i]))).unwrap()
+                );
+            }
+        }};
+    }
+    cycle!(General);
+    #[cfg(feature = "compact")]
+    cycle!(custom_serializer::Compact);
+}
+
 #[test]
 fn replacement_rejects_incompatible_batches_and_preserves_both_inputs() {
     use custom_serializer::Error;

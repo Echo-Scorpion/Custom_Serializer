@@ -233,7 +233,7 @@ For a destination that can consume borrowed buffers, `segments()` iterates over 
 
 For a small change to a stable sequence, prepare just the replacement records and call `batch.replaced(&positions, &patch)`. Positions must increase strictly, with one per patch record. The layout, field descriptors, schema ID, version and limits must match. The operation copies the resulting body and offsets once, preserving both inputs. Budget memory for the old, patch and new batch at the same time. Rebuilding is usually simpler when most records change. The caller verifies keys and invalidates affected selections, aggregates and caches before publishing a new revision.
 
-With exclusive access, use `batch.replace_in_place(&positions, &patch)`. All checks finish before any write. When each changed record keeps its own encoded length, the batch reuses its allocation and overwrites only the changed records. A change to any individual length requires rebuilding the bytes and offsets, even when the total size stays constant. A rejected update leaves the existing batch usable. Keep `replaced` for immutable revisions in use by other readers.
+With exclusive access, use `batch.replace_in_place(&positions, &patch)`. All checks finish before any write. When each changed record keeps its own encoded length, the batch overwrites only the changed records. For length changes it moves intervening rows and adjusts their offsets. It requests extra storage only if the final frame exceeds the current capacity. A rejected update leaves the existing batch usable. Keep `replaced` for immutable revisions in use by other readers.
 
 ```rust
 use custom_serializer::{General, Record};

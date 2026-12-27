@@ -11,7 +11,7 @@ Use `python tools/bench.py --exclusive --runs 10 --output target/edits` and veri
 | Encode the changed records each call | `copy` | `mutate` |
 | Apply an existing encoded patch | `staged` | `apply` |
 
-In `same`, every changed row keeps its length. In `shift`, lengths change in pairs while the total stays constant. The byte count is the size of the final encoded batch. `speedup` and `postcard_x` compare matching ownership and preparation. `copy_x` compares with the immutable operation in the same format. Read these separately to identify gains from exclusive ownership.
+In `same`, every changed row keeps its length. In `shift`, lengths change in pairs while the total stays constant. The exclusive controls exploit this pairing and move the intervening bytes in place. The library checks arbitrary changes. The byte count is the size of the final encoded batch. `speedup` and `postcard_x` compare matching ownership and preparation. `copy_x` compares with the immutable operation in the same format. Read these separately to identify gains from exclusive ownership.
 
 ## Prepared selections and replacements in 0.3
 
