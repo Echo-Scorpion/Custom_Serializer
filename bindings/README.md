@@ -75,6 +75,8 @@ Use `accept` for every message in the stream. A byte-identical repeat of the mos
 
 The receiver retains one complete packet while eligible and the current decoded rows. It freezes the rows and returns a fresh copy on each byte-field read. First use includes allocation and freezing. Compare that cost with the expected number of repeats. Drop the receiver when authority, membership, ordering or stream changes. Check request identity, freshness and permission on every delivery, including repeats. For a one-off reply, use `open`.
 
+When Node exposes [`process.getBuiltinModule`](https://nodejs.org/api/process.html#processgetbuiltinmoduleid), the client uses [`Buffer.compare`](https://nodejs.org/api/buffer.html#static-method-buffercomparebuf1-buf2) to compare all bytes on an exact repeat. The portable path compares unaligned words and trailing bytes through standard browser APIs. Neither path uses a digest as a substitute for exact equality.
+
 In Python, a receiver accepts immutable `bytes` and keeps the checked dictionaries private. Use `copy_rows()` when the application needs independent mutable results. A strict half-open range limits the number of copies. All fields in the packet are still validated before the first copy.
 
 ```python

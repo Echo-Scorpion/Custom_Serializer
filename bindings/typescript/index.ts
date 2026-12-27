@@ -123,15 +123,50 @@ function view(b: Uint8Array) {
   return new DataView(b.buffer, b.byteOffset, b.length);
 }
 
+// Keep the browser module synchronous. Use Node's native typed-array comparison
+// when a real Node runtime exposes it, without depending on a global Buffer shim.
+type CompareBytes = (a: Uint8Array, b: Uint8Array) => number;
+const runtime = (
+  globalThis as {
+    process?: {
+      release?: { name?: string };
+      getBuiltinModule?: (
+        id: "node:buffer",
+      ) => { Buffer?: { compare?: CompareBytes } } | undefined;
+    };
+  }
+).process;
+const compareBytes =
+  runtime?.release?.name === "node" &&
+  typeof runtime.getBuiltinModule === "function"
+    ? runtime.getBuiltinModule("node:buffer")?.Buffer?.compare
+    : undefined;
+
 function samePacket(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  // DataView accepts unaligned subarrays, including pooled Node Buffers.
+  const end = a.length;
+  if (end !== b.length) return false;
+  if (typeof compareBytes === "function") return compareBytes(a, b) === 0;
+  // DataView accepts unaligned slices. XOR then OR checks all 32 bytes
+  // without interpreting any float bits (including signed zero).
   const x = view(a),
     y = view(b);
   let i = 0;
-  for (; i + 4 <= a.length; i += 4)
-    if (x.getUint32(i) !== y.getUint32(i)) return false;
-  for (; i < a.length; ++i) if (a[i] !== b[i]) return false;
+  for (; i + 32 <= end; i += 32) {
+    if (
+      (x.getUint32(i, true) ^ y.getUint32(i, true)) |
+      (x.getUint32(i + 4, true) ^ y.getUint32(i + 4, true)) |
+      (x.getUint32(i + 8, true) ^ y.getUint32(i + 8, true)) |
+      (x.getUint32(i + 12, true) ^ y.getUint32(i + 12, true)) |
+      (x.getUint32(i + 16, true) ^ y.getUint32(i + 16, true)) |
+      (x.getUint32(i + 20, true) ^ y.getUint32(i + 20, true)) |
+      (x.getUint32(i + 24, true) ^ y.getUint32(i + 24, true)) |
+      (x.getUint32(i + 28, true) ^ y.getUint32(i + 28, true))
+    )
+      return false;
+  }
+  for (; i + 4 <= end; i += 4)
+    if (x.getUint32(i, true) !== y.getUint32(i, true)) return false;
+  for (; i < end; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 

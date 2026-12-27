@@ -228,6 +228,18 @@ for (const layout of Object.values(Layout)) {
     assert.equal(read.accept(padded.subarray(n, n + packet.length)), cached);
   }
   assert.equal(built, calls);
+  // Any single byte outside the revision either corrupts the packet or
+  // conflicts with this revision. Never reuse the old rows in either case.
+  const padded = new Uint8Array(packet.length + 5);
+  const unaligned = padded.subarray(3, 3 + packet.length);
+  unaligned.set(packet);
+  for (let index = 0; index < packet.length; index++) {
+    if (index >= 12 && index < 20) continue;
+    unaligned[index] ^= 128;
+    assert.throws(() => read.accept(unaligned));
+    unaligned[index] ^= 128;
+    assert.equal(read.accept(unaligned), cached);
+  }
   for (const size of [
     packet.length - 4,
     packet.length - 3,

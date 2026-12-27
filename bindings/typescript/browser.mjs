@@ -44,6 +44,41 @@ try {
   };
   await page.goto(pathToFileURL(resolve(file)).href);
   assert.deepEqual(errors, []);
+  // Exercise the portable comparator in the actual offline bundle.
+  const repeated = await page.evaluate(async () => {
+    const { codec } = await import("inventory");
+    const { Layout } = await import("custom-serializer-reference");
+    const fixture = JSON.parse(document.getElementById("capture").textContent);
+    const raw = Uint8Array.from(atob(fixture.General.start.data), (c) =>
+      c.charCodeAt(0),
+    );
+    const rows = codec.open(741n, raw).rows.slice(0, 1);
+    let tested = 0;
+    for (const layout of Object.values(Layout)) {
+      const packet = codec.snapshot(745n, 17n, rows, layout);
+      const padded = new Uint8Array(packet.length + 5);
+      const bytes = padded.subarray(3, 3 + packet.length);
+      bytes.set(packet);
+      for (let i = 0; i < bytes.length; i++) {
+        const reader = codec.receiver(745n);
+        const first = reader.accept(packet);
+        if (reader.accept(bytes) !== first) throw Error("exact repeat");
+        bytes[i] ^= 128;
+        let changed;
+        try {
+          changed = reader.accept(bytes);
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+        }
+        if (changed === first)
+          throw Error("accepted changed bytes as a repeat");
+        bytes[i] ^= 128;
+        tested++;
+      }
+    }
+    return tested;
+  });
+  assert(repeated > 0);
   assert.equal(await text("event"), "Full page loaded");
   assert.equal(await text("count"), "1–8 of 200 parts");
   assert.equal(await text("bytes"), "19,284 B");
