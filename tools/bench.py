@@ -1,0 +1,144 @@
+"""Run interleaved release benchmarks and retain every sample. Standard library only."""
+
+import argparse
+import csv
+import gzip
+import io
+import json
+import math
+import os
+import statistics
+import subprocess
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_samples(path):
+    data = defaultdict(lambda: defaultdict(list))
+    sizes = {}
+    with gzip.open(path, "rt", encoding="ascii", newline="") as f:
+        for row in csv.DictReader(f):
+            key = tuple(row[k] for k in ("ownership", "rows", "operation", "codec"))
+            trial = int(row["trial"])
+            ns = int(row["ns"])
+            batch = int(row["batch"])
+            if ns <= 0 or batch <= 0 or len(data[key][trial]) != int(row["iteration"]):
+                raise ValueError("invalid sample or duplicate iteration")
+            if sizes.setdefault(key, int(row["bytes"])) != int(row["bytes"]):
+                raise ValueError("payload size changed")
+            data[key][trial].append(ns / batch)
+    if not data:
+        raise ValueError("empty data")
+    return data, sizes
+
+
+def summarize(path):
+    data, sizes = load_samples(path)
+    trials = set(next(iter(data.values())))
+    if trials != set(range(1, len(trials) + 1)):
+        raise ValueError("missing run")
+
+    def p95(seq):
+        return sorted(seq)[math.ceil(len(seq) * 0.95) - 1]
+
+    median = statistics.median
+    for key, series in data.items():
+        control = data.get((*key[:3], "json"))
+        if not control or set(control) != trials or set(series) != trials:
+            raise ValueError("unpaired series")
+        if any(len(series[t]) != len(control[t]) for t in trials):
+            raise ValueError("unbalanced samples")
+        gains = [median(control[t]) / median(series[t]) for t in trials]
+        tails = [p95(control[t]) / p95(series[t]) for t in trials]
+        yield {
+            "ownership": key[0],
+            "rows": key[1],
+            "operation": key[2],
+            "codec": key[3],
+            "bytes": sizes[key],
+            "runs": len(trials),
+            "median_ns": round(median(median(s) for s in series.values()), 2),
+            "p95_ns": round(median(p95(s) for s in series.values()), 2),
+            "speedup": round(median(gains), 4),
+            "min_x": round(min(gains), 4),
+            "p95_x": round(median(tails), 4),
+            "runs_ge10": sum(x >= 10 for x in gains),
+            "p95_ge10": sum(x >= 10 for x in tails),
+        }
+
+
+def run(folder, runs, quick, offline):
+    cargo = ["cargo", "build", "--release", "--locked", "-p", "serializer-bench"]
+    if offline:
+        cargo.append("--offline")
+    subprocess.run(cargo, cwd=ROOT, check=True)
+    meta = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+        cwd=ROOT,
+    )
+    target = Path(json.loads(meta)["target_directory"])
+    binary = (
+        target
+        / "release"
+        / ("serializer-bench.exe" if os.name == "nt" else "serializer-bench")
+    )
+    samples = folder / "samples.csv.gz"
+    with gzip.open(samples, "wt", encoding="ascii", newline="") as archive:
+        for run_id in range(1, runs + 1):
+            command = [binary, "--raw"] + (["--quick"] if quick else [])
+            text = subprocess.check_output(
+                command,
+                env={**os.environ, "SERIALIZER_TRIAL": str(run_id)},
+                text=True,
+                cwd=ROOT,
+            )
+            head, body = text.split("\n", 1)
+            if run_id == 1:
+                archive.write(head + "\n")
+            archive.write(body)
+            print("Completed run", run_id, "of", runs, flush=True)
+    return samples
+
+
+def report(archive):
+    rows = list(summarize(archive))
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return out.getvalue()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--verify", type=Path)
+    args = parser.parse_args()
+    if args.verify:
+        output = report(args.verify / "samples.csv.gz")
+        if output != (args.verify / "summary.csv").read_text(encoding="ascii"):
+            raise ValueError("summary disagrees with samples")
+        print("Measurements verified")
+        return
+    if not 1 <= args.runs <= 100:
+        parser.error("choose between 1 and 100 runs")
+    if args.output:
+        folder = args.output
+        folder.mkdir(parents=True, exist_ok=False)
+    else:
+        root = ROOT / "target"
+        root.mkdir(exist_ok=True)
+        folder = Path(tempfile.mkdtemp(dir=root, prefix="timing-"))
+    print(folder, flush=True)
+    path = run(folder, args.runs, args.quick, args.offline)
+    (folder / "summary.csv").write_bytes(report(path).encode("ascii"))
+
+
+if __name__ == "__main__":
+    main()

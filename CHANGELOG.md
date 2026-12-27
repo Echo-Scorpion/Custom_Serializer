@@ -1,0 +1,13 @@
+# Changelog
+
+## Unreleased · 0.1.0
+
+- Define versioned records with field IDs, adapters, explicit byte limits and semantic tags.
+- Encode and decode General, Fixed, Compact and Columnar frames.
+- Read text and bytes directly from a frame, reuse output capacity and inspect validated columns.
+- Select a layout from peer capabilities and upgrade older append-only schemas explicitly.
+- Compare snapshots or supply a sorted list of replacements for atomic delta application.
+- Check independent Python and TypeScript implementations against shared Rust frames.
+- Build, benchmark and verify private source archives with Cargo and the project tools.
+
+The draft format has no stability commitment until a version is released.

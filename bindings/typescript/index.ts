@@ -1,0 +1,491 @@
+/** Portable CSF1 reference codec. No runtime dependencies. */
+export const Layout = {
+  General: 1,
+  Fixed: 2,
+  Columnar: 3,
+  Compact: 4,
+} as const;
+export const Kind = {
+  U8: 1,
+  U16: 2,
+  U32: 3,
+  U64: 4,
+  I8: 5,
+  I16: 6,
+  I32: 7,
+  I64: 8,
+  F32: 9,
+  F64: 10,
+  Bool: 11,
+  Text: 12,
+  Bytes: 13,
+} as const;
+export const Mode = { Required: 0, Nullable: 1, Optional: 2 } as const;
+
+export interface Field {
+  id: number;
+  kind: number;
+  mode?: number;
+  maxLen?: number;
+  tag?: number;
+}
+export interface Schema {
+  id: number;
+  version: number;
+  fields: readonly Field[];
+}
+export type Cell = string | Uint8Array | boolean | bigint | number | null;
+export type Row = Record<number, Cell>;
+export interface Snapshot {
+  stream: bigint;
+  revision: bigint;
+  rows: readonly Row[];
+}
+
+const sizes = [0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 1];
+const maxBytes = 64 * 1024 * 1024;
+const maxValue = 8 * 1024 * 1024;
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const encoder = new TextEncoder();
+
+function check(ok: unknown, reason = "invalid frame"): asserts ok {
+  if (!ok) throw new RangeError(reason);
+}
+function uint(v: number, max: number = 0xffffffff, min = 0) {
+  check(Number.isInteger(v) && v >= min && v <= max, "integer range");
+}
+function size(f: Field): number {
+  if (f.kind <= 11) return sizes[f.kind];
+  check(f.maxLen, "unbounded fixed field");
+  return 4 + f.maxLen;
+}
+function limits(s: Schema, n: number, layout: number) {
+  uint(layout, 4, 1);
+  uint(s.id, 0xffffffff, 1);
+  uint(s.version, 0xffffffff, 1);
+  uint(s.fields.length, 1024, 1);
+  uint(n, 100000);
+  check(n * s.fields.length <= 1_000_000, "cell limit");
+  let prev = 0,
+    width = 0;
+  for (const f of s.fields) {
+    uint(f.id, 65535, prev + 1);
+    uint(f.kind, 13, 1);
+    uint(f.mode ?? 0, 2);
+    uint(f.maxLen ?? 0, f.kind <= 11 ? 0 : 0xffffffff);
+    uint(f.tag ?? 0);
+    if (layout === 2) width += size(f) + (f.mode ? 1 : 0);
+    prev = f.id;
+  }
+  check(n * width + 24 + s.fields.length * 12 <= maxBytes, "fixed byte limit");
+}
+function view(b: Uint8Array) {
+  return new DataView(b.buffer, b.byteOffset, b.length);
+}
+
+class Reader {
+  b: Uint8Array;
+  dv: DataView;
+  at = 0;
+  constructor(b: Uint8Array) {
+    this.b = b;
+    this.dv = view(b);
+  }
+  skip(n: number) {
+    const pos = this.at;
+    check(n >= 0 && this.at + n <= this.b.length, "truncated input");
+    this.at += n;
+    return pos;
+  }
+  take(n: number) {
+    const pos = this.skip(n);
+    return this.b.subarray(pos, pos + n);
+  }
+  end() {
+    check(this.at === this.b.length, "trailing bytes");
+  }
+  byte() {
+    return this.dv.getUint8(this.skip(1));
+  }
+  short() {
+    return this.dv.getUint16(this.skip(2), true);
+  }
+  word() {
+    return this.dv.getUint32(this.skip(4), true);
+  }
+  wide() {
+    return this.dv.getBigUint64(this.skip(8), true);
+  }
+  variable() {
+    let n = 0n;
+    for (let i = 0; i < 10; i++) {
+      const b = this.byte();
+      check(i !== 9 || b <= 1, "varint overflow");
+      n |= BigInt(b & 127) << BigInt(7 * i);
+      if (b < 128) {
+        check(i === 0 || b !== 0, "overlong varint");
+        return n;
+      }
+    }
+    throw new RangeError("varint");
+  }
+  value(f: Field, layout: number): Cell {
+    const k = f.kind;
+    if (k >= 12) {
+      const n = layout === 4 ? Number(this.variable()) : this.word();
+      check(n <= maxValue && (!f.maxLen || n <= f.maxLen), "value length");
+      const b = this.take(n);
+      return k === 12 ? utf8.decode(b) : Uint8Array.from(b);
+    }
+    if (k <= 8 && layout === 4) {
+      const encoded = this.variable();
+      check(encoded < 1n << BigInt(8 * sizes[k]), "integer range");
+      const v = k <= 4 ? encoded : (encoded >> 1n) ^ -(encoded & 1n);
+      return sizes[k] === 8 ? v : Number(v);
+    }
+    const at = this.skip(sizes[k]);
+    switch (k) {
+      case 1:
+        return this.dv.getUint8(at);
+      case 2:
+        return this.dv.getUint16(at, true);
+      case 3:
+        return this.dv.getUint32(at, true);
+      case 4:
+        return this.dv.getBigUint64(at, true);
+      case 5:
+        return this.dv.getInt8(at);
+      case 6:
+        return this.dv.getInt16(at, true);
+      case 7:
+        return this.dv.getInt32(at, true);
+      case 8:
+        return this.dv.getBigInt64(at, true);
+      case 9:
+      case 10: {
+        const v =
+          k === 9 ? this.dv.getFloat32(at, true) : this.dv.getFloat64(at, true);
+        check(Number.isFinite(v), "nonfinite");
+        return v;
+      }
+      case 11: {
+        const val = this.dv.getUint8(at);
+        check(val < 2, "boolean");
+        return val === 1;
+      }
+      default:
+        throw new RangeError("kind");
+    }
+  }
+  cell(f: Field, layout: number): Cell | undefined {
+    const tag = f.mode ? this.byte() : 2;
+    check(tag === 1 || tag === 2 || (tag === 0 && f.mode === 2), "presence");
+    const body = layout === 2 ? new Reader(this.take(size(f))) : this;
+    const result =
+      tag === 2 ? body.value(f, layout) : tag === 1 ? null : undefined;
+    if (layout === 2) {
+      while (body.at < body.b.length) check(body.byte() === 0, "padding");
+    }
+    return result;
+  }
+}
+
+/** Load a trusted, zero-row General frame distributed with the application. */
+export function schemaFromTemplate(template: Uint8Array): Schema {
+  const r = new Reader(template);
+  check(
+    r.word() === 0x31465343 && r.byte() === Layout.General && r.byte() === 0,
+    "schema template",
+  );
+  const count = r.short();
+  uint(count, 1024, 1);
+  const id = r.word(),
+    version = r.word();
+  check(r.word() === 0 && r.word() === 0, "nonempty template");
+  const fields: Field[] = [];
+  for (let i = 0; i < count; i++) {
+    fields.push({
+      id: r.short(),
+      kind: r.byte(),
+      mode: r.byte(),
+      maxLen: r.word(),
+      tag: r.word(),
+    });
+  }
+  r.end();
+  const schema = { id, version, fields };
+  limits(schema, 0, Layout.General);
+  return schema;
+}
+
+/** Read a complete frame. 64-bit integers use bigint. */
+export function decode(s: Schema, input: Uint8Array): Row[] {
+  check(input.length <= maxBytes, "byte limit");
+  const r = new Reader(input);
+  check(r.word() === 0x31465343, "magic");
+  const layout = r.byte();
+  check(
+    r.byte() === 0 &&
+      r.short() === s.fields.length &&
+      r.word() === s.id &&
+      r.word() === s.version,
+    "schema",
+  );
+  const n = r.word(),
+    len = r.word();
+  limits(s, n, layout);
+  for (const f of s.fields) {
+    check(
+      r.short() === f.id &&
+        r.byte() === f.kind &&
+        r.byte() === (f.mode ?? 0) &&
+        r.word() === (f.maxLen ?? 0) &&
+        r.word() === (f.tag ?? 0),
+      "descriptor",
+    );
+  }
+  check(len >= n * s.fields.length, "cell count");
+  const body = new Reader(r.take(len));
+  r.end();
+  const cols: Reader[] = [];
+  if (layout === 3) {
+    const offsets = Array.from({ length: s.fields.length + 1 }, () =>
+      body.word(),
+    );
+    check(
+      offsets[0] === 0 && offsets.at(-1) === len - body.at,
+      "column offsets",
+    );
+    s.fields.forEach((_, i) =>
+      cols.push(new Reader(body.take(offsets[i + 1] - offsets[i]))),
+    );
+    body.end();
+  }
+  const rows: Row[] = [];
+  for (let j = 0; j < n; j++) {
+    const row: Row = {};
+    for (const [i, f] of s.fields.entries()) {
+      const v = (cols[i] ?? body).cell(f, layout);
+      if (v !== undefined) row[f.id] = v;
+    }
+    rows.push(row);
+  }
+  body.end();
+  for (const col of cols) col.end();
+  return rows;
+}
+
+class Writer {
+  b = new Uint8Array(512);
+  dv = view(this.b);
+  pos = 0;
+  reserve(n: number) {
+    const start = this.pos,
+      end = start + n;
+    check(n >= 0 && end <= maxBytes, "byte limit");
+    if (end > this.b.length) {
+      const next = new Uint8Array(
+        Math.min(maxBytes, Math.max(this.b.length * 2, end)),
+      );
+      next.set(this.b);
+      this.b = next;
+      this.dv = view(next);
+    }
+    this.pos = end;
+    return start;
+  }
+  byte(v: number) {
+    const at = this.reserve(1);
+    this.b[at] = v;
+  }
+  short(v: number) {
+    const at = this.reserve(2);
+    this.dv.setUint16(at, v, true);
+  }
+  word(v: number) {
+    const at = this.reserve(4);
+    this.dv.setUint32(at, v, true);
+  }
+  variable(n: bigint) {
+    while (n >= 128n) {
+      this.byte(Number(n & 127n) | 128);
+      n >>= 7n;
+    }
+    this.byte(Number(n));
+  }
+  integer(k: number, v: Cell, layout: number) {
+    const bits = 8 * sizes[k],
+      signed = k > 4;
+    let n: bigint;
+    if (bits === 64) {
+      check(typeof v === "bigint", "64-bit values require bigint");
+      n = v;
+    } else {
+      check(typeof v === "number" && Number.isSafeInteger(v), "integer");
+      n = BigInt(v);
+    }
+    const high = 1n << BigInt(bits - (signed ? 1 : 0));
+    check(n >= (signed ? -high : 0n) && n < high, "integer range");
+    if (layout === 4) {
+      this.variable(!signed ? n : n < 0n ? -2n * n - 1n : 2n * n);
+      return;
+    }
+    const at = this.reserve(sizes[k]);
+    switch (bits) {
+      case 8:
+        this.dv.setUint8(at, Number(n));
+        break;
+      case 16:
+        this.dv.setUint16(at, Number(n), true);
+        break;
+      case 32:
+        this.dv.setUint32(at, Number(n), true);
+        break;
+      case 64:
+        this.dv.setBigUint64(at, n, true);
+        break;
+    }
+  }
+  value(f: Field, v: Cell, layout: number) {
+    const k = f.kind;
+    if (k <= 8) {
+      this.integer(k, v, layout);
+      return;
+    }
+    if (k <= 10) {
+      check(typeof v === "number" && Number.isFinite(v), "float required");
+      const at = this.reserve(sizes[k]);
+      if (k === 9) {
+        check(Number.isFinite(Math.fround(v)), "f32 overflow");
+        this.dv.setFloat32(at, v, true);
+      } else this.dv.setFloat64(at, v, true);
+      return;
+    }
+    if (k === 11) {
+      check(typeof v === "boolean", "boolean required");
+      this.byte(+v);
+      return;
+    }
+    let b: Uint8Array;
+    if (k === 12) {
+      check(
+        typeof v === "string" &&
+          v.length <= maxValue &&
+          !/[\ud800-\udfff]/u.test(v),
+        "valid Unicode required",
+      );
+      b = encoder.encode(v);
+    } else {
+      check(v instanceof Uint8Array, "bytes required");
+      b = v;
+    }
+    check(
+      b.length <= maxValue && (!f.maxLen || b.length <= f.maxLen),
+      "value length",
+    );
+    if (layout === 4) this.variable(BigInt(b.length));
+    else this.word(b.length);
+    const start = this.reserve(b.length);
+    this.b.set(b, start);
+  }
+  cell(f: Field, row: Row, layout: number) {
+    const present = Object.hasOwn(row, f.id);
+    const v = row[f.id];
+    const tag = !present ? 0 : v === null ? 1 : 2;
+    check(
+      tag === 2 || (tag === 1 && f.mode) || (tag === 0 && f.mode === 2),
+      "presence",
+    );
+    if (f.mode) this.byte(tag);
+    const at = this.pos;
+    if (tag === 2) this.value(f, v, layout);
+    if (layout === 2) this.reserve(size(f) - (this.pos - at));
+  }
+}
+
+/** Encode objects keyed by stable numeric field ID. */
+export function encode(
+  s: Schema,
+  rows: readonly Row[],
+  layout: number = Layout.General,
+): Uint8Array {
+  limits(s, rows.length, layout);
+  const ids = new Set(s.fields.map((f) => String(f.id)));
+  for (const row of rows) {
+    check(
+      Reflect.ownKeys(row).every((id) => typeof id === "string" && ids.has(id)),
+      "extra field",
+    );
+  }
+  const w = new Writer();
+  w.word(0x31465343);
+  w.byte(layout);
+  w.byte(0);
+  w.short(s.fields.length);
+  w.word(s.id);
+  w.word(s.version);
+  w.word(rows.length);
+  w.word(0);
+  for (const f of s.fields) {
+    w.short(f.id);
+    w.byte(f.kind);
+    w.byte(f.mode ?? 0);
+    w.word(f.maxLen ?? 0);
+    w.word(f.tag ?? 0);
+  }
+  const start = w.pos;
+  if (layout === 3) {
+    w.reserve(4 * (s.fields.length + 1));
+    const base = w.pos;
+    for (const [i, f] of s.fields.entries()) {
+      for (const row of rows) w.cell(f, row, layout);
+      w.dv.setUint32(start + 4 * (i + 1), w.pos - base, true);
+    }
+  } else {
+    for (const row of rows) for (const f of s.fields) w.cell(f, row, layout);
+  }
+  w.dv.setUint32(20, w.pos - start, true);
+  return w.b.slice(0, w.pos);
+}
+
+/** Return a new snapshot. Objects for unchanged rows are shared. */
+export function applyDelta(
+  schema: Schema,
+  snapshot: Snapshot,
+  bytes: Uint8Array,
+): Snapshot {
+  check(bytes.length <= maxBytes, "byte limit");
+  const r = new Reader(bytes);
+  check(r.word() === 0x31445343, "delta magic");
+  const stream = r.wide(),
+    base = r.wide(),
+    revision = r.wide(),
+    count = r.word(),
+    n = r.word();
+  check(
+    stream === snapshot.stream &&
+      snapshot.revision === base &&
+      revision > base &&
+      count === snapshot.rows.length &&
+      n <= count,
+    "snapshot",
+  );
+  limits(schema, count, 1);
+  const indices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const index = r.word();
+    check(index < count && (i === 0 || index > indices[i - 1]), "delta index");
+    indices.push(index);
+  }
+  const frame = bytes.subarray(r.at);
+  check(
+    frame.length >= 24 &&
+      frame[4] === 1 &&
+      view(frame).getUint32(16, true) === n,
+    "delta layout",
+  );
+  const changes = decode(schema, frame);
+  const rows = snapshot.rows.slice();
+  for (const [i, index] of indices.entries()) rows[index] = changes[i];
+  return { stream, revision, rows };
+}

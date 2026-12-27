@@ -20,6 +20,10 @@ pub enum Error {
     UnsupportedLayout(u8),
     /// A length cannot be represented or an allocation failed.
     Capacity,
+    /// Peer and local build do not share a layout suitable for this schema.
+    NoCommonLayout,
+    /// The stream, base revision, next revision or row count does not match.
+    SnapshotMismatch,
 }
 
 /// Result returned by the public codec interfaces.
@@ -28,6 +32,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 impl fmt::Display for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SnapshotMismatch => fmt.write_str("snapshot mismatch"),
+            Self::NoCommonLayout => fmt.write_str("no common layout"),
             Self::Magic => fmt.write_str("unknown frame signature or version"),
             Self::Truncated => fmt.write_str("truncated frame"),
             Self::Invalid(reason) => write!(fmt, "invalid {reason}"),

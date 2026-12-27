@@ -1,0 +1,16 @@
+[package]
+name = "serializer-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+custom-serializer = { path = ".." }
+serde = { version = "1.0.228", features = ["derive"] }
+# Enable Serde's field reuse for a like-for-like page refresh baseline.
+serde_derive = { version = "1.0.228", features = ["deserialize_in_place"] }
+serde_json = "1.0.149"
+
+[lints]
+workspace = true

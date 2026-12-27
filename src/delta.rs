@@ -1,0 +1,203 @@
+//! Contiguous revisions of a stable, ordered selection. A stream ID represents
+//! one selection and authority scope. It is not a credential.
+use crate::wire::{header, len32, take, word};
+use crate::{Error, General, Limits, Record, Result, Value};
+
+const PREFIX: usize = 36;
+
+/// A known base for positional row replacements.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snapshot<R> {
+    stream: u64,
+    revision: u64,
+    rows: Vec<R>,
+}
+
+impl<R> Snapshot<R> {
+    /// Create a snapshot. Assign a fresh stream after changing selection or ordering.
+    pub fn new(stream: u64, revision: u64, rows: Vec<R>) -> Self {
+        Self {
+            stream,
+            revision,
+            rows,
+        }
+    }
+    pub fn stream(&self) -> u64 {
+        self.stream
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn rows(&self) -> &[R] {
+        &self.rows
+    }
+    pub fn into_rows(self) -> Vec<R> {
+        self.rows
+    }
+
+    /// Validate all changes before updating the snapshot. Returns the number of replacements.
+    pub fn apply<'a>(&mut self, bytes: &'a [u8]) -> Result<usize>
+    where
+        R: Record<'a>,
+    {
+        self.apply_with_limits(bytes, Limits::default())
+    }
+
+    /// Apply one delta under explicit resource limits.
+    pub fn apply_with_limits<'a>(&mut self, mut bytes: &'a [u8], limits: Limits) -> Result<usize>
+    where
+        R: Record<'a>,
+    {
+        limits.frame(bytes.len())?;
+        if take(&mut bytes, 4)? != b"CSD1" {
+            return Err(Error::Magic);
+        }
+        let stream = wide(&mut bytes)?;
+        let base = wide(&mut bytes)?;
+        let revision = wide(&mut bytes)?;
+        let count = word(&mut bytes)? as usize;
+        if self.stream != stream
+            || self.revision != base
+            || revision <= base
+            || self.rows.len() != count
+        {
+            return Err(Error::SnapshotMismatch);
+        }
+        limits.check(count, R::SCHEMA.fields.len())?;
+        let n = word(&mut bytes)? as usize;
+        if n > count {
+            return Err(Error::Invalid("delta count"));
+        }
+        let index = take(&mut bytes, n.checked_mul(4).ok_or(Error::Capacity)?)?;
+        let positions = || {
+            index
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        };
+        check_indices(positions(), count)?;
+        // Bound decoded storage by the declared change count even for malicious headers.
+        let inner = Limits {
+            max_rows: n,
+            ..limits
+        };
+        let incoming = General::decode_with_limits::<R>(bytes, inner)?;
+        if incoming.len() != n {
+            return Err(Error::Invalid("delta count"));
+        }
+        for (i, row) in positions().zip(incoming) {
+            self.rows[i] = row;
+        }
+        self.revision = revision;
+        Ok(n)
+    }
+}
+
+fn wide(data: &mut &[u8]) -> Result<u64> {
+    Ok(u64::from_le_bytes(take(data, 8)?.try_into().unwrap()))
+}
+
+fn check_indices(indices: impl Iterator<Item = usize>, count: usize) -> Result<()> {
+    let mut min = 0;
+    for index in indices {
+        if index < min || index >= count {
+            return Err(Error::Invalid("delta index"));
+        }
+        min = index + 1;
+    }
+    Ok(())
+}
+
+fn same(a: Value<'_>, b: Value<'_>) -> bool {
+    match (a, b) {
+        (Value::F32(x), Value::F32(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
+        (Value::F64(x), Value::F64(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
+        _ => a == b,
+    }
+}
+
+/// Encode changes to an existing snapshot. The order and membership must stay stable.
+pub struct Delta;
+
+impl Delta {
+    /// Find changes by comparing field representations, including signed zero.
+    pub fn encode<'a, R: Record<'a>>(
+        base: &Snapshot<R>,
+        revision: u64,
+        rows: &[R],
+    ) -> Result<Vec<u8>> {
+        Self::encode_with_limits(base, revision, rows, None, Limits::default())
+    }
+    /// Skip change discovery with a complete, sorted, unique set of changed indices.
+    /// The caller is responsible for completeness. Omitted indices remain unchanged.
+    pub fn encode_known<'a, R: Record<'a>>(
+        base: &Snapshot<R>,
+        revision: u64,
+        rows: &[R],
+        indices: &[usize],
+    ) -> Result<Vec<u8>> {
+        Self::encode_with_limits(base, revision, rows, Some(indices), Limits::default())
+    }
+    /// Omit the index list to discover changes, or provide all changed positions.
+    pub fn encode_with_limits<'a, R: Record<'a>>(
+        base: &Snapshot<R>,
+        revision: u64,
+        rows: &[R],
+        known: Option<&[usize]>,
+        limits: Limits,
+    ) -> Result<Vec<u8>> {
+        if base.rows.len() != rows.len() || revision <= base.revision {
+            return Err(Error::SnapshotMismatch);
+        }
+        R::SCHEMA.validate()?;
+        let fields = R::SCHEMA.fields;
+        limits.check(rows.len(), fields.len())?;
+        let mut found = Vec::new();
+        let indices = if let Some(list) = known {
+            check_indices(list.iter().copied(), rows.len())?;
+            list
+        } else {
+            for (i, (old, new)) in base.rows.iter().zip(rows).enumerate() {
+                for j in 0..fields.len() {
+                    if !same(old.field(j)?, new.field(j)?) {
+                        found.push(i);
+                        break;
+                    }
+                }
+            }
+            &found
+        };
+        let inner = indices
+            .len()
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(PREFIX))
+            .ok_or(Error::Capacity)?;
+        let start = inner
+            .checked_add(crate::wire::HEADER + fields.len() * 12)
+            .ok_or(Error::Capacity)?;
+        limits.frame(start)?;
+        let mut out = Vec::new();
+        out.try_reserve(start)?;
+        out.extend_from_slice(b"CSD1");
+        for num in [base.stream, base.revision, revision] {
+            out.extend_from_slice(&num.to_le_bytes())
+        }
+        out.extend_from_slice(&len32(rows.len())?);
+        out.extend_from_slice(&len32(indices.len())?);
+        for &index in indices {
+            out.extend_from_slice(&len32(index)?)
+        }
+        header::<1>(R::SCHEMA, indices.len(), &mut out)?;
+        let mut writer = crate::RowWriter::<1> {
+            out: &mut out,
+            limits,
+            cursor: start,
+        };
+        for &i in indices {
+            rows[i].visit(&mut writer)?;
+        }
+        writer.out.truncate(writer.cursor);
+        let length = len32(out.len() - start)?;
+        out[inner + 20..inner + 24].copy_from_slice(&length);
+        Ok(out)
+    }
+}

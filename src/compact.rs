@@ -1,14 +1,6 @@
 //! Unsigned LEB128, ZigZag signed integers and canonical byte lengths.
-use crate::{wire::take, Error, Field, Kind, Limits, Result, Value};
+use crate::{wire::take, Error, Field, Kind, Limits, Mode, Result, RowWriter, Value};
 
-#[inline]
-fn var(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 128 {
-        out.push(v as u8 | 128);
-        v >>= 7;
-    }
-    out.push(v as u8)
-}
 #[inline]
 fn number(input: &mut &[u8]) -> Result<u64> {
     let mut value = 0;
@@ -36,30 +28,63 @@ fn unzig(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-pub(crate) fn put(out: &mut Vec<u8>, kind: Kind, v: Value<'_>) -> Result<bool> {
-    match (kind, v) {
-        (Kind::U8, Value::U8(n)) => var(out, u64::from(n)),
-        (Kind::U16, Value::U16(n)) => var(out, u64::from(n)),
-        (Kind::U32, Value::U32(n)) => var(out, u64::from(n)),
-        (Kind::U64, Value::U64(n)) => var(out, n),
-        (Kind::I8, Value::I8(n)) => var(out, zig(i64::from(n))),
-        (Kind::I16, Value::I16(n)) => var(out, zig(i64::from(n))),
-        (Kind::I32, Value::I32(n)) => var(out, zig(i64::from(n))),
-        (Kind::I64, Value::I64(n)) => var(out, zig(n)),
-        (Kind::Text, Value::Text(s)) => blob(out, s.as_bytes())?,
-        (Kind::Bytes, Value::Bytes(b)) => blob(out, b)?,
-        _ => return Ok(false),
+impl<const L: u8> RowWriter<'_, L> {
+    #[inline(always)]
+    pub(crate) fn compact(&mut self, field: Field, v: Value<'_>) -> Result<bool> {
+        let (n, bytes) = match (field.kind, v) {
+            (Kind::U8, Value::U8(x)) => (u64::from(x), &[][..]),
+            (Kind::U16, Value::U16(x)) => (u64::from(x), &[][..]),
+            (Kind::U32, Value::U32(x)) => (u64::from(x), &[][..]),
+            (Kind::U64, Value::U64(x)) => (x, &[][..]),
+            (Kind::I8, Value::I8(x)) => (zig(i64::from(x)), &[][..]),
+            (Kind::I16, Value::I16(x)) => (zig(i64::from(x)), &[][..]),
+            (Kind::I32, Value::I32(x)) => (zig(i64::from(x)), &[][..]),
+            (Kind::I64, Value::I64(x)) => (zig(x), &[][..]),
+            (Kind::Text, Value::Text(s)) => (length(self.limits, field, s.len())?, s.as_bytes()),
+            (Kind::Bytes, Value::Bytes(b)) => (length(self.limits, field, b.len())?, b),
+            _ => return Ok(false),
+        };
+        let mode = usize::from(field.mode != Mode::Required);
+        let size = ((64 - n.leading_zeros()).max(1).div_ceil(7)) as usize;
+        let slot = self.window(
+            (mode + size)
+                .checked_add(bytes.len())
+                .ok_or(Error::Capacity)?,
+        )?;
+        if mode == 1 {
+            slot[0] = 2
+        }
+        let (value, tail) = slot[mode..].split_at_mut(size);
+        match value {
+            [a] => *a = n as u8,
+            [a, b] => {
+                *a = n as u8 | 128;
+                *b = (n >> 7) as u8;
+            }
+            _ => long_varint(value, n),
+        }
+        tail.copy_from_slice(bytes);
+        Ok(true)
     }
-    Ok(true)
 }
-fn blob(out: &mut Vec<u8>, v: &[u8]) -> Result<()> {
-    var(
-        out,
-        u32::try_from(v.len()).map_err(|_| Error::Capacity)?.into(),
-    );
-    out.extend_from_slice(v);
-    Ok(())
+
+#[inline]
+fn length(limits: Limits, field: Field, len: usize) -> Result<u64> {
+    field.check_value(len, limits)?;
+    Ok(u32::try_from(len).map_err(|_| Error::Capacity)?.into())
 }
+
+fn long_varint(out: &mut [u8], mut n: u64) {
+    // The slice length is the exact number of seven-bit groups.
+    let (last, prefix) = out.split_last_mut().unwrap();
+    for b in prefix {
+        *b = n as u8 | 128;
+        n >>= 7;
+    }
+    *last = n as u8;
+}
+
+#[inline(always)]
 pub(crate) fn get<'a>(input: &mut &'a [u8], f: Field, limits: Limits) -> Result<Option<Value<'a>>> {
     let invalid = |_| Error::Invalid("integer range");
     Ok(Some(match f.kind {

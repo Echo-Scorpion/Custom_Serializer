@@ -1,4 +1,4 @@
-use crate::wire::{get, len32, parse, put, take, word};
+use crate::wire::{get, len32, parse, take, word};
 use crate::{Columnar, Error, Field, Limits, Record, Result, Schema, Value};
 
 /// An immutable, validated column stored in a frame.
@@ -81,13 +81,7 @@ impl Columnar {
         let rows = parse::<3>(&mut data, schema, limits)?;
         let columns = split(data, schema, rows)?;
         for (f, &col) in schema.fields.iter().zip(&columns) {
-            let mut cursor = col;
-            for _ in 0..rows {
-                get::<3>(&mut cursor, *f, limits)?;
-            }
-            if !cursor.is_empty() {
-                return Err(Error::Invalid("column length"));
-            }
+            validate_column(*f, col, rows, limits)?;
         }
         Ok(Columns {
             schema,
@@ -98,24 +92,20 @@ impl Columnar {
     }
 }
 
-pub(crate) fn encode<'a, R: Record<'a>>(
+pub(crate) fn encode<'a, R: Record<'a>, const L: u8>(
     rows: &[R],
-    out: &mut Vec<u8>,
-    limits: Limits,
+    writer: &mut crate::RowWriter<'_, L>,
 ) -> Result<()> {
     let fields = R::SCHEMA.fields;
-    let start = out.len();
-    let base = start + (fields.len() + 1) * 4;
-    limits.frame(base)?;
-    out.resize(base, 0);
-    for (i, field) in fields.iter().enumerate() {
-        for row in rows {
-            put::<3>(out, *field, row.field(i)?, limits)?;
-            limits.frame(out.len())?;
-        }
+    let start = writer.cursor;
+    // Reserve the directory once. Entry zero is always zero.
+    writer.window(4 * (fields.len() + 1))?;
+    let base = writer.cursor;
+    for i in 0..fields.len() {
+        R::visit_column(rows, i, writer)?;
         let at = start + 4 * (i + 1);
-        let offset = len32(out.len() - base)?;
-        out[at..at + 4].copy_from_slice(&offset);
+        let offset = len32(writer.cursor - base)?;
+        writer.out[at..at + 4].copy_from_slice(&offset);
     }
     Ok(())
 }
@@ -145,26 +135,62 @@ fn split(mut data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u8]>> {
     Ok(out)
 }
 
-pub(crate) fn decode<'a, R: Record<'a>>(
+pub(crate) fn decode<'a, R: Record<'a>, const REUSE: bool>(
     data: &'a [u8],
     count: usize,
     limits: Limits,
-) -> Result<Vec<R>> {
-    let mut cols = split(data, R::SCHEMA, count)?;
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(count)?;
-    for _ in 0..count {
-        let mut fields = R::SCHEMA.fields.iter().zip(cols.iter_mut());
-        rows.push(R::read(|| {
-            let (f, source) = fields.next().ok_or(Error::SchemaMismatch)?;
-            get::<3>(source, *f, limits)
-        })?);
-        if fields.next().is_some() {
-            return Err(Error::SchemaMismatch);
-        }
-    }
+    source: Schema,
+    rows: &mut Vec<R>,
+) -> Result<()> {
+    let mut cols = split(data, source, count)?;
+    let mut unused = &[][..];
+    let mut reader = crate::RowReader::<3> {
+        row: &mut unused,
+        columns: &mut cols,
+        present: source.fields.len(),
+        limits,
+        index: 0,
+    };
+    reader.fill::<R, REUSE>(rows, count)?;
     if cols.iter().any(|c| !c.is_empty()) {
         return Err(Error::Invalid("column length"));
     }
-    Ok(rows)
+    Ok(())
+}
+
+// Required integer columns have no illegal bit patterns. For those the
+// length is the entire validation. Boolean and float payloads still need
+// domain checks, even for unrequested columns.
+fn validate_column(f: Field, bytes: &[u8], rows: usize, limits: Limits) -> Result<()> {
+    use crate::{Kind, Mode};
+    if f.mode == Mode::Required {
+        if let Some(width) = f.kind.width() {
+            if width.checked_mul(rows) != Some(bytes.len()) {
+                return Err(Error::Invalid("column length"));
+            }
+            let valid = match f.kind {
+                Kind::Bool => bytes.iter().all(|&v| v <= 1),
+                Kind::F32 => bytes
+                    .chunks_exact(4)
+                    .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite()),
+                Kind::F64 => bytes
+                    .chunks_exact(8)
+                    .all(|v| f64::from_le_bytes(v.try_into().unwrap()).is_finite()),
+                _ => true,
+            };
+            return if valid {
+                Ok(())
+            } else {
+                Err(Error::Invalid("column value"))
+            };
+        }
+    }
+    let mut cursor = bytes;
+    for _ in 0..rows {
+        get::<3>(&mut cursor, f, limits)?;
+    }
+    if !cursor.is_empty() {
+        return Err(Error::Invalid("column length"));
+    }
+    Ok(())
 }

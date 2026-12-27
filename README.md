@@ -1,6 +1,15 @@
 # Custom Serializer
 
-Define a Rust record once and choose a binary layout per batch. Read it back as independent values or borrow directly from the frame.
+Define a typed Rust record once, then choose how to store a batch. The same record can produce length-prefixed rows, fixed slots, compact integers or a table of columns. Each frame identifies its schema, version and layout. The Rust library has no runtime dependencies beyond the standard library.
+
+**Private development preview.** Use a path dependency or the source archive. The format is experimental. Registry publishing is disabled. All examples use synthetic data.
+
+## Try it
+
+```sh
+cargo run --locked --example parts
+cargo test --locked
+```
 
 ```rust
 use custom_serializer::{General, Record};
@@ -23,19 +32,42 @@ fn main() -> custom_serializer::Result<()> {
 }
 ```
 
-## Layouts and access
+The derive macro uses field IDs in ascending order. Reordering Rust fields or changing their names preserves their identities. Text lengths are byte counts. Use `&str` and `&[u8]` to borrow from a frame, `String` and `Vec<u8>` to own a copy, or `BoundedText<N>` for small inline strings. An oversized value fails without truncation.
+
+## Choose a layout
 
 | Layout | Best starting point | Trade-off |
 | --- | --- | --- |
 | General | Mixed rows and variable strings | Four bytes per variable length |
 | Fixed | Records with known upper bounds | Reserves the full width even for nulls |
-| Compact | Small integer values or payload budgets | More work for large values |
-| Columnar | Scans and repeated reads of selected fields | An offset directory and per-column encoding |
+| Compact | Small integer values or payload budgets | More work for large integers |
+| Columnar | Scans and repeated reads of selected fields | A directory and one pass per column |
 
-Use borrowed `&str` and `&[u8]` fields to reference immutable input, or `String` and `Vec<u8>` to own a copy. Every layout also supports `encode_into` to reuse the caller's output capacity. A failed write clears the destination.
+Choose directly with `General::encode`, set a default with `#[record(id = 17, version = 1, layout = "compact")]`, or call `Layout::select::<Part>(Goal::Scan, &peer_layouts)`. Selection uses the declared schema and allowed layouts once per batch. It never probes incoming data to guess the format. A goal is a preference. Use an explicit layout for a hard requirement. The [workflow example](examples/workflow.rs) covers negotiation, column access, reusable storage and deltas.
 
-## Development
+For a single row, `Fixed::index::<Part>(&bytes)?.get(i)?` checks frame structure and reads just that slot. Invalid contents in other rows are detected only when those rows are read. Use `Fixed::decode` to validate everything eagerly.
 
-Use Rust 1.85 or newer. Run `cargo test --locked --workspace` from the repository root. Runtime code uses the standard library. The optional derive macro uses syn, quote and proc-macro2. General is always available. Enable additional layouts with Cargo features.
+All layouts support `encode_into`. It replaces a vector's contents while retaining usable capacity. A failed write clears the destination. For page refreshes, `General::decode_into(&bytes, &mut rows)` and its counterparts can reuse existing `String` and `Vec<u8>` storage. Errors clear the entire destination. To preserve a previous page, decode separately and swap on success. Call `custom_serializer::decode::<Part>(&frame)` to dispatch from a checked layout ID. Use a layout-specific reader to reject other formats.
 
-Read the [wire format](docs/format.md), [glossary](GLOSSARY.md) and [verification plan](docs/verification.md). The library is in private development. Publishing is disabled and an open-source license has yet to be chosen.
+You can export the Rust schema with `General::encode::<Part>(&[])?` and load this template in [Python or TypeScript](bindings/README.md#export-the-schema-once). Both clients keep the same field IDs and bounds without copying the declaration into another language.
+
+## Model the values
+
+- `Option<T>` distinguishes a nullable field from a present value. `Presence<T>` adds an explicit missing state. False, zero and empty text remain values.
+- The built-in types cover signed and unsigned integers through 64 bits, finite floats, booleans, UTF-8 and bytes. Wire order is little-endian.
+- Implement `Wire` for your own types or use `#[field(id = 5, with = AdapterType)]` for a field-specific conversion. Preserve exact amounts as scaled integers or text with a semantic tag. See [a checked conversion](tests/adapters.rs).
+- Normal decoding requires matching versions and descriptors. `decode_compatible` accepts an older descriptor prefix only when all new fields permit omission. See the [compatibility rules](docs/format.md).
+- Keep a `Snapshot` for an ordered selection. `Delta::encode` compares records and `Delta::encode_known` accepts trusted change positions. A receiver validates the entire patch before changing the snapshot.
+
+## Build and quality
+
+Use Rust 1.85 or newer. General is always available. Optional Cargo features are `derive`, `fixed`, `compact`, `columnar` and `delta`, all enabled by default. For a minimal build run `cargo build --locked -p custom-serializer --no-default-features`.
+
+| Task | Command |
+| --- | --- |
+| Fast local verification | `python tools/check.py --quick` |
+| Full Rust and cross-language verification | `python tools/check.py` |
+| Reproduce timings and retain samples | `python tools/bench.py` |
+| Create a private release candidate | `python tools/package.py` |
+
+The [development guide](docs/development.md) lists prerequisites, feature combinations, release gates and the private consumer setup. The [performance guide](docs/performance.md) separates measured gains from goals. See [portable codecs](bindings/README.md), [verification](docs/verification.md), [security](SECURITY.md), [contributing](CONTRIBUTING.md) and the [glossary](GLOSSARY.md).

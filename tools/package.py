@@ -1,0 +1,238 @@
+"""Build private, reproducible source bundles and verify both unpacked crates.
+
+No registry write, upload or release is performed by this script.
+"""
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))["workspace"][
+    "package"
+]["version"]
+NAMES = ("custom-serializer-derive", "custom-serializer")
+
+# Ship just the source required to build, test, benchmark and use the library.
+# A private checkout can also contain local research and operational fixtures.
+FILES = {
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    "ruff.toml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "GLOSSARY.md",
+    "NOTICE.md",
+    "docs/api.md",
+    "docs/format.md",
+    "docs/performance.md",
+    "docs/development.md",
+    "docs/verification.md",
+    "bindings/README.md",
+    "vectors/v1.txt",
+    "bindings/typescript/package.json",
+    "bindings/typescript/package-lock.json",
+    "bindings/typescript/tsconfig.json",
+    "bindings/typescript/index.ts",
+    "bindings/typescript/test.mjs",
+    "bindings/python/custom_serializer.py",
+    "bindings/python/test_vectors.py",
+    "benchmarks/Cargo.toml",
+    "crates/derive/Cargo.toml",
+}
+SOURCES = ("src/", "tests/", "examples/", "benchmarks/src/", "crates/derive/src/")
+
+
+def source_list():
+    yield from sorted(FILES)
+    for root in SOURCES:
+        for file in sorted((ROOT / root).rglob("*.rs")):
+            yield file.relative_to(ROOT).as_posix()
+    for path in ("tools/*.py", "docs/adr/*.md"):
+        for file in sorted(ROOT.glob(path)):
+            yield file.relative_to(ROOT).as_posix()
+
+
+def require_clean_source():
+    # Unrelated work outside the distribution list must never enter a package.
+    tracked = set(
+        subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
+        .decode("utf8")
+        .split("\0")
+    )
+    sources = list(source_list())
+    if not set(sources).issubset(tracked):
+        raise ValueError(
+            "commit all package inputs or use --allow-dirty for a rehearsal"
+        )
+    changes = subprocess.check_output(
+        ["git", "status", "--porcelain=v1", "--", *sources], cwd=ROOT
+    )
+    if changes:
+        raise ValueError("package inputs differ from HEAD")
+
+
+def write_zip(path):
+    with zipfile.ZipFile(path, "w") as z:
+        for name in source_list():
+            f = ROOT / name
+            if (
+                not f.is_file()
+                or f.is_symlink()
+                or not f.resolve().is_relative_to(ROOT)
+            ):
+                raise ValueError(f"invalid source file {name}")
+            info = zipfile.ZipInfo("custom-serializer-" + VERSION + "/" + name)
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            # Only portable text source is admitted.
+            data = f.read_text(encoding="utf-8")
+            if "\x00" in data:
+                raise ValueError(f"binary source file {name}")
+            z.writestr(info, data.encode("utf8"), compress_type=zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(path) as z:
+        if z.testzip() is not None:
+            raise ValueError("source archive failed CRC check")
+
+
+def unpack_crate(path, dest):
+    with tarfile.open(path, "r:gz") as t:
+        for member in t:
+            name = Path(member.name)
+            if (
+                not member.isfile()
+                or name.parts[0] != path.stem
+                or ".." in name.parts
+                or name.is_absolute()
+            ):
+                raise ValueError("invalid crate member")
+            if name.suffix not in {".rs", ".md", ".lock", ".toml", ".orig", ".json"}:
+                raise ValueError(f"unexpected package member {name}")
+            f = dest / name
+            f.parent.mkdir(exist_ok=True, parents=True)
+            with f.open("xb") as out:
+                shutil.copyfileobj(t.extractfile(member), out)
+    return dest / path.stem
+
+
+def checksums(dest):
+    files = sorted([*dest.glob("*.zip"), *dest.glob("*.crate")])
+    expected = {f"{name}-{VERSION}.crate" for name in NAMES}
+    expected.add(f"custom-serializer-{VERSION}-source.zip")
+    if {f.name for f in files} != expected or any(f.is_symlink() for f in files):
+        raise ValueError("expected the two versioned crate files and one source ZIP")
+    return "".join(
+        hashlib.sha256(f.read_bytes()).hexdigest() + "  " + f.name + "\n" for f in files
+    )
+
+
+def build(temp, offline, dirty):
+    stage = temp / "release"
+    stage.mkdir()
+    archive = stage / ("custom-serializer-" + VERSION + "-source.zip")
+    write_zip(archive)
+    with zipfile.ZipFile(archive) as z:
+        z.extractall(temp / "source")
+    source = temp / "source" / ("custom-serializer-" + VERSION)
+    env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET / "packaging")}
+    env.setdefault("CARGO_BUILD_JOBS", "1")
+
+    def cargo(*args, cwd=ROOT):
+        subprocess.run(
+            ["cargo", *args, *(["--offline"] if offline else [])],
+            cwd=cwd,
+            env=env,
+            check=True,
+        )
+
+    # A separate private crate cannot be resolved from the public index.
+    # Verify the actual archived derive code through a temporary local patch.
+    def local_derive(directory):
+        return [
+            "--config",
+            'patch.crates-io.custom-serializer-derive.path="'
+            + directory.as_posix()
+            + '"',
+        ]
+
+    cfg = []
+    for name in NAMES:
+        cargo(
+            "package",
+            "--locked",
+            "--no-verify",
+            "-p",
+            name,
+            # Keep the patch identical to the workspace dependency during packaging.
+            *(local_derive(ROOT / "crates/derive") if name == NAMES[1] else []),
+            *(["--allow-dirty"] if dirty else []),
+        )
+        file = name + "-" + VERSION + ".crate"
+        crate = stage / file
+        shutil.copyfile(TARGET / "packaging/package" / file, crate)
+        extracted = unpack_crate(crate, temp / "crates")
+        if name == NAMES[0]:
+            cfg = local_derive(extracted)
+        else:
+            cargo("test", "--quiet", "--locked", "--all-features", *cfg, cwd=extracted)
+            cargo(
+                "check",
+                "--quiet",
+                "--locked",
+                "--no-default-features",
+                "--lib",
+                *cfg,
+                cwd=extracted,
+            )
+    cargo("run", "--quiet", "--locked", "--example", "parts", cwd=source)
+    sums = checksums(stage)
+    (stage / "SHA256SUMS").write_bytes(sums.encode("ascii"))
+    print(sums, flush=True)
+    return stage
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--offline", action="store_true")
+    p.add_argument(
+        "--allow-dirty", action="store_true", help="Local packaging rehearsal only"
+    )
+    p.add_argument("--output", type=Path, default=ROOT / "dist" / VERSION)
+    p.add_argument("--verify", action="store_true")
+    p.add_argument("--tag", help="If supplied must match the workspace version")
+    args = p.parse_args()
+    if args.tag and args.tag != "v" + VERSION:
+        p.error("tag and version do not match")
+    if args.tag and args.allow_dirty:
+        p.error("a tagged build requires a clean checkout")
+    dest = args.output.resolve()
+    if args.verify:
+        if checksums(dest) != (dest / "SHA256SUMS").read_text(encoding="ascii"):
+            raise ValueError("package checksums disagree")
+        print("Verified private release", VERSION)
+        return
+    if dest.exists():
+        p.error("choose a new output directory to avoid replacing earlier artifacts")
+    if not args.allow_dirty:
+        require_clean_source()
+    TARGET.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="custom-serializer-") as temp:
+        stage = build(Path(temp), args.offline, args.allow_dirty)
+        shutil.copytree(stage, dest)
+    print(dest, flush=True)
+
+
+if __name__ == "__main__":
+    main()

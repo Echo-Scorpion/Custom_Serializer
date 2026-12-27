@@ -16,14 +16,29 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let name = input.ident;
     let mut id = None;
     let mut version = None;
+    let mut preferred = None;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("record")) {
         attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("layout") {
+                if preferred.is_some() {
+                    return Err(meta.error("duplicate layout"));
+                }
+                let name = meta.value()?.parse::<syn::LitStr>()?;
+                preferred = Some(match name.value().as_str() {
+                    "general" => quote!(General),
+                    "fixed" => quote!(Fixed),
+                    "compact" => quote!(Compact),
+                    "columnar" => quote!(Columnar),
+                    _ => return Err(meta.error("unknown record layout")),
+                });
+                return Ok(());
+            }
             let slot = if meta.path.is_ident("id") {
                 &mut id
             } else if meta.path.is_ident("version") {
                 &mut version
             } else {
-                return Err(meta.error("expected id or version"));
+                return Err(meta.error("expected id, version or layout"));
             };
             let n = meta.value()?.parse::<LitInt>()?.base10_parse::<u32>()?;
             if n == 0 || slot.replace(n).is_some() {
@@ -65,8 +80,16 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         let mut fid = None;
         let mut width = None;
         let mut tag = None;
+        let mut custom = None;
         for a in f.attrs.iter().filter(|a| a.path().is_ident("field")) {
             a.parse_nested_meta(|meta| {
+                if meta.path.is_ident("with") {
+                    if custom.is_some() {
+                        return Err(meta.error("duplicate adapter"));
+                    }
+                    custom = Some(meta.value()?.parse::<syn::Path>()?);
+                    return Ok(());
+                }
                 if meta.path.is_ident("max_len") || meta.path.is_ident("tag") {
                     let slot = if meta.path.is_ident("max_len") {
                         &mut width
@@ -80,7 +103,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                     return Ok(());
                 }
                 if !meta.path.is_ident("id") {
-                    return Err(meta.error("expected id, max_len or tag"));
+                    return Err(meta.error("expected id, max_len, tag or with"));
                 }
                 let v = meta.value()?.parse::<LitInt>()?.base10_parse::<u16>()?;
                 if v == 0 || fid.replace(v).is_some() {
@@ -93,7 +116,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         if sorted.contains_key(&fid) {
             return Err(Error::new_spanned(key, "duplicate field id"));
         }
-        sorted.insert(fid, (key, f.ty, width, tag));
+        sorted.insert(fid, (key, f.ty, width, tag, custom));
     }
     if sorted.is_empty() {
         return Err(Error::new_spanned(name, "record must have a field"));
@@ -101,27 +124,85 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let mut descriptors = Vec::new();
     let mut access = Vec::new();
     let mut build = Vec::new();
-    for (i, (fid, (key, ty, width, tag))) in sorted.into_iter().enumerate() {
-        let adapter = quote!(<#ty as ::custom_serializer::Wire<#lt>>);
+    let mut writes = Vec::new();
+    let mut updates = Vec::new();
+    let mut cols = Vec::new();
+    for (i, (fid, (key, ty, width, tag, custom))) in sorted.into_iter().enumerate() {
+        let adapter = match custom {
+            None => quote!(<#ty as ::custom_serializer::Wire<#lt>>),
+            Some(path) => quote!(<#path as ::custom_serializer::Adapter<#lt,#ty>>),
+        };
         let max_len = width.map_or_else(|| quote!(#adapter::MAX_LEN), |n| quote!(#n));
         let tag = tag.map_or_else(|| quote!(#adapter::TAG), |n| quote!(#n));
-        descriptors.push(quote!(::custom_serializer::Field{id:#fid,kind:#adapter::KIND,mode:#adapter::MODE,max_len:#max_len,tag:#tag}));
-        access.push(quote!(#i=>#adapter::as_value(&self.#key)));
-        build.push(quote!(#key:#adapter::from_value(next()?)?));
-    }
-    Ok(quote!(
-        impl<#lt> ::custom_serializer::Record<#lt> for #name #ty_params {
-            const SCHEMA: ::custom_serializer::Schema=::custom_serializer::Schema{
-                id:#id,version:#version,fields:&[#(#descriptors),*]
-            };
-            #[inline]
-            fn field(&self,index:usize)->::custom_serializer::Result<::custom_serializer::Value<'_>>{
-                match index {#(#access,)* _=>Err(::custom_serializer::Error::SchemaMismatch)}
+        let field = quote!(<Self as ::custom_serializer::Record<#lt>>::SCHEMA.fields[#i]);
+        descriptors.push(quote!(::custom_serializer::Field {
+            id: #fid, kind: #adapter::KIND, mode: #adapter::MODE, max_len: #max_len, tag: #tag
+        }));
+        writes.push(quote!(writer.cell(#field, #adapter::as_value(&self.#key)?)?;));
+        cols.push(quote!(#i => {
+            for row in rows {
+                writer.cell(#field, #adapter::as_value(&row.#key)?)?;
             }
+        }));
+        access.push(quote!(#i => #adapter::as_value(&self.#key)));
+        updates.push(quote!(#adapter::update(&mut self.#key, reader.cell(#field)?)?;));
+        build.push(quote!(#key: #adapter::from_value(reader.cell(#field)?)?));
+    }
+    let hint = preferred.map(|layout| {
+        quote!(
+            const PREFERRED: ::custom_serializer::Layout = ::custom_serializer::Layout::#layout;
+        )
+    });
+    Ok(quote! {
+        impl<#lt> ::custom_serializer::Record<#lt> for #name #ty_params {
+            #hint
+            const SCHEMA: ::custom_serializer::Schema = ::custom_serializer::Schema {
+                id: #id, version: #version, fields: &[#(#descriptors),*]
+            };
+
             #[inline]
-            fn read(mut next:impl FnMut()->::custom_serializer::Result<::custom_serializer::Value<#lt>>)->::custom_serializer::Result<Self>{
-                Ok(Self{#(#build),*})
+            fn field(&self, index: usize) -> ::custom_serializer::Result<::custom_serializer::Value<'_>> {
+                match index {
+                    #(#access,)*
+                    _ => ::core::result::Result::Err(::custom_serializer::Error::SchemaMismatch)
+                }
+            }
+
+            #[inline(always)]
+            fn visit<const __L: u8>(
+                &self,
+                writer: &mut ::custom_serializer::RowWriter<'_, __L>,
+            ) -> ::custom_serializer::Result<()> {
+                #(#writes)*
+                ::core::result::Result::Ok(())
+            }
+
+            #[inline(always)]
+            fn visit_column<const __L: u8>(
+                rows: &[Self], index: usize,
+                writer: &mut ::custom_serializer::RowWriter<'_, __L>,
+            ) -> ::custom_serializer::Result<()> {
+                match index {
+                    #(#cols,)*
+                    _ => return ::core::result::Result::Err(::custom_serializer::Error::SchemaMismatch),
+                }
+                ::core::result::Result::Ok(())
+            }
+
+            #[inline(always)]
+            fn read_into<const __L: u8>(
+                &mut self, reader: &mut ::custom_serializer::RowReader<'_, #lt, __L>,
+            ) -> ::custom_serializer::Result<()> {
+                #(#updates)*
+                ::core::result::Result::Ok(())
+            }
+
+            #[inline(always)]
+            fn read<const __L: u8>(
+                reader: &mut ::custom_serializer::RowReader<'_, #lt, __L>,
+            ) -> ::custom_serializer::Result<Self> {
+                ::core::result::Result::Ok(Self { #(#build),* })
             }
         }
-    ))
+    })
 }

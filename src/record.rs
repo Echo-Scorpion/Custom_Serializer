@@ -57,6 +57,23 @@ pub struct Schema {
     pub fields: &'static [Field],
 }
 
+/// Specify the wire representation at a field site. This works for types from
+/// other crates without implementing a foreign trait for a foreign type.
+/// Use a distinct nonzero tag for each custom interpretation of a primitive.
+pub trait Adapter<'de, T> {
+    const KIND: Kind;
+    const MODE: Mode = Mode::Required;
+    const MAX_LEN: u32 = 0;
+    const TAG: u32;
+    fn as_value(input: &T) -> Result<Value<'_>>;
+    fn from_value(value: Value<'de>) -> Result<T>;
+    /// Replace a value during a refresh. Adapters may reuse owned storage.
+    fn update(target: &mut T, value: Value<'de>) -> Result<()> {
+        *target = Self::from_value(value)?;
+        Ok(())
+    }
+}
+
 /// Conversion between one Rust value and its wire representation.
 pub trait Wire<'de>: Sized {
     const KIND: Kind;
@@ -65,13 +82,26 @@ pub trait Wire<'de>: Sized {
     const TAG: u32 = 0;
     fn as_value(&self) -> Result<Value<'_>>;
     fn from_value(value: Value<'de>) -> Result<Self>;
+    /// Replace a value during a refresh. Owned containers can keep their storage.
+    #[inline]
+    fn update(&mut self, value: Value<'de>) -> Result<()> {
+        *self = Self::from_value(value)?;
+        Ok(())
+    }
 }
 
 impl<'de> Wire<'de> for String {
     const KIND: Kind = Kind::Text;
+    #[inline]
+    fn update(&mut self, value: Value<'de>) -> Result<()> {
+        <&str>::from_value(value)?.clone_into(self);
+        Ok(())
+    }
+    #[inline(always)]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Text(self))
     }
+    #[inline(always)]
     fn from_value(value: Value<'de>) -> Result<Self> {
         if let Value::Text(s) = value {
             Ok(s.to_owned())
@@ -131,9 +161,11 @@ primitive!(bool, Bool);
 
 impl<'de> Wire<'de> for &'de str {
     const KIND: Kind = Kind::Text;
+    #[inline(always)]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Text(self))
     }
+    #[inline(always)]
     fn from_value(value: Value<'de>) -> Result<Self> {
         if let Value::Text(s) = value {
             Ok(s)
@@ -144,9 +176,11 @@ impl<'de> Wire<'de> for &'de str {
 }
 impl<'de> Wire<'de> for &'de [u8] {
     const KIND: Kind = Kind::Bytes;
+    #[inline(always)]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Bytes(self))
     }
+    #[inline(always)]
     fn from_value(value: Value<'de>) -> Result<Self> {
         if let Value::Bytes(v) = value {
             Ok(v)
@@ -156,15 +190,31 @@ impl<'de> Wire<'de> for &'de [u8] {
     }
 }
 impl<'de> Wire<'de> for Vec<u8> {
+    #[inline]
+    fn update(&mut self, value: Value<'de>) -> Result<()> {
+        <&[u8]>::from_value(value)?.clone_into(self);
+        Ok(())
+    }
     const KIND: Kind = Kind::Bytes;
+    #[inline(always)]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Bytes(self))
     }
+    #[inline(always)]
     fn from_value(value: Value<'de>) -> Result<Self> {
         <&[u8] as Wire>::from_value(value).map(<[u8]>::to_vec)
     }
 }
 impl<'de, T: Wire<'de>> Wire<'de> for Option<T> {
+    #[inline]
+    fn update(&mut self, value: Value<'de>) -> Result<()> {
+        match (self, value) {
+            (slot, Value::Null) => *slot = None,
+            (Some(current), v) => current.update(v)?,
+            (slot, v) => *slot = Self::from_value(v)?,
+        }
+        Ok(())
+    }
     const KIND: Kind = T::KIND;
     const MAX_LEN: u32 = T::MAX_LEN;
     const TAG: u32 = T::TAG;
@@ -172,12 +222,14 @@ impl<'de, T: Wire<'de>> Wire<'de> for Option<T> {
         assert!(matches!(T::MODE, Mode::Required), "nested optional field");
         Mode::Nullable
     };
+    #[inline(always)]
     fn as_value(&self) -> Result<Value<'_>> {
         match self {
             Some(t) => t.as_value(),
             None => Ok(Value::Null),
         }
     }
+    #[inline(always)]
     fn from_value(v: Value<'de>) -> Result<Self> {
         if v == Value::Null {
             Ok(None)
@@ -187,6 +239,16 @@ impl<'de, T: Wire<'de>> Wire<'de> for Option<T> {
     }
 }
 impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
+    #[inline]
+    fn update(&mut self, value: Value<'de>) -> Result<()> {
+        match (self, value) {
+            (slot, Value::Null) => *slot = Self::Null,
+            (slot, Value::Missing) => *slot = Self::Missing,
+            (Self::Value(current), v) => current.update(v)?,
+            (slot, v) => *slot = Self::from_value(v)?,
+        }
+        Ok(())
+    }
     const KIND: Kind = T::KIND;
     const MAX_LEN: u32 = T::MAX_LEN;
     const TAG: u32 = T::TAG;
@@ -194,6 +256,7 @@ impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
         assert!(matches!(T::MODE, Mode::Required), "nested optional field");
         Mode::Optional
     };
+    #[inline(always)]
     fn as_value(&self) -> Result<Value<'_>> {
         match self {
             Self::Missing => Ok(Value::Missing),
@@ -201,6 +264,7 @@ impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
             Self::Value(t) => t.as_value(),
         }
     }
+    #[inline(always)]
     fn from_value(v: Value<'de>) -> Result<Self> {
         match v {
             Value::Missing => Ok(Self::Missing),
@@ -213,8 +277,38 @@ impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
 /// A row that can be accessed and constructed in increasing field-ID order.
 pub trait Record<'de>: Sized {
     const SCHEMA: Schema;
+    /// Layout preference used for automatic selection.
+    const PREFERRED: crate::Layout = crate::Layout::General;
     fn field(&self, index: usize) -> Result<Value<'_>>;
-    fn read(next: impl FnMut() -> Result<Value<'de>>) -> Result<Self>;
+
+    /// Visit cells in descriptor order. Derived records unroll this loop.
+    #[doc(hidden)]
+    fn visit<const L: u8>(&self, writer: &mut crate::RowWriter<'_, L>) -> Result<()> {
+        for i in 0..Self::SCHEMA.fields.len() {
+            writer.cell(Self::SCHEMA.fields[i], self.field(i)?)?;
+        }
+        Ok(())
+    }
+
+    /// Select the field once for a full column.
+    #[doc(hidden)]
+    fn visit_column<const L: u8>(
+        rows: &[Self],
+        index: usize,
+        writer: &mut crate::RowWriter<'_, L>,
+    ) -> Result<()> {
+        for row in rows {
+            writer.cell(Self::SCHEMA.fields[index], row.field(index)?)?;
+        }
+        Ok(())
+    }
+    /// Replace an existing row, optionally reusing field storage.
+    #[doc(hidden)]
+    fn read_into<const L: u8>(&mut self, reader: &mut crate::RowReader<'_, 'de, L>) -> Result<()> {
+        *self = Self::read(reader)?;
+        Ok(())
+    }
+    fn read<const L: u8>(reader: &mut crate::RowReader<'_, 'de, L>) -> Result<Self>;
 }
 impl Kind {
     /// Byte width of a scalar in the uncompressed layouts.

@@ -1,0 +1,138 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { encode, decode, applyDelta, schemaFromTemplate } from "./index.ts";
+
+const schema = {
+  id: 413,
+  version: 2,
+  fields: [
+    { id: 1, kind: 12, maxLen: 16, tag: 12 },
+    { id: 2, kind: 8 },
+    { id: 3, kind: 4 },
+    { id: 4, kind: 10 },
+    { id: 6, kind: 12, mode: 2, maxLen: 19 },
+    { id: 7, kind: 11, mode: 1 },
+    { id: 8, kind: 13, maxLen: 5 },
+    { id: 9, kind: 9 },
+    { id: 10, kind: 1 },
+    { id: 11, kind: 2 },
+    { id: 12, kind: 3 },
+    { id: 13, kind: 5 },
+    { id: 14, kind: 6 },
+    { id: 15, kind: 7 },
+  ],
+};
+const rows = [
+  {
+    1: "0001-Ø",
+    2: -(1n << 63n),
+    3: (1n << 64n) - 1n,
+    4: -0,
+    7: false,
+    8: Uint8Array.of(0, 255, 3),
+    9: -1.25,
+    10: 255,
+    11: 65535,
+    12: 4294967295,
+    13: -128,
+    14: -32768,
+    15: -2147483648,
+  },
+  {
+    1: "\ufeff中\0💡",
+    2: (1n << 63n) - 1n,
+    3: 0n,
+    4: 0.125,
+    6: null,
+    7: null,
+    8: new Uint8Array(),
+    9: 0,
+    10: 0,
+    11: 256,
+    12: 127,
+    13: 127,
+    14: 324,
+    15: -8910,
+  },
+  {
+    1: "",
+    2: -1n,
+    3: 128n,
+    4: 123.5,
+    6: "01.2300",
+    7: true,
+    8: Uint8Array.of(1, 2, 3, 4, 5),
+    9: 3.25,
+    10: 1,
+    11: 42,
+    12: 128,
+    13: 0,
+    14: 0,
+    15: 0,
+  },
+];
+const text = readFileSync(
+  new URL("../../vectors/v1.txt", import.meta.url),
+  "ascii",
+);
+const frames = Object.fromEntries(
+  text
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => {
+      const [name, hex] = line.split(" ");
+      return [name, new Uint8Array(Buffer.from(hex, "hex"))];
+    }),
+);
+const template = encode(schema, [], 1);
+assert.deepEqual(template, frames.Template);
+const imported = schemaFromTemplate(template);
+const badKind = template.slice();
+badKind[26] = 255;
+for (const invalid of [
+  template.slice(0, 23),
+  template.slice(0, -1),
+  Uint8Array.from([...template, 1]),
+  frames.General,
+  encode(schema, [], 2),
+  badKind,
+]) {
+  assert.throws(() => schemaFromTemplate(invalid));
+}
+for (const [i, name] of ["General", "Fixed", "Columnar", "Compact"].entries()) {
+  const data = frames[name];
+  assert.deepEqual(decode(schema, data), rows);
+  assert.deepEqual(decode(imported, data), rows);
+  assert.deepEqual(encode(schema, rows, i + 1), data);
+  assert.deepEqual(decode(schema, encode(schema, [], i + 1)), []);
+  for (let n = 0; n < data.length; n++)
+    assert.throws(() => decode(schema, data.subarray(0, n)));
+  assert.throws(() => decode(schema, Uint8Array.from([...data, 0])));
+  for (const invalid of [
+    { 2: 1 },
+    { 3: 1n << 64n },
+    { 1: "\ud800" },
+    { 4: NaN },
+    { 7: 0 },
+    { 1: "💡".repeat(5) },
+    { 999: null },
+    { 9: 1e200 },
+  ]) {
+    assert.throws(() => encode(schema, [{ ...rows[0], ...invalid }], i + 1));
+  }
+}
+const delta = frames.Delta;
+const snapshot = { stream: 915n, revision: 17n, rows };
+const next = applyDelta(schema, snapshot, delta);
+assert.deepEqual(next, {
+  stream: 915n,
+  revision: 19n,
+  rows: [rows[0], { ...rows[1], 6: "Revised" }, rows[2]],
+});
+assert.equal(rows[1][6], null);
+assert.throws(() => applyDelta(schema, next, delta));
+for (let n = 0; n < delta.length; n++)
+  assert.throws(() => applyDelta(schema, snapshot, delta.subarray(0, n)));
+console.log(
+  "TypeScript verified four layouts, delta, limits and all truncations",
+);

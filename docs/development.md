@@ -1,0 +1,42 @@
+# Build and verify
+
+Run commands from the repository root. Install Rust with Cargo, rustfmt and Clippy. The workspace supports Rust 1.85 and later. The quality workflow uses 1.93.0 for stable lint and formatting rules. The portable checks use Python 3.11 or later, Node 24 or later and npm. Local scripts default to one Rust build job to limit peak memory. Use `--jobs 4` on a larger machine.
+
+## Common commands
+
+```sh
+cargo build --locked
+cargo run --locked --example parts
+python tools/check.py --quick
+npm ci --ignore-scripts --prefix bindings/typescript
+python tools/check.py --typecheck
+python tools/bench.py --runs 5
+```
+
+The quick check covers formatting, workspace tests and both usage examples. The full check adds Clippy, a build without optional dependencies, the feature matrix, documentation and portable vectors. Use `--offline` after fetching all Cargo dependencies. Type-checking uses the existing TypeScript installation. CI also checks Python formatting and lint with Ruff 0.17.8 using the repository's `ruff.toml`. The Rust build and ordinary tests do not require npm.
+
+Use `cargo build --locked --release` for an optimized library. The workspace requests thin link-time optimization and one code generation unit in release builds. Consumers control their own release profiles. Measure their actual compiler and target before changing their settings.
+
+## Consumer features
+
+```toml
+[dependencies]
+custom-serializer = { path = "../Custom_Serializer", default-features = false, features = ["derive", "columnar"] }
+```
+
+General, primitive field types, bounds, limits, explicit selection and compatibility reads are always available. `derive` adds the procedural macro. `fixed`, `compact`, `columnar` and `delta` enable independent capabilities. The delta implementation requires only General. The derive macro expects the crate name `custom_serializer`. A consumer that renames the dependency can provide that name with a crate alias.
+
+The Rust library never launches an interpreter or accesses a service. The benchmark is a separate workspace package. To build only the library with its core implementation, use `cargo build --locked -p custom-serializer --no-default-features`.
+
+## Delivery
+
+```sh
+python tools/package.py
+python tools/package.py --verify
+```
+
+A normal package build requires a clean source checkout. For a private rehearsal during development pass `--allow-dirty`. Choose a new output path with `--output PATH` to preserve past builds. The tool checks Cargo's two package archives with a temporary local dependency override and runs an example from a clean source ZIP. It emits both crates, the ZIP and SHA256SUMS. The complete source ZIP is the simplest private distribution because it keeps the path dependency intact. A single crate file cannot resolve the unpublished derive dependency on crates.io.
+
+The [CI workflow](../.github/workflows/ci.yml) checks supported Rust versions, portable vectors and project quality. The [delivery workflow](../.github/workflows/release.yml) verifies a versioned, private release candidate. Pushing an existing reviewed commit under a version tag such as `v0.1.0` in this private repository builds and checks the archives. The workflow retains a candidate artifact for seven days. Only a manual run against the exact version tag with `create_draft` enabled grants a separate job write access and creates a [draft release](https://cli.github.com/manual/gh_release_create). GitHub [requires the workflow on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) to dispatch it manually. No step publishes a release or writes to a public registry. Before a public release choose a license, confirm package names, review all included files, audit dependencies and establish a stability policy. Use an exact reviewed commit and retain the verification logs.
+
+See [Cargo packaging](https://doc.rust-lang.org/cargo/commands/cargo-package.html) and [GitHub workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) for the underlying tools.

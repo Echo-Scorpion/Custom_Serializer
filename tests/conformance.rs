@@ -1,0 +1,116 @@
+#![cfg(feature = "derive")]
+use custom_serializer::{decode, Error, Layout, Limits, Presence, Record};
+
+#[derive(Record, PartialEq, Debug)]
+#[record(id = 101, version = 3)]
+struct Example<'a> {
+    #[field(id = 5)]
+    count: i16,
+    #[field(id = 2, max_len = 20)]
+    key: &'a str,
+    #[field(id = 3)]
+    switch: Presence<bool>,
+    #[field(id = 9, max_len = 15)]
+    data: Option<&'a [u8]>,
+    #[field(id = 10)]
+    value: f32,
+}
+fn layouts() -> impl Iterator<Item = Layout> {
+    [
+        Layout::General,
+        Layout::Fixed,
+        Layout::Columnar,
+        Layout::Compact,
+    ]
+    .into_iter()
+    .filter(|l| l.enabled())
+}
+fn sample() -> [Example<'static>; 2] {
+    [
+        Example {
+            count: -123,
+            key: "A\0💡",
+            switch: Presence::Value(false),
+            data: Some(&[255, 0]),
+            value: 1.5,
+        },
+        Example {
+            count: i16::MAX,
+            key: "Ø",
+            switch: Presence::Missing,
+            data: None,
+            value: -0.0,
+        },
+    ]
+}
+#[test]
+fn every_accepted_mutation_has_the_same_canonical_encoding() {
+    for format in layouts() {
+        let mut buf = format.encode(&sample()).unwrap();
+        for i in 0..buf.len() {
+            assert!(decode::<Example>(&buf[..i]).is_err());
+            let old = buf[i];
+            for b in [0, 1, 2, 3, 19, 127, 128, 132, 192, 255] {
+                buf[i] = b;
+                if let Ok(decoded) = decode::<Example>(&buf) {
+                    let layout = Layout::peek(&buf).unwrap();
+                    assert_eq!(
+                        layout.encode(&decoded).unwrap(),
+                        buf,
+                        "{format:?} byte {i} value {b}"
+                    );
+                }
+                #[cfg(feature = "columnar")]
+                if format == Layout::Columnar {
+                    assert_eq!(
+                        custom_serializer::Columnar::view::<Example>(&buf).is_ok(),
+                        custom_serializer::Columnar::decode::<Example>(&buf).is_ok()
+                    );
+                }
+            }
+            buf[i] = old;
+        }
+        buf.push(0);
+        assert!(decode::<Example>(&buf).is_err());
+    }
+}
+
+#[test]
+fn every_limit_applies_before_returning_records() {
+    for format in layouts() {
+        let rows = sample();
+        let buf = format.encode(&rows).unwrap();
+        let limits = Limits::default();
+        for restrictive in [
+            Limits {
+                max_frame_bytes: buf.len() - 1,
+                ..limits
+            },
+            Limits {
+                max_rows: 1,
+                ..limits
+            },
+            Limits {
+                max_fields: 4,
+                ..limits
+            },
+            Limits {
+                max_cells: 9,
+                ..limits
+            },
+            Limits {
+                max_value_bytes: 4,
+                ..limits
+            },
+            Limits {
+                max_row_storage: 1,
+                ..limits
+            },
+        ] {
+            assert!(matches!(
+                custom_serializer::decode_with_limits::<Example>(&buf, restrictive),
+                Err(Error::Limit(_))
+            ));
+        }
+    }
+}

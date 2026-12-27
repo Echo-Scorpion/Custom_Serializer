@@ -1,0 +1,116 @@
+//! Emit stable frame examples for independent language implementations.
+use custom_serializer::{Delta, Layout, Presence, Record, Snapshot};
+
+#[derive(Record, Debug, Clone, PartialEq)]
+#[record(id = 413, version = 2)]
+struct Entry<'a> {
+    #[field(id = 1, max_len = 16, tag = 12)]
+    code: &'a str,
+    #[field(id = 2)]
+    count: i64,
+    #[field(id = 3)]
+    price: u64,
+    #[field(id = 4)]
+    ratio: f64,
+    #[field(id = 6, max_len = 19)]
+    note: Presence<&'a str>,
+    #[field(id = 7)]
+    checked: Option<bool>,
+    #[field(id = 8, max_len = 5)]
+    bytes: &'a [u8],
+    #[field(id = 9)]
+    temp: f32,
+    #[field(id = 10)]
+    a: u8,
+    #[field(id = 11)]
+    b: u16,
+    #[field(id = 12)]
+    c: u32,
+    #[field(id = 13)]
+    d: i8,
+    #[field(id = 14)]
+    e: i16,
+    #[field(id = 15)]
+    f: i32,
+}
+
+fn emit(name: &str, buf: &[u8]) {
+    print!("{name} ");
+    for byte in buf {
+        print!("{byte:02x}")
+    }
+    println!()
+}
+
+fn main() -> custom_serializer::Result<()> {
+    let mut rows = vec![
+        Entry {
+            code: "0001-Ø",
+            count: i64::MIN,
+            price: u64::MAX,
+            ratio: -0.0,
+            note: Presence::Missing,
+            checked: Some(false),
+            bytes: &[0, 255, 3],
+            temp: -1.25,
+            a: 255,
+            b: 65535,
+            c: u32::MAX,
+            d: -128,
+            e: i16::MIN,
+            f: i32::MIN,
+        },
+        Entry {
+            code: "\u{feff}中\0💡",
+            count: i64::MAX,
+            price: 0,
+            ratio: 0.125,
+            note: Presence::Null,
+            checked: None,
+            bytes: &[],
+            temp: 0.0,
+            a: 0,
+            b: 256,
+            c: 127,
+            d: 127,
+            e: 324,
+            f: -8910,
+        },
+        Entry {
+            code: "",
+            count: -1,
+            price: 128,
+            ratio: 123.5,
+            note: Presence::Value("01.2300"),
+            checked: Some(true),
+            bytes: &[1, 2, 3, 4, 5],
+            temp: 3.25,
+            a: 1,
+            b: 42,
+            c: 128,
+            d: 0,
+            e: 0,
+            f: 0,
+        },
+    ];
+    for layout in [
+        Layout::General,
+        Layout::Fixed,
+        Layout::Columnar,
+        Layout::Compact,
+    ] {
+        let b = layout.encode(&rows)?;
+        let back = custom_serializer::decode::<Entry>(&b)?;
+        assert_eq!(rows, back);
+        assert!(back[0].ratio.is_sign_negative());
+        emit(&format!("{layout:?}"), &b);
+    }
+    emit(
+        "Template",
+        &custom_serializer::General::encode::<Entry>(&[])?,
+    );
+    let snap = Snapshot::new(915, 17, rows.clone());
+    rows[1].note = Presence::Value("Revised");
+    emit("Delta", &Delta::encode(&snap, 19, &rows)?);
+    Ok(())
+}

@@ -36,6 +36,8 @@ Required fields (mode 0) have no prefix. Nullable fields (mode 1) have a one-byt
 
 Emit each record in order, writing each field in descriptor order. Prefix variable-size values with a 32-bit byte count. Exact lengths forbid trailing data.
 
+A template is a General frame with zero rows and zero payload bytes. A receiver can import the descriptors from a trusted application resource and require incoming batches to match them.
+
 ### Fixed
 
 Use row order as in General. Every field has a fixed payload slot plus any presence prefix. Scalars take their native wire width. Text and bytes require a positive bound. A present string or byte sequence uses a 32-bit length, then its bytes, then zeroes up to the declared bound. Null and missing values reserve the entire payload slot and fill it with zeroes. An oversized value fails. Never truncate data to fit.
@@ -51,3 +53,28 @@ Use General ordering and presence. Encode unsigned integers and lengths as short
 ## Reader rules
 
 Check the declared layout, schema identity, version and descriptors before reading cells. Check lengths and resource limits before allocating output. Reject non-finite numbers, invalid UTF-8, invalid boolean or presence tags, inconsistent offsets, padding violations, truncation and surplus bytes. Parsing cannot establish a sender's authority. Applications must perform their own access and business checks.
+
+### Compatible reads
+
+Rust's `decode_compatible` mode accepts older nonzero versions of the same schema when the incoming descriptors are an exact prefix of the requested descriptors. Every additional field must be mode 2. It receives `Presence::Missing`. An older read must never guess the semantics of a field. Newer versions, reordered IDs, changed kinds, new required fields and differing tags fail. Exact mode remains available to all readers. Version declarations are promises by the producer, so changing the meaning of a field must also change its identity or tag.
+
+## Changes to a snapshot
+
+A CSD1 message contains a sorted replacement list and a General frame. All offsets below are bytes. Integers are unsigned little-endian.
+
+| Offset | Width | Meaning |
+| ---: | ---: | --- |
+| 0 | 4 | ASCII `CSD1` |
+| 4 | 8 | Stream ID |
+| 12 | 8 | Exact base revision |
+| 20 | 8 | New revision, strictly greater than the base |
+| 28 | 4 | Total number of rows in the base selection |
+| 32 | 4 | Replacement count k |
+| 36 | 4 × k | Strictly increasing zero-based positions below the row count |
+| 36 + 4 × k | Remaining bytes | One complete General frame of exactly k replacement records |
+
+Check stream, revision, size, position order, schema and all replacement values before applying changes. A zero-replacement change advances the revision. A change replaces whole rows. An omitted field inside a replacement remains omitted. Position identity depends on a stable, ordered selection. Rebuild the snapshot if membership, ordering, query, access or stream changes. Supplying a change list skips discovery and transfers responsibility for its completeness to the producer.
+
+## Resource limits
+
+The Rust defaults allow 64 MiB per frame, 8 MiB per text or byte value, 1,000,000 rows, 1,024 fields, 8,000,000 cells, and 128 MiB for row storage. Row storage limits the contiguous record vector. It excludes child allocations, temporary buffers, allocator overhead and custom conversions. Use tighter limits at application entry points. The [portable implementations](../bindings/README.md) use smaller row and cell limits.
