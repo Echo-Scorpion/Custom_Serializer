@@ -2,7 +2,11 @@
 
 import csv
 import gzip
+import json
+import subprocess
+import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from pathlib import Path
@@ -80,6 +84,57 @@ class Evidence(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
+    def test_archive_rejects_a_stray_readme_even_if_cargo_includes_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for name in package.NAMES:
+                path = root / f"{name}-{package.VERSION}.crate"
+                with tarfile.open(path, "w:gz") as archive:
+                    archive.addfile(tarfile.TarInfo(path.stem + "/local/README.md"))
+                with self.assertRaisesRegex(ValueError, "unexpected package member"):
+                    package.unpack_crate(path, root / "unpack")
+
+    def test_cargo_manifest_rules_exclude_unrelated_nested_files(self):
+        # Exercise Cargo's pattern matching with each real include list, even
+        # when npm has never run and the checkout contains no local extras.
+        for folder in ("", "crates/derive"):
+            with self.subTest(folder=folder), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                manifest = (package.ROOT / folder / "Cargo.toml").read_text(
+                    encoding="utf8"
+                )
+                rules = tomllib.loads(manifest)["package"].get("include")
+                config = (
+                    '[package]\nname="test-package"\nversion="0.1.0"\nedition="2021"\n'
+                )
+                if rules is not None:
+                    config += "include=" + json.dumps(rules) + "\n"
+                (root / "Cargo.toml").write_text(config, encoding="utf8")
+                for source in (
+                    "src/lib.rs",
+                    "src/nested/allowed.rs",
+                    "src/local.md",
+                    "bindings/typescript/node_modules/dependency/README.md",
+                    "extra/SECURITY.md",
+                    "extra/NOTICE.md",
+                    "other/src/unrelated.rs",
+                ):
+                    f = root / source
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(b"")
+                files = (
+                    subprocess.check_output(
+                        ["cargo", "package", "--allow-dirty", "--offline", "--list"],
+                        cwd=root,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    .replace("\\", "/")
+                    .splitlines()
+                )
+                members = {f for f in files if "/" in f}
+                self.assertEqual(members, {"src/lib.rs", "src/nested/allowed.rs"})
+
     def test_source_is_repeatable_and_includes_only_selected_inputs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

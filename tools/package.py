@@ -132,6 +132,24 @@ def write_zip(path):
 
 
 def unpack_crate(path, dest):
+    # Cargo adds manifest and VCS metadata. Everything else must also be
+    # approved for the source ZIP, even if an include pattern regresses.
+    generated = {"Cargo.toml", "Cargo.toml.orig", "Cargo.lock", ".cargo_vcs_info.json"}
+    if path.stem == f"custom-serializer-derive-{VERSION}":
+        allowed = {
+            source.removeprefix("crates/derive/")
+            for source in source_list()
+            if source.startswith("crates/derive/src/")
+        }
+    elif path.stem == f"custom-serializer-{VERSION}":
+        allowed = {
+            source
+            for source in source_list()
+            if source.startswith(("src/", "tests/", "examples/"))
+            or source.endswith(".md")
+        }
+    else:
+        raise ValueError("unexpected crate name")
     with tarfile.open(path, "r:gz") as t:
         for member in t:
             name = Path(member.name)
@@ -142,7 +160,8 @@ def unpack_crate(path, dest):
                 or name.is_absolute()
             ):
                 raise ValueError("invalid crate member")
-            if name.suffix not in {".rs", ".md", ".lock", ".toml", ".orig", ".json"}:
+            rel = name.relative_to(path.stem).as_posix()
+            if rel not in generated and rel not in allowed:
                 raise ValueError(f"unexpected package member {name}")
             f = dest / name
             f.parent.mkdir(exist_ok=True, parents=True)

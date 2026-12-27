@@ -23,11 +23,13 @@ repository.workspace = true
 publish.workspace = true
 description = "Checked binary layouts for typed record batches"
 readme = "README.md"
+# Anchor each pattern at this package. A bare README.md also matches
+# dependency documentation below bindings/typescript/node_modules.
 include = [
-    "src/**", "tests/**", "examples/**", "README.md", "Cargo.toml",
-    "NOTICE.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "GLOSSARY.md",
-    "docs/adoption.md", "docs/api.md", "docs/format.md", "docs/development.md", "docs/performance.md", "docs/verification.md",
-    "bindings/README.md",
+    "/src/**/*.rs", "/tests/**/*.rs", "/examples/**/*.rs", "/README.md", "/Cargo.toml",
+    "/NOTICE.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/GLOSSARY.md",
+    "/docs/adoption.md", "/docs/api.md", "/docs/format.md", "/docs/development.md", "/docs/performance.md", "/docs/verification.md",
+    "/bindings/README.md",
 ]
 
 [[example]]
