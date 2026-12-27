@@ -65,9 +65,22 @@ fn check_corpus() -> custom_serializer::Result<()> {
         input.read_exact(&mut data).expect("read sample");
         let one = custom_serializer::decode_one::<Entry>(&data);
         let scan = custom_serializer::rows::<Entry>(&data);
+        let index = match data.get(4) {
+            Some(1) => Some(custom_serializer::General::index::<Entry>(&data)),
+            Some(4) => Some(custom_serializer::Compact::index::<Entry>(&data)),
+            _ => None,
+        };
         match custom_serializer::decode::<Entry>(&data) {
             Ok(rows) => {
                 assert_eq!(Layout::peek(&data)?.encode(&rows)?, data);
+                if let Some(index) = index {
+                    let index = index?;
+                    assert_eq!(index.len(), rows.len());
+                    assert_eq!(index.copy_range(0..index.len())?, data);
+                    for (i, row) in rows.iter().enumerate() {
+                        assert!(index.get(i)?.expect("missing indexed row").wire_eq(row)?);
+                    }
+                }
                 let mut scan = scan?;
                 for record in &rows {
                     assert!(scan.next().expect("missing record")?.wire_eq(record)?);
@@ -83,6 +96,9 @@ fn check_corpus() -> custom_serializer::Result<()> {
             }
             Err(_) => {
                 assert!(scan.and_then(|reader| reader.finish()).is_err());
+                if let Some(index) = index {
+                    assert!(index.is_err());
+                }
                 assert!(one.is_err());
                 verdicts.push('0');
             }

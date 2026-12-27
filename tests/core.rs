@@ -161,3 +161,54 @@ fn decoding_one_requires_exactly_one_complete_record() {
         Err(Error::Invalid("trailing bytes"))
     );
 }
+
+#[test]
+fn a_checked_index_can_read_and_copy_parts_of_a_variable_frame() {
+    let rows = [Count(2), Count(400), Count(17)];
+    let frame = General::encode(&rows).unwrap();
+    let index = General::index::<Count>(&frame).unwrap();
+    assert_eq!(index.len(), 3);
+    assert!(!index.is_empty());
+    assert_eq!(index.get(1).unwrap(), Some(Count(400)));
+    assert_eq!(index.get(3).unwrap(), None);
+    assert_eq!(index.get(usize::MAX).unwrap(), None);
+    assert_eq!(
+        index.copy_range(1..3).unwrap(),
+        General::encode(&rows[1..]).unwrap()
+    );
+    assert_eq!(
+        index.copy_range(3..3).unwrap(),
+        General::encode::<Count>(&[]).unwrap()
+    );
+    let mut dest = vec![2; 100];
+    let start = 2;
+    for invalid in [start..1, 0..4, 3..usize::MAX, 4..4] {
+        dest.push(42);
+        assert!(index.copy_range_into(invalid, &mut dest).is_err());
+        assert!(dest.is_empty());
+    }
+    let empty = General::encode::<Count>(&[]).unwrap();
+    let idx = General::index::<Count>(&empty).unwrap();
+    assert!(idx.is_empty());
+    assert_eq!(idx.copy_range(0..0).unwrap(), empty);
+}
+
+#[test]
+fn index_charges_offsets_and_one_record_against_the_storage_limit() {
+    let data = General::encode(&[Count(8), Count(9), Count(7)]).unwrap();
+    let mut limits = Limits {
+        max_row_storage: 3 * 4 + std::mem::size_of::<Count>(),
+        ..Limits::default()
+    };
+    assert!(General::index_with_limits::<Count>(&data, limits).is_ok());
+    limits.max_row_storage -= 1;
+    assert!(matches!(
+        General::index_with_limits::<Count>(&data, limits),
+        Err(Error::Limit(_))
+    ));
+    limits.max_row_storage = 0;
+    assert!(
+        General::index_with_limits::<Count>(&General::encode::<Count>(&[]).unwrap(), limits)
+            .is_ok()
+    );
+}

@@ -130,6 +130,31 @@ const TEMPLATE: Schema = TooWide::SCHEMA;
 fn main() { println!("{TEMPLATE:?}"); }
 ```
 
+## Look up a record or forward a range
+
+`General::index` and `Compact::index` validate every record, then keep one 32-bit end offset per row and a reference to the input bytes. A malformed last record prevents access to the first. The explicit `index_with_limits` variant charges the offset table plus one temporary record to `max_row_storage`. As with decoding, the input buffer and separately allocated child values are outside that storage budget. A lookup reruns the typed reader for one row, including custom conversions.
+
+```rust
+use custom_serializer::{General, Record};
+#[derive(Record, Debug, PartialEq)]
+#[record(id = 17, version = 1)]
+struct Part<'a> {
+    #[field(id = 1)]
+    code: &'a str,
+}
+let batch = [Part { code: "A" }, Part { code: "B-2" }];
+let bytes = General::encode(&batch)?;
+let parts = General::index::<Part>(&bytes)?;
+assert_eq!(parts.get(1)?.unwrap().code, "B-2");
+assert!(parts.get(2)?.is_none());
+let mut page = Vec::new();
+parts.copy_range_into(1..2, &mut page)?;
+assert_eq!(page, General::encode(&batch[1..])?);
+# Ok::<(), custom_serializer::Error>(())
+```
+
+Both `copy_range` and `copy_range_into` produce a complete frame with the same schema and layout. The half-open interval may be empty. A reversed or out-of-bounds range fails and clears the destination. The caller must still authorize every record in the result. A different selection needs a different stream. For one pass use `rows`. When enough memory is available, a vector of already decoded records usually wins on subsequent access.
+
 ## Read large responses a row at a time
 
 `rows::<T>(&frame)` validates the envelope first. It then decodes one record per call and borrows text or bytes from the frame. General, Fixed and Compact need no row vector. Columnar keeps one cursor per field. Use `rows_with_limits` to bound the whole frame while allowing just one record's worth of row storage. If you keep every result, your collection will still need memory for those records.

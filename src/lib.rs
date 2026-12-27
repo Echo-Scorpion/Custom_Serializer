@@ -19,7 +19,7 @@ pub use layout::{
 };
 mod record;
 mod rows;
-pub use rows::Rows;
+pub use rows::{RowIndex, Rows};
 #[cfg(feature = "serde")]
 mod serde_support;
 mod slot;
