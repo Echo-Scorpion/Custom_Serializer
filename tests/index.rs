@@ -15,6 +15,51 @@ struct Part<'a> {
     ready: bool,
 }
 
+#[test]
+fn consecutive_endpoints_never_skip_interior_positions_or_wrap() {
+    let mut rows = fixture();
+    for _ in 0..7 {
+        rows.extend(fixture());
+    }
+    let raw = General::encode(&rows).unwrap();
+    let index = General::index::<Part>(&raw).unwrap();
+    let batch = General::prepare(&rows).unwrap();
+    let mut indices = (2..29).collect::<Vec<_>>();
+    for j in 1..indices.len() - 1 {
+        let was = indices[j];
+        for bad in [rows.len(), usize::MAX] {
+            indices[j] = bad;
+            assert!(batch.select(&indices).is_err());
+            assert!(index.select(&indices).is_err());
+        }
+        indices[j] = 0;
+        let expected = indices
+            .iter()
+            .map(|&pos| fixture().remove(pos % 4))
+            .collect::<Vec<_>>();
+        let wire = General::encode(&expected).unwrap();
+        let mut output = Vec::new();
+        batch.copy_selected_into(&indices, &mut output).unwrap();
+        assert_eq!(output, wire);
+        assert!(batch
+            .replaced(&indices, &General::prepare(&expected).unwrap())
+            .is_err());
+        indices[j] = was;
+    }
+    assert_eq!(
+        batch
+            .select(&indices)
+            .unwrap()
+            .segments()
+            .filter(|s| s.frame_offset.is_some())
+            .count(),
+        1
+    );
+    indices[0] = usize::MAX;
+    assert!(batch.select(&indices).is_err());
+    assert!(index.select(&indices).is_err());
+}
+
 #[cfg(feature = "delta")]
 #[test]
 fn prepared_deltas_map_authorized_source_rows_to_distinct_targets() {
