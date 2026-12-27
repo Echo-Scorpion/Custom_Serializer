@@ -15,6 +15,7 @@ python tools/bench.py --runs 5
 python tools/bench.py --sweep --runs 5
 python tools/bench.py --single --runs 5
 python tools/bench.py --index --runs 10
+python tools/bench.py --pages --runs 10
 python tools/pilot.py --debug --demo target/inventory.html
 python tools/pilot.py --batch-output target/grouped-reads
 ```

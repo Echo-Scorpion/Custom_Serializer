@@ -43,6 +43,23 @@ def index_cases():
         yield "index", count, "lookup", "decoded"
 
 
+def page_cases():
+    for n in ("1", "200", "500", "4096"):
+        changes = ("all",) if n == "1" else ("sparse", "tenth", "all")
+        for codec in ("json", "postcard", "general", "compact"):
+            yield "pages", n, "capture", codec
+            for order in ("sorted", "shuffled", "repeated"):
+                for op in ("fresh", "select"):
+                    yield "pages", n, f"{op}_{order}", codec
+            for fraction in changes:
+                for op in ("rebuild", "replace"):
+                    yield "pages", n, f"{op}_{fraction}", codec
+
+
+def fresh_page(operation):
+    return operation.replace("select_", "fresh_").replace("replace_", "rebuild_")
+
+
 def calls(key):
     if key[0] == "index" and key[2] in ("lookup", "page", "serialize_page"):
         return 96
@@ -134,6 +151,8 @@ def load_samples(path):
     quick = counts == {"200"} and not sweep
     if all(key[0] == "index" for key in data):
         cases = index_cases()
+    elif all(key[0] == "pages" for key in data):
+        cases = page_cases()
     elif counts == {"1"}:
         cases = single_cases()
     elif sweep:
@@ -145,6 +164,15 @@ def load_samples(path):
     if set(data) != set(cases):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
+        if key[0] == "pages":
+            fresh = fresh_page(key[2])
+            if sizes[key] != sizes[(*key[:2], fresh, key[3])]:
+                raise ValueError("prepared page length differs from fresh output")
+            if (
+                fresh in ("fresh_sorted", "fresh_shuffled")
+                and sizes[key] != sizes[(*key[:2], "capture", key[3])]
+            ):
+                raise ValueError("inconsistent prepared page lengths")
         if key[0] == "index" and key[3] != "decoded":
             page = key[2] in ("page", "serialize_page")
             full = sizes[("index", key[1], "build", key[3])]
@@ -215,6 +243,22 @@ def summarize(path, *, seen=None):
         tails = [Fraction(highs[control][t], highs[key][t]) for t in trials]
         post = medians.get((*key[:3], "postcard"))
         post_gain = median(post[t] / medians[key][t] for t in trials) if post else None
+        extra = {}
+        if key[0] == "pages":
+            ref = (*key[:2], fresh_page(key[2]))
+
+            def relative(times, codec, ref=ref, key=key):
+                ratios = [
+                    Fraction(times[(*ref, codec)][t], times[key][t]) for t in trials
+                ]
+                return round(float(median(ratios)), 4)
+
+            extra = dict(
+                same_codec_x=relative(medians, key[3]),
+                same_codec_p95_x=relative(highs, key[3]),
+                fresh_json_x=relative(medians, "json"),
+                fresh_postcard_x=relative(medians, "postcard"),
+            )
         yield {
             "ownership": key[0],
             "rows": key[1],
@@ -230,13 +274,16 @@ def summarize(path, *, seen=None):
             "p95_x": round(float(median(tails)), 4),
             "runs_ge10": sum(x >= 10 for x in gains),
             "p95_ge10": sum(x >= 10 for x in tails),
+            **extra,
         }
 
 
 def run(folder, runs, workload, offline):
-    name = {"--single": "serializer-single", "--index": "serializer-index"}.get(
-        workload, "serializer-bench"
-    )
+    name = {
+        "--single": "serializer-single",
+        "--index": "serializer-index",
+        "--pages": "serializer-pages",
+    }.get(workload, "serializer-bench")
     cargo = [
         "cargo",
         "build",
@@ -266,7 +313,7 @@ def run(folder, runs, workload, offline):
     ):
         for run_id in range(1, runs + 1):
             command = [binary, "--raw"]
-            if workload and workload not in ("--single", "--index"):
+            if workload and workload not in ("--single", "--index", "--pages"):
                 command.append(workload)
             text = subprocess.check_output(
                 command,
@@ -321,6 +368,8 @@ def compare(first, second):
         if codec in ("json", "postcard", "copy_frame", "clone_rows", "decoded"):
             continue
         group = model if model in ("update", "index") else "codec"
+        if model == "pages":
+            group = "pages_" + operation.split("_")[0]
         if operation.startswith(("direct_", "vector_")):
             group = operation.split("_")[0]
         pair = (left, right)
@@ -337,8 +386,19 @@ def print_comparison(first, second):
     seen = set()
     counts = compare(verified(first, seen=seen), verified(second, seen=seen))
     print("group,rows,cases,both_medians_ge10,all_run_medians_ge10,all_run_p95_ge10")
-    for group in ("codec", "update", "direct", "vector", "index"):
-        for size in ("1", "16", "200", "4096", "all"):
+    for group in (
+        "codec",
+        "update",
+        "direct",
+        "vector",
+        "index",
+        "pages_capture",
+        "pages_fresh",
+        "pages_select",
+        "pages_rebuild",
+        "pages_replace",
+    ):
+        for size in ("1", "16", "200", "500", "4096", "all"):
             if (group, size) in counts:
                 print(group, size, *counts[group, size], sep=",")
 
@@ -347,6 +407,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--pages",
+        dest="workload",
+        action="store_const",
+        const="--pages",
+        help="Compare prepared selections and immutable replacement with fresh and row-indexed controls",
+    )
     workload.add_argument(
         "--index",
         dest="workload",

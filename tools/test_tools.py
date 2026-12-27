@@ -491,6 +491,35 @@ class Conformance(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_prepared_and_fresh_pages_have_paired_controls_and_identical_lengths(self):
+        rows = []
+        for key in bench.page_cases():
+            model, count, action, codec = key
+            n = 51 if count == "4096" else 101
+            for sample in range(n):
+                ns = 100 if codec == "json" else 50
+                if action.startswith(("select_", "replace_")):
+                    ns //= 10
+                rows.append(
+                    [1, model, count, action, codec, 55, bench.calls(key), sample, ns]
+                )
+        report = self.report(rows)
+        chosen = next(
+            row
+            for row in report
+            if row["operation"] == "select_shuffled" and row["codec"] == "general"
+        )
+        self.assertEqual(chosen["speedup"], 2)
+        self.assertEqual(chosen["same_codec_x"], 10)
+        self.assertEqual(chosen["same_codec_p95_x"], 10)
+        self.assertEqual(chosen["fresh_json_x"], 20)
+        self.assertEqual(chosen["postcard_x"], 1)
+        for row in rows:
+            if row[3] == "select_shuffled" and row[4] == "general":
+                row[5] += 1
+        with self.assertRaisesRegex(ValueError, "prepared page"):
+            self.report(rows)
+
     @staticmethod
     def samples():
         # Short deterministic series. Rows are already the string form read by CSV.

@@ -1,6 +1,12 @@
 # Verification plan
 
-The [first preview](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1) and [second preview](https://github.com/Echo-Scorpion/Custom_Serializer/issues/2) share the public interfaces below. Each test exercises an observable result using synthetic data.
+The [first](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1), [second](https://github.com/Echo-Scorpion/Custom_Serializer/issues/2) and [third](https://github.com/Echo-Scorpion/Custom_Serializer/issues/5) previews use the public interfaces below. Each test exercises an observable result using synthetic data.
+
+## Prepared pages
+
+Run `python tools/bench.py --pages --runs 1 --output target/pages-smoke` and `python tools/bench.py --verify target/pages-smoke` for the same check as CI. Use an unused destination. The executable compares each output with its ordinary encoder before timing. It checks sorted, shuffled and repeated positions and verifies the original and updated bytes after a replacement. Timings on shared runners have no speed threshold.
+
+For a paired study collect two separate destinations with the same run count. `python tools/bench.py --compare FIRST SECOND` recomputes both summaries, rejects reused samples and counts gains over JSON within each operation. A prepared selection competes against prepared JSON. `same_codec_x` and `same_codec_p95_x` compare each codec with its own fresh write or rebuild. `fresh_json_x` and `fresh_postcard_x` compare against the matching ordinary operation. Keep these ratios separate when discussing gains from reuse.
 
 | Interface | Detects | Outside its scope |
 | --- | --- | --- |

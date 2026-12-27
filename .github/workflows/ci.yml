@@ -86,6 +86,10 @@ jobs:
       - run: ruff check tools bindings/python bindings/tests pilot
       - run: ruff format --check tools bindings/python bindings/tests pilot
       - run: python -B -m unittest tools.test_tools
+      - name: Compare prepared pages with their ordinary encoders
+        run: |
+          python tools/bench.py --pages --runs 1 --output target/pages-smoke
+          python tools/bench.py --verify target/pages-smoke
       - run: python tools/interop.py --typecheck
       - name: Rehearse a portable distribution
         run: python tools/build.py --fast-json --browser chrome --output target/portable
