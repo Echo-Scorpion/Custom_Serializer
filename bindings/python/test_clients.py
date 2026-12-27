@@ -68,6 +68,79 @@ class NamedClientTests(unittest.TestCase):
                         codec.prepare_frame(edited).select(range(len(accepted))), edited
                     )
 
+    def test_general_relay_checks_optional_cells_and_every_scalar_width(self):
+        import struct
+
+        values = [
+            255,
+            65535,
+            2**32 - 1,
+            2**64 - 1,
+            -128,
+            -32768,
+            -(2**31),
+            -(2**63),
+            -0.0,
+            0.125,
+            True,
+            "zero\0零",
+            bytes(range(12)),
+        ]
+        fields = tuple(
+            Field(1 + i, k, m, max_len=13 if k >= 12 else 0)
+            for i, (m, k) in enumerate((m, k) for m in Mode for k in Kind)
+        )
+        names = tuple("col" + str(f.id) for f in fields)
+        schema = Schema(19, 1, fields)
+        template = encode(schema, [])
+        present = dict(zip(names, values * 3, strict=True))
+        partial = {
+            key: present[key] if f.mode == Mode.REQUIRED else None
+            for key, f in zip(names, fields, strict=True)
+            if f.mode != Mode.OPTIONAL
+        }
+        nulls = {
+            key: present[key] if f.mode == Mode.REQUIRED else None
+            for key, f in zip(names, fields, strict=True)
+        }
+        expected = [partial, present, nulls, present]
+        numeric = [
+            {f.id: row[key] for key, f in zip(names, fields, strict=True) if key in row}
+            for row in expected
+        ]
+        frame = encode(schema, numeric)
+        for mode in ("portable", "auto"):
+            client = NamedCodec(template, names, backend=mode)
+            self.assertEqual(client.decode(frame), expected)
+            self.assertEqual(client.encode(client.decode(frame)), frame)
+            self.assertEqual(
+                client.prepare_frame(frame).select([3, 0]),
+                client.encode([present, partial]),
+            )
+            # Truncate inside a cell while matching the declared payload length.
+            for missing in range(1, min(156, len(frame) - len(template))):
+                bad = bytearray(frame[:-missing])
+                struct.pack_into("<I", bad, 20, len(bad) - len(template))
+                for read in (client.decode, client.prepare_frame):
+                    with self.assertRaises(ValueError):
+                        read(bytes(bad))
+            for kind, bad_value in [
+                (Kind.F32, struct.pack("<f", float("nan"))),
+                (Kind.F64, struct.pack("<d", -float("inf"))),
+                (Kind.BOOL, b"\x02"),
+                (Kind.TEXT, b"\x01\0\0\0\xff"),
+                (Kind.BYTES, struct.pack("<I", 10000000)),
+            ]:
+                f = Schema(20, 2, (Field(1, kind, Mode.OPTIONAL),))
+                page = NamedCodec(encode(f, []), ["value"], backend=mode)
+                record = bytearray(page.encode([{}]))
+                record[-1] = 2
+                record.extend(bad_value)
+                struct.pack_into("<I", record, 20, len(bad_value) + 1)
+                for read in (page.decode, page.prepare_frame):
+                    with self.assertRaises(ValueError):
+                        read(bytes(record))
+
     def test_send_prepared_changes_preserves_mapping_and_checkpoint(self):
         from custom_serializer import Checkpoint, SnapshotMismatch
 

@@ -176,19 +176,19 @@ class _Reader:
                 return value
         raise ValueError("bad varint")
 
-    def cell(self, f, layout, borrow=False):
+    def cell(self, f, layout):
         tag = self.take(1)[0] if f.mode else 2
         _require(tag in (1, 2) or (tag == 0 and f.mode == 2), "presence")
         body = _Reader(self.take(f.size)) if layout == 2 else self
         if tag == 2:
-            value = body.value(f, layout, borrow)
+            value = body.value(f, layout)
         else:
             value = None if tag else _MISSING
         if layout == 2:
             _require(not any(body.buf[body.pos :]), "slot padding")
         return value
 
-    def value(self, f, layout, borrow=False):
+    def value(self, f, layout):
         k = f.kind
         if k >= 12:
             n = self.var() if layout == 4 else self.word()
@@ -196,7 +196,7 @@ class _Reader:
             data = self.take(n)
             if k == 12:
                 return str(data, "utf-8")
-            return data if borrow else bytes(data)
+            return bytes(data)
         fmt = _SCALAR[k]
         if layout == 4 and k <= 8:
             n = self.var()
@@ -216,7 +216,7 @@ def decode(schema: Schema, data: bytes) -> list[dict]:
     return _decode(schema, data, tuple(f.id for f in schema.fields))
 
 
-def _frame_body(schema, data):
+def _frame_body(schema, data, plan=None):
     _require(len(data) <= _LIMIT, "byte limit")
     src = _Reader(data)
     magic, layout, flags, fields, sid, version, n, size = _HEADER.unpack(src.take(24))
@@ -228,17 +228,111 @@ def _frame_body(schema, data):
     fixed_size = schema.check(n, layout)
     if fixed_size is not None:
         _require(size == fixed_size, "fixed payload length")
-    _require(src.take(12 * fields) == schema.descriptors(), "descriptors")
+    descriptors = plan.descriptors if plan else schema.descriptors()
+    _require(src.take(12 * fields) == descriptors, "descriptors")
     body = _Reader(src.take(size))
     src.end()
-    _require(
-        size >= n * sum(f.minimum(layout) for f in schema.fields), "truncated cells"
+    minimum = (
+        plan.minimum
+        if plan and layout == 1
+        else sum(f.minimum(layout) for f in schema.fields)
     )
+    _require(size >= n * minimum, "truncated cells")
     return layout, n, body
 
 
-def _decode(schema, data, keys):
-    layout, n, body = _frame_body(schema, data)
+@dataclass(frozen=True, slots=True)
+class _GeneralPlan:
+    descriptors: bytes
+    minimum: int
+    fields: tuple
+
+
+def _general_fields(schema, keys):
+    # The fourth entry is the width for a scalar or the allowed byte length
+    # for a variable field. The plan holds only immutable Python values.
+    return tuple(
+        (
+            key,
+            f.mode,
+            f.kind,
+            _SCALAR[f.kind].size if f.kind < 12 else min(f.max_len or _VALUE, _VALUE),
+        )
+        for key, f in zip(keys, schema.fields, strict=True)
+    )
+
+
+def _general_rows(body, n, fields, offsets=None):
+    """Check the whole payload and either return rows or populate offsets."""
+    data = body.buf
+    end = len(data)
+    pos = 0
+    emit = offsets is None
+    start = 0 if emit else offsets[0]
+    rows = []
+    word = _WORD.unpack_from
+    try:
+        for _ in range(n):
+            row = {} if emit else None
+            for key, mode, kind, size in fields:
+                if mode:
+                    tag = data[pos]
+                    pos += 1
+                    if tag != 2:
+                        if tag == 1:
+                            if emit:
+                                row[key] = None
+                        elif tag != 0 or mode != 2:
+                            raise ValueError("presence")
+                        continue
+                if kind >= 12:
+                    length = word(data, pos)[0]
+                    pos += 4
+                    if length > size:
+                        raise ValueError("value length")
+                    stop = pos + length
+                    if stop > end:
+                        raise ValueError("truncated frame")
+                    if kind == 12:
+                        # A skipped row must still contain well-formed UTF-8.
+                        value = str(data[pos:stop], "utf-8")
+                    elif emit:
+                        value = bytes(data[pos:stop])
+                    pos = stop
+                else:
+                    if not emit and kind <= 8:
+                        # Every integer bit pattern is valid. The next read
+                        # or the row-end check below still enforces the bound.
+                        pos += size
+                        continue
+                    value = _SCALAR[kind].unpack_from(data, pos)[0]
+                    pos += size
+                    if kind == 11:
+                        if value > 1:
+                            raise ValueError("boolean")
+                        value = bool(value)
+                    elif kind >= 9 and not isfinite(value):
+                        raise ValueError("nonfinite")
+                if emit:
+                    row[key] = value
+            if emit:
+                rows.append(row)
+            else:
+                if pos > end:
+                    raise ValueError("truncated frame")
+                offsets.append(start + pos)
+    except (IndexError, struct.error) as error:
+        raise ValueError("truncated frame") from error
+    if pos != end:
+        raise ValueError("trailing data")
+    return rows
+
+
+def _decode(schema, data, keys, plan=None):
+    layout, n, body = _frame_body(schema, data, plan)
+    if layout == 1:
+        direct = plan.fields if plan else _general_fields(schema, keys)
+        return _general_rows(body, n, direct)
     fields = len(schema.fields)
     if layout == 3:
         size = len(body.buf)
@@ -255,10 +349,10 @@ def _decode(schema, data, keys):
     else:
         cols = [body] * fields
     rows = []
-    plan = tuple(zip(schema.fields, cols, keys, strict=True))
+    cursors = tuple(zip(schema.fields, cols, keys, strict=True))
     for _ in range(n):
         row = {}
-        for f, cursor, key in plan:
+        for f, cursor, key in cursors:
             v = cursor.cell(f, layout)
             if v is not _MISSING:
                 row[key] = v
@@ -833,6 +927,11 @@ class NamedCodec(Generic[_Row]):
             len(set(self._integer_inputs)) == len(self._integer_inputs),
             "duplicate integer input",
         )
+        self._plan = _GeneralPlan(
+            template[24:],
+            sum(f.minimum(Layout.GENERAL) for f in self._schema.fields),
+            _general_fields(self._schema, self._names),
+        )
         _require(backend in ("auto", "portable", "native"), "unknown backend")
         self._native = None
         if backend != "portable":
@@ -877,15 +976,11 @@ class NamedCodec(Generic[_Row]):
         _require(type(data) is bytes, "expected immutable bytes")
         if self._native is not None:
             return PreparedBatch(self._schema, self._native.prepare_frame(data))
-        layout, n, body = _frame_body(self._schema, data)
+        layout, n, body = _frame_body(self._schema, data, self._plan)
         _require(layout == Layout.GENERAL, "expected General frame")
         start = len(data) - len(body.buf)
         offsets = array("I", [start])
-        for _ in range(n):
-            for f in self._schema.fields:
-                body.cell(f, layout, borrow=True)
-            offsets.append(start + body.pos)
-        body.end()
+        _general_rows(body, n, self._plan.fields, offsets)
         batch = _PortableBatch(data, memoryview(offsets.tobytes()).cast("I"))
         return PreparedBatch(self._schema, batch)
 
@@ -940,7 +1035,7 @@ class NamedCodec(Generic[_Row]):
             and data[offset + 4] == Layout.GENERAL
         ):
             return self._native.decode(data, offset)
-        return _decode(self._schema, memoryview(data)[offset:], self._names)
+        return _decode(self._schema, memoryview(data)[offset:], self._names, self._plan)
 
     def snapshot(
         self,
