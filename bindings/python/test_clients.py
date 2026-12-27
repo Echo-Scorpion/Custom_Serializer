@@ -32,6 +32,42 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_prepare_frame_validates_every_record_and_exact_schema(self):
+        source = NamedCodec(TEMPLATE, NAMES, backend="portable")
+        frame = source.encode(ROWS)
+        expected = source.encode([ROWS[1], ROWS[0], ROWS[1]])
+        for backend in ("portable", "auto"):
+            codec = source.with_backend(backend)
+            current = codec.prepare_frame(frame)
+            self.assertEqual(current.select([1, 0, 1]), expected)
+            self.assertEqual(current.pages(range(3)).frame(0, 3), frame)
+            self.assertEqual(len(codec.prepare_frame(TEMPLATE)), 0)
+            for layout in (Layout.FIXED, Layout.COLUMNAR, Layout.COMPACT):
+                with self.assertRaises(ValueError):
+                    codec.prepare_frame(source.encode(ROWS, layout))
+            for bad in (
+                memoryview(frame),
+                bytearray(frame),
+                frame + b"!",
+                codec.snapshot(1, 2, ROWS),
+                frame[:-1],
+            ):
+                with self.assertRaises(ValueError):
+                    codec.prepare_frame(bad)
+            for i in range(len(frame)):
+                with self.assertRaises(ValueError):
+                    codec.prepare_frame(frame[:i])
+                edited = frame[:i] + bytes([frame[i] ^ 0x80]) + frame[i + 1 :]
+                try:
+                    accepted = source.decode(edited)
+                except ValueError:
+                    with self.assertRaises(ValueError):
+                        codec.prepare_frame(edited)
+                else:
+                    self.assertEqual(
+                        codec.prepare_frame(edited).select(range(len(accepted))), edited
+                    )
+
     def test_send_prepared_changes_preserves_mapping_and_checkpoint(self):
         from custom_serializer import Checkpoint, SnapshotMismatch
 

@@ -58,6 +58,9 @@ try {
       a.length === b.length && a.every((v, i) => v === b[i]);
     const view = batch.pages([7, 3, 7]);
     const picked = [source.rows[7], source.rows[3], source.rows[7]];
+    const forwarded = codec.prepareFrame(codec.encode(source.rows));
+    if (!bytesEqual(forwarded.select([7, 3, 7]), codec.encode(picked)))
+      throw Error("relayed page");
     if (
       !bytesEqual(
         view.snapshot(745n, 17n, 0, 3),

@@ -383,6 +383,14 @@ impl Codec {
         })
     }
 
+    fn prepare_frame(&self, frame: &[u8]) -> PyResult<Prepared> {
+        let batch = self
+            .template
+            .prepare_frame(frame, Limits::portable())
+            .map_err(invalid)?;
+        Ok(Prepared { batch })
+    }
+
     fn prepare(&self, rows: &Bound<'_, PyAny>) -> PyResult<Prepared> {
         let rows = Batch::new(rows)?;
         let batch = self
@@ -506,6 +514,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 6)?;
+    module.add("BACKEND_API", 7)?;
     module.add_class::<Codec>()
 }

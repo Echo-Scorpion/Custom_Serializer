@@ -97,29 +97,64 @@ impl Template {
         &self.fields
     }
 
-    /// Read a General frame matching the trusted template. The callback sees
-    /// one reusable row of values whose text and bytes borrow the input.
-    /// Stage any effects until this returns success, as later rows can fail.
-    pub fn try_decode<'a, E: From<Error>>(
-        &self,
-        mut data: &'a [u8],
-        limits: Limits,
-        mut visit: impl FnMut(&[Value<'a>]) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
+    fn body<'a>(&self, mut data: &'a [u8], limits: Limits) -> Result<(usize, &'a [u8])> {
         limits.frame(data.len())?;
         let header = take(&mut data, self.bytes.len())?;
         if header[..16] != self.bytes[..16] || header[24..] != self.bytes[24..] {
-            return Err(Error::SchemaMismatch.into());
+            return Err(Error::SchemaMismatch);
         }
         let mut dimensions = &header[16..24];
         let count = word(&mut dimensions)? as usize;
         limits.check(count, self.fields.len())?;
         if word(&mut dimensions)? as usize != data.len() {
-            return Err(Error::Invalid("payload length").into());
+            return Err(Error::Invalid("payload length"));
         }
         if data.len() < self.minimum_row.checked_mul(count).ok_or(Error::Capacity)? {
-            return Err(Error::Truncated.into());
+            return Err(Error::Truncated);
         }
+        Ok((count, data))
+    }
+
+    /// Validate every cell of a General frame and retain an owned, indexed copy.
+    /// The index costs four bytes of row storage per row. Applications remain
+    /// responsible for authorizing the source and each outgoing selection.
+    pub fn prepare_frame(&self, frame: &[u8], limits: Limits) -> Result<crate::PreparedBatch> {
+        let (count, mut data) = self.body(frame, limits)?;
+        limits.storage::<u32>(count)?;
+        let size = data.len();
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(count)?;
+        for _ in 0..count {
+            for &field in &self.fields {
+                crate::wire::get::<GENERAL>(&mut data, field, limits)?;
+            }
+            // The header already bounds the payload length to a u32.
+            ends.push((size - data.len()) as u32);
+        }
+        if !data.is_empty() {
+            return Err(Error::Invalid("trailing bytes"));
+        }
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(frame.len())?;
+        owned.extend_from_slice(frame);
+        Ok(crate::PreparedBatch::new(
+            owned,
+            self.bytes.len(),
+            ends,
+            limits,
+        ))
+    }
+
+    /// Read a General frame matching the trusted template. The callback sees
+    /// one reusable row of values whose text and bytes borrow the input.
+    /// Stage any effects until this returns success, as later rows can fail.
+    pub fn try_decode<'a, E: From<Error>>(
+        &self,
+        data: &'a [u8],
+        limits: Limits,
+        mut visit: impl FnMut(&[Value<'a>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let (count, mut data) = self.body(data, limits)?;
         let mut values = Vec::new();
         if count > 0 {
             limits.storage::<Value>(self.fields.len())?;

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { encode, decode, applyDelta, schemaFromTemplate } from "./index.ts";
+import {
+  encode,
+  decode,
+  applyDelta,
+  schemaFromTemplate,
+  NamedCodec,
+} from "./index.ts";
 
 const schema = {
   id: 413,
@@ -87,6 +93,28 @@ const frames = Object.fromEntries(
 const template = encode(schema, [], 1);
 assert.deepEqual(template, frames.Template);
 const imported = schemaFromTemplate(template);
+// Compare relay validation against the ordinary reader for every wire kind.
+{
+  const relay = new NamedCodec(
+    template,
+    schema.fields.map((f) => "field" + f.id),
+  );
+  for (let bit = 0; bit < 8 * frames.General.length; bit++) {
+    const edited = frames.General.slice();
+    edited[bit >> 3] ^= 1 << (bit & 7);
+    let rows;
+    try {
+      rows = decode(schema, edited);
+    } catch (err) {
+      if (!(err instanceof RangeError || err instanceof TypeError)) throw err;
+      assert.throws(() => relay.prepareFrame(edited));
+      continue;
+    }
+    const batch = relay.prepareFrame(edited);
+    assert.equal(batch.length, rows.length);
+    assert.deepEqual(batch.pages().frame(0, rows.length), edited);
+  }
+}
 const badKind = template.slice();
 badKind[26] = 255;
 for (const invalid of [

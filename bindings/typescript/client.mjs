@@ -31,6 +31,44 @@ for (const layout of Object.values(Layout)) {
 }
 console.log("Named records match ID records in every layout");
 
+{
+  const frame = codec.encode(records);
+  const padded = new Uint8Array(frame.length + 17);
+  padded.set(frame, 3);
+  const relay = codec.prepareFrame(padded.subarray(3, 3 + frame.length));
+  padded.fill(0);
+  assert.deepEqual(
+    relay.select([1, 0, 1]),
+    codec.encode([records[1], records[0], records[1]]),
+  );
+  assert.deepEqual(relay.pages().frame(0, 3), frame);
+  assert.equal(codec.prepareFrame(template).length, 0);
+  for (const mode of [Layout.Fixed, Layout.Columnar, Layout.Compact])
+    assert.throws(() => codec.prepareFrame(codec.encode(records, mode)));
+  assert.throws(() => codec.prepareFrame(codec.snapshot(1n, 2n, records)));
+  assert.throws(() => codec.prepareFrame([...frame]));
+  assert.throws(() => codec.prepareFrame(new Uint8Array([...frame, 0])));
+  for (let i = 0; i < frame.length; i++) {
+    assert.throws(() => codec.prepareFrame(frame.subarray(0, i)));
+    const edited = frame.slice();
+    edited[i] ^= 128;
+    let valid;
+    try {
+      codec.decode(edited);
+      valid = true;
+    } catch (err) {
+      if (!(err instanceof RangeError || err instanceof TypeError)) throw err;
+      valid = false;
+    }
+    if (valid)
+      assert.deepEqual(
+        codec.prepareFrame(edited).pages().frame(0, records.length),
+        edited,
+      );
+    else assert.throws(() => codec.prepareFrame(edited));
+  }
+}
+
 // Prepared captures own their byte storage and preserve requested order.
 {
   const source = records.map((r) => structuredClone(r));

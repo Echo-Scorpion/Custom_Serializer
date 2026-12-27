@@ -15,6 +15,80 @@ struct Part<'a> {
     ready: bool,
 }
 
+#[cfg(feature = "bindings")]
+#[test]
+fn a_dynamic_relay_checks_the_whole_general_frame_before_serving_ranges() {
+    use custom_serializer::{Error, Template};
+
+    let template = General::encode::<Part>(&[]).unwrap();
+    let codec = Template::from_bytes(&template).unwrap();
+    let bytes = General::encode(&fixture()).unwrap();
+    let relay = codec.prepare_frame(&bytes, Limits::portable()).unwrap();
+    assert_eq!(relay.as_bytes(), bytes);
+    let mut out = Vec::new();
+    relay.copy_selected_into(&[1, 0, 1], &mut out).unwrap();
+    let mut expected = Vec::new();
+    General::prepare(&fixture())
+        .unwrap()
+        .copy_selected_into(&[1, 0, 1], &mut expected)
+        .unwrap();
+    assert_eq!(out, expected);
+    let empty = codec.prepare_frame(&template, Limits::portable()).unwrap();
+    assert!(empty.is_empty());
+    for end in 0..bytes.len() {
+        assert!(codec
+            .prepare_frame(&bytes[..end], Limits::portable())
+            .is_err());
+    }
+    for bit in 0..bytes.len() * 8 {
+        let mut data = bytes.clone();
+        data[bit / 8] ^= 1 << (bit % 8);
+        let accepted = General::decode::<Part>(&data).is_ok();
+        assert_eq!(
+            codec.prepare_frame(&data, Limits::portable()).is_ok(),
+            accepted,
+            "bit {bit}"
+        );
+    }
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() = 2;
+    assert!(codec.prepare_frame(&damaged, Limits::portable()).is_err());
+    for limits in [
+        Limits {
+            max_rows: 3,
+            ..Limits::portable()
+        },
+        Limits {
+            max_cells: 15,
+            ..Limits::portable()
+        },
+        Limits {
+            max_frame_bytes: bytes.len() - 1,
+            ..Limits::portable()
+        },
+        Limits {
+            max_row_storage: 15,
+            ..Limits::portable()
+        },
+        Limits {
+            max_value_bytes: 2,
+            ..Limits::portable()
+        },
+    ] {
+        assert!(matches!(
+            codec.prepare_frame(&bytes, limits),
+            Err(Error::Limit(_))
+        ));
+    }
+    #[cfg(feature = "compact")]
+    assert!(codec
+        .prepare_frame(
+            &custom_serializer::Compact::encode(&fixture()).unwrap(),
+            Limits::portable()
+        )
+        .is_err());
+}
+
 #[test]
 fn consecutive_endpoints_never_skip_interior_positions_or_wrap() {
     let mut rows = fixture();

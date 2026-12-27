@@ -55,6 +55,8 @@ Pass a list, tuple or range of positions. Descending positions and repeats are v
 
 Preparation visits all records even for a one-record request. Keep the ordinary encoder for one-off requests. The capture retains the encoded bytes and one four-byte offset per record, plus an initial offset in portable Python. The native writer may keep spare capacity.
 
+For a relay, pass a complete General frame to `codec.prepare_frame(data)` in Python or `codec.prepareFrame(data)` in TypeScript. This checks the trusted schema and every field, including rows outside the next page, before returning a prepared batch. Python requires immutable `bytes`. The portable backend retains those bytes and the extension copies them. TypeScript copies the supplied `Uint8Array`, including a Node Buffer, so later mutations cannot change the result. The relay accepts only bare General frames. Use the snapshot reader for complete snapshots and deltas to enforce stream and revision checks. Authorization still belongs to the application.
+
 Use `batch.pages(range(start, stop))` to retain a consecutive order in constant space. For a one-off range, `batch.select(range(start, stop))` and `batch.snapshot(stream, revision, range(start, stop))` also avoid expanding positions. Checking two endpoints is constant time. Copying a page still costs time proportional to its byte length. Other reusable orders hold one machine word per position in the extension or a tuple of Python integer references in the portable client. Both paths enforce the portable frame limits and produce ordinary frames and snapshots readable by the existing TypeScript consumer.
 
 ```ts

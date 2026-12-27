@@ -324,8 +324,12 @@ class Reader {
     }
     return utf8.decode(b.subarray(p, end));
   }
-  content(f: Field, n: number): Cell {
+  content(f: Field, n: number, validateOnly = false): Cell {
     check(n <= maxValue && (!f.maxLen || n <= f.maxLen), "value length");
+    if (validateOnly && f.kind === Kind.Bytes) {
+      this.skip(n);
+      return null;
+    }
     return f.kind === Kind.Text ? this.text(n) : Uint8Array.from(this.take(n));
   }
   value(f: Field, layout: number): Cell {
@@ -382,7 +386,7 @@ class Reader {
   // Only the whole General frame uses this path. Its DataView ends at the
   // frame boundary, so each scalar load checks the complete read itself.
   // Columns and fixed slots also need their own inner bounds.
-  general(f: Field): Cell | undefined {
+  general(f: Field, validateOnly = false): Cell | undefined {
     if (f.mode) {
       const tag = this.dv.getUint8(this.at++);
       if (tag === 1) return null;
@@ -393,7 +397,12 @@ class Reader {
       at = this.at;
     if (k >= Kind.Text) {
       this.at += 4;
-      return this.content(f, this.dv.getUint32(at, true));
+      return this.content(f, this.dv.getUint32(at, true), validateOnly);
+    }
+    // Every fixed-width integer bit pattern is valid. Bounds still apply.
+    if (validateOnly && k <= Kind.I64) {
+      this.skip(sizes[k]);
+      return undefined;
     }
     this.at += sizes[k];
     return this.scalar(k, at);
@@ -494,12 +503,7 @@ function plannedRows(
   return rows;
 }
 
-function decodeRows(
-  s: Schema,
-  input: Uint8Array,
-  names?: readonly string[],
-  plan?: NamedPlan,
-): Record<string, Cell>[] {
+function frameBody(s: Schema, input: Uint8Array, plan?: NamedPlan) {
   check(input.length <= maxBytes, "byte limit");
   const r = new Reader(input);
   check(r.word() === 0x31465343, "magic");
@@ -527,7 +531,6 @@ function decodeRows(
       );
     }
     r.at = end;
-    if (plan.build) return plannedRows(s, r, n, plan.build, layout);
   } else {
     const fixedSize = limits(s, n, layout);
     if (layout === Layout.Fixed)
@@ -548,7 +551,18 @@ function decodeRows(
     );
   }
   check(r.at + len === input.length, "frame length");
-  const body = r;
+  return { body: r, layout, n };
+}
+
+function decodeRows(
+  s: Schema,
+  input: Uint8Array,
+  names?: readonly string[],
+  plan?: NamedPlan,
+): Record<string, Cell>[] {
+  const { body, layout, n } = frameBody(s, input, plan);
+  if (plan?.build && layout === Layout.General)
+    return plannedRows(s, body, n, plan.build, layout);
   const cols: Reader[] = [];
   if (layout === 3) {
     const offsets = Array.from({ length: s.fields.length + 1 }, () =>
@@ -1183,6 +1197,26 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       undefined,
       this.#plan,
     );
+  }
+
+  /** Own and check a whole General frame. Callers authorize each selection. */
+  prepareFrame(frame: Uint8Array): PreparedBatch {
+    check(
+      frame instanceof Uint8Array && frame.byteLength <= maxBytes,
+      "expected bounded frame",
+    );
+    // Even a Buffer or shared view must not alias retained bytes.
+    const bytes = new Uint8Array(frame);
+    const { body, layout, n } = frameBody(this.#schema, bytes, this.#plan);
+    check(layout === Layout.General, "expected General frame");
+    const offsets = new Uint32Array(n + 1);
+    offsets[0] = body.at;
+    for (let i = 0; i < n; i++) {
+      for (const f of this.#schema.fields) body.general(f, true);
+      offsets[i + 1] = body.at;
+    }
+    body.end();
+    return new PreparedRecords(captureKey, this.#schema, bytes, offsets);
   }
 
   /** Capture the entire input as General rows with bounded offsets. */

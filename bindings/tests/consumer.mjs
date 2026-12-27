@@ -43,6 +43,10 @@ assert.equal(selected.revision, 2n ** 64n - 1n);
 assert.deepEqual(selected.rows, [original[2], original[0], original[2]]);
 const replacement = { ...original[1], note: "Revised" };
 const prepared = codec.prepare(original);
+assert.deepEqual(
+  codec.prepareFrame(frames.General).snapshot(916n, 2n ** 64n - 1n, [2, 0, 2]),
+  new Uint8Array(readFileSync("prepared.bin")),
+);
 assert.deepEqual(prepared.pages().frame(0, 3), frames.General);
 assert.deepEqual(
   prepared.snapshot(916n, 2n ** 64n - 1n, [2, 0, 2]),

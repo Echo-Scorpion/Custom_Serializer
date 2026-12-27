@@ -33,6 +33,10 @@ def main():
     batch = codec.prepare(original)
     assert batch.select([2, 0, 2]) == codec.encode([original[i] for i in (2, 0, 2)])
     Path("prepared.bin").write_bytes(batch.snapshot(916, 2**64 - 1, (2, 0, 2)))
+    assert (
+        codec.prepare_frame(frames["General"]).snapshot(916, 2**64 - 1, (2, 0, 2))
+        == Path("prepared.bin").read_bytes()
+    )
     updated = {**original[1], "note": "Revised"}
     revised = batch.replaced([1], codec.prepare([updated]))
     assert revised.select(range(3)) == codec.encode([original[0], updated, original[2]])

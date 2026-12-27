@@ -176,25 +176,27 @@ class _Reader:
                 return value
         raise ValueError("bad varint")
 
-    def cell(self, f, layout):
+    def cell(self, f, layout, borrow=False):
         tag = self.take(1)[0] if f.mode else 2
         _require(tag in (1, 2) or (tag == 0 and f.mode == 2), "presence")
         body = _Reader(self.take(f.size)) if layout == 2 else self
         if tag == 2:
-            value = body.value(f, layout)
+            value = body.value(f, layout, borrow)
         else:
             value = None if tag else _MISSING
         if layout == 2:
             _require(not any(body.buf[body.pos :]), "slot padding")
         return value
 
-    def value(self, f, layout):
+    def value(self, f, layout, borrow=False):
         k = f.kind
         if k >= 12:
             n = self.var() if layout == 4 else self.word()
             _require(n <= _VALUE and (not f.max_len or n <= f.max_len), "value length")
-            data = bytes(self.take(n))
-            return data.decode("utf-8") if k == 12 else data
+            data = self.take(n)
+            if k == 12:
+                return str(data, "utf-8")
+            return data if borrow else bytes(data)
         fmt = _SCALAR[k]
         if layout == 4 and k <= 8:
             n = self.var()
@@ -214,7 +216,7 @@ def decode(schema: Schema, data: bytes) -> list[dict]:
     return _decode(schema, data, tuple(f.id for f in schema.fields))
 
 
-def _decode(schema, data, keys):
+def _frame_body(schema, data):
     _require(len(data) <= _LIMIT, "byte limit")
     src = _Reader(data)
     magic, layout, flags, fields, sid, version, n, size = _HEADER.unpack(src.take(24))
@@ -232,7 +234,14 @@ def _decode(schema, data, keys):
     _require(
         size >= n * sum(f.minimum(layout) for f in schema.fields), "truncated cells"
     )
+    return layout, n, body
+
+
+def _decode(schema, data, keys):
+    layout, n, body = _frame_body(schema, data)
+    fields = len(schema.fields)
     if layout == 3:
+        size = len(body.buf)
         offsets = [body.word() for _ in range(fields + 1)]
         _require(offsets[0] == 0 and offsets[-1] == size - body.pos, "column directory")
         cols = []
@@ -833,7 +842,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 6:
+                if getattr(native, "BACKEND_API", None) != 7:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,
@@ -862,6 +871,23 @@ class NamedCodec(Generic[_Row]):
         return NamedCodec(
             self._template, self._names, backend=self.backend, integer_inputs=names
         )
+
+    def prepare_frame(self, data: bytes) -> PreparedBatch:
+        """Validate a complete General frame and retain it for selected writes."""
+        _require(type(data) is bytes, "expected immutable bytes")
+        if self._native is not None:
+            return PreparedBatch(self._schema, self._native.prepare_frame(data))
+        layout, n, body = _frame_body(self._schema, data)
+        _require(layout == Layout.GENERAL, "expected General frame")
+        start = len(data) - len(body.buf)
+        offsets = array("I", [start])
+        for _ in range(n):
+            for f in self._schema.fields:
+                body.cell(f, layout, borrow=True)
+            offsets.append(start + body.pos)
+        body.end()
+        batch = _PortableBatch(data, memoryview(offsets.tobytes()).cast("I"))
+        return PreparedBatch(self._schema, batch)
 
     def prepare(self, rows: Sequence[_Row]) -> PreparedBatch:
         """Capture every record once, including records outside the first page."""
