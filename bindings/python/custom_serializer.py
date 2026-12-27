@@ -1,10 +1,13 @@
-"""Dependency-free CSF1 reference codec. Rows are dictionaries keyed by field ID."""
+"""CSF1 codecs for named records and dictionaries keyed by field ID."""
 
+import re
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from itertools import pairwise
 from math import isfinite
+from typing import Generic, TypeVar
 
 
 class Layout(IntEnum):
@@ -39,6 +42,8 @@ class Kind(IntEnum):
 _HEADER = struct.Struct("<4sBBHIIII")
 _DESCRIPTOR = struct.Struct("<HBBII")
 _DELTA = struct.Struct("<4sQQQII")
+_SNAPSHOT = struct.Struct("<4sQQ")
+_U64 = (1 << 64) - 1
 _WORD = struct.Struct("<I")
 _SCALAR = {i: struct.Struct("<" + fmt) for i, fmt in enumerate("BHIQbhiqfdB", 1)}
 _LIMIT = 64 * 1024 * 1024
@@ -204,6 +209,10 @@ class _Reader:
 
 def decode(schema: Schema, data: bytes) -> list[dict]:
     """Read a complete, strictly typed frame and construct independent Python values."""
+    return _decode(schema, data, tuple(f.id for f in schema.fields))
+
+
+def _decode(schema, data, keys):
     _require(len(data) <= _LIMIT, "byte limit")
     src = _Reader(data)
     magic, layout, flags, fields, sid, version, n, size = _HEADER.unpack(src.take(24))
@@ -235,12 +244,13 @@ def decode(schema: Schema, data: bytes) -> list[dict]:
     else:
         cols = [body] * fields
     rows = []
+    plan = tuple(zip(schema.fields, cols, keys, strict=True))
     for _ in range(n):
         row = {}
-        for f, cursor in zip(schema.fields, cols, strict=True):
+        for f, cursor, key in plan:
             v = cursor.cell(f, layout)
             if v is not _MISSING:
-                row[f.id] = v
+                row[key] = v
         rows.append(row)
     for c in cols:
         c.end()
@@ -287,8 +297,7 @@ def _write(out, f, v, layout):
         raise ValueError("number out of range") from exc
 
 
-def _cell(out, f, row, layout):
-    v = row.get(f.id, _MISSING)
+def _cell(out, f, v, layout):
     tag = 0 if v is _MISSING else 1 if v is None else 2
     _require(
         tag == 2 or (tag == 1 and f.mode != 0) or (tag == 0 and f.mode == 2), "presence"
@@ -305,12 +314,20 @@ def _cell(out, f, row, layout):
 
 def encode(schema: Schema, rows, layout: Layout = Layout.GENERAL) -> bytes:
     """Encode dictionaries. Keys must be field IDs and omitted fields must allow omission."""
+    keys = tuple(f.id for f in schema.fields)
+    return _encode(schema, rows, layout, keys, int)
+
+
+def _encode(schema, rows, layout, keys, key_type):
     _integer(layout, 1, 4)
     schema.check(len(rows), layout)
-    ids = {f.id for f in schema.fields}
+    ids = set(keys)
     for row in rows:
-        _require(all(type(i) is int and i in ids for i in row), "extra field")
+        if key_type is str:
+            _require(type(row) is dict, "expected dictionary")
+        _require(all(type(i) is key_type and i in ids for i in row), "extra field")
     fields = len(schema.fields)
+    plan = tuple(zip(schema.fields, keys, strict=True))
     out = bytearray(
         _HEADER.pack(
             b"CSF1", layout, 0, fields, schema.id, schema.version, len(rows), 0
@@ -321,31 +338,36 @@ def encode(schema: Schema, rows, layout: Layout = Layout.GENERAL) -> bytes:
     if layout == 3:
         out.extend(bytes(4 * (fields + 1)))
         base = len(out)
-        for i, f in enumerate(schema.fields, 1):
+        for i, (f, key) in enumerate(plan, 1):
             for row in rows:
-                _cell(out, f, row, layout)
+                _cell(out, f, row.get(key, _MISSING), layout)
             _WORD.pack_into(out, start + 4 * i, len(out) - base)
     else:
         for row in rows:
-            for f in schema.fields:
-                _cell(out, f, row, layout)
+            for f, key in plan:
+                _cell(out, f, row.get(key, _MISSING), layout)
     _WORD.pack_into(out, 20, len(out) - start)
     return bytes(out)
 
 
 def apply_delta(schema: Schema, stream: int, revision: int, rows, delta: bytes):
     """Return a new revision and list, preserving the dictionaries of unchanged rows."""
+    return _apply_delta(
+        schema, stream, revision, rows, delta, tuple(f.id for f in schema.fields)
+    )
+
+
+class SnapshotMismatch(ValueError):
+    """This update cannot advance the caller's current snapshot."""
+
+
+def _apply_delta(schema, stream, revision, rows, delta, keys):
     _require(len(delta) <= _LIMIT, "byte limit")
     src = _Reader(delta)
     magic, s, b, new, n, changes = _DELTA.unpack(src.take(_DELTA.size))
-    _require(
-        magic == b"CSD1"
-        and s == stream
-        and b == revision
-        and new > b
-        and n == len(rows),
-        "snapshot",
-    )
+    _require(magic == b"CSD1", "delta signature")
+    if s != stream or b != revision or new <= b or n != len(rows):
+        raise SnapshotMismatch("incompatible delta")
     schema.check(n, 1)
     _require(changes <= n, "delta count")
     indices = []
@@ -360,8 +382,150 @@ def apply_delta(schema: Schema, stream: int, revision: int, rows, delta: bytes):
         and _WORD.unpack_from(frame, 16)[0] == changes,
         "delta layout",
     )
-    replacements = decode(schema, frame)
+    replacements = _decode(schema, frame, keys)
     result = list(rows)
     for i, row in zip(indices, replacements, strict=True):
         result[i] = row
     return new, result
+
+
+_Row = TypeVar("_Row")
+
+
+@dataclass(frozen=True, slots=True)
+class Checkpoint:
+    """Identity of an ordered selection with no record storage."""
+
+    stream: int
+    revision: int
+    count: int
+
+    def __post_init__(self):
+        _integer(self.stream, 0, _U64)
+        _integer(self.revision, 0, _U64)
+        _integer(self.count, 0, 100_000)
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot(Generic[_Row]):
+    """Treat rows as immutable. Unchanged dictionaries are shared across revisions."""
+
+    stream: int
+    revision: int
+    rows: tuple[_Row, ...]
+    _codec: "NamedCodec[_Row]"
+
+    @property
+    def checkpoint(self) -> Checkpoint:
+        return Checkpoint(self.stream, self.revision, len(self.rows))
+
+    def refresh(self, data: bytes) -> "Snapshot[_Row]":
+        """Return a new snapshot only after validating the entire update."""
+        if data[:4] == b"CSD1":
+            revision, rows = _apply_delta(
+                self._codec._schema,
+                self.stream,
+                self.revision,
+                self.rows,
+                data,
+                self._codec._names,
+            )
+            return Snapshot(self.stream, revision, tuple(rows), self._codec)
+        return self._codec._open(self.stream, data, self.checkpoint)
+
+
+class NamedCodec(Generic[_Row]):
+    """Bind a trusted schema template to names in ascending field ID order."""
+
+    def __init__(self, template: bytes, names: Sequence[str], *, writer="portable"):
+        self._schema = Schema.from_template(template)
+        _require(not isinstance(names, str), "list of names required")
+        self._names = tuple(names)
+        _require(len(self._names) == len(self._schema.fields), "name count")
+        for name in self._names:
+            _require(
+                type(name) is str
+                and name not in ("", "__proto__", "prototype", "constructor")
+                and not re.search(
+                    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", name
+                ),
+                "invalid field name",
+            )
+        _require(len(set(self._names)) == len(self._names), "duplicate name")
+        _require(writer == "portable", "unknown writer")
+
+    def encode(self, rows: Sequence[_Row], layout: Layout = Layout.GENERAL) -> bytes:
+        """Write named records in the requested layout."""
+        _require(type(rows) in (list, tuple), "expected list or tuple")
+        return _encode(self._schema, rows, layout, self._names, str)
+
+    def decode(self, data: bytes) -> list[_Row]:
+        """Read named records from any layout of this schema."""
+        return _decode(self._schema, data, self._names)
+
+    def snapshot(
+        self,
+        stream: int,
+        revision: int,
+        rows: Sequence[_Row],
+        layout: Layout = Layout.GENERAL,
+    ) -> bytes:
+        """Write a complete snapshot of an authorized selection."""
+        Checkpoint(stream, revision, len(rows))
+        frame = self.encode(rows, layout)
+        _require(len(frame) + _SNAPSHOT.size <= _LIMIT, "byte limit")
+        return _SNAPSHOT.pack(b"CSS1", stream, revision) + frame
+
+    def open(self, stream: int, data: bytes) -> Snapshot[_Row]:
+        """Open a full snapshot for an independently authorized stream."""
+        return self._open(stream, data, None)
+
+    def _open(self, stream, data, previous):
+        _integer(stream, 0, _U64)
+        _require(len(data) <= _LIMIT, "byte limit")
+        src = _Reader(data)
+        magic, actual, revision = _SNAPSHOT.unpack(src.take(_SNAPSHOT.size))
+        _require(magic == b"CSS1", "snapshot signature")
+        frame = src.buf[src.pos :]
+        _require(len(frame) >= _HEADER.size, "short frame")
+        if actual != stream or (
+            previous is not None
+            and (
+                revision <= previous.revision
+                or _WORD.unpack_from(frame, 16)[0] != previous.count
+            )
+        ):
+            raise SnapshotMismatch("incompatible snapshot")
+        rows = _decode(self._schema, frame, self._names)
+        return Snapshot(stream, revision, tuple(rows), self)
+
+    def changes(
+        self, base: Checkpoint, revision: int, replacements: Sequence[tuple[int, _Row]]
+    ) -> bytes:
+        """Write sorted, unique row replacements from an exact checkpoint."""
+        _integer(revision, 0, _U64)
+        if revision <= base.revision:
+            raise SnapshotMismatch("revision must increase")
+        self._schema.check(base.count, Layout.GENERAL)
+        _require(len(replacements) <= base.count, "delta count")
+        prefix = bytearray(
+            _DELTA.pack(
+                b"CSD1",
+                base.stream,
+                base.revision,
+                revision,
+                base.count,
+                len(replacements),
+            )
+        )
+        rows = []
+        previous = -1
+        for i, row in replacements:
+            _integer(i, previous + 1, base.count - 1)
+            prefix.extend(_WORD.pack(i))
+            previous = i
+            rows.append(row)
+        _require(len(rows) == len(replacements), "delta count")
+        frame = self.encode(rows)
+        _require(len(prefix) + len(frame) <= _LIMIT, "byte limit")
+        return bytes(prefix) + frame

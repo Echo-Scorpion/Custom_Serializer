@@ -2,6 +2,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::{parse_macro_input, Data, DeriveInput, Error, Fields, LitInt, Result};
 
 /// Derive a record from a named struct with explicit schema and field IDs.
@@ -81,8 +82,16 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         let mut width = None;
         let mut tag = None;
         let mut custom = None;
+        let mut client_name = None;
         for a in f.attrs.iter().filter(|a| a.path().is_ident("field")) {
             a.parse_nested_meta(|meta| {
+                if meta.path.is_ident("client_name") {
+                    let value = meta.value()?.parse::<syn::LitStr>()?;
+                    if client_name.replace(value.value()).is_some() {
+                        return Err(meta.error("duplicate client_name"));
+                    }
+                    return Ok(());
+                }
                 if meta.path.is_ident("with") {
                     if custom.is_some() {
                         return Err(meta.error("duplicate adapter"));
@@ -103,7 +112,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                     return Ok(());
                 }
                 if !meta.path.is_ident("id") {
-                    return Err(meta.error("expected id, max_len, tag or with"));
+                    return Err(meta.error("expected id, max_len, tag, client_name or with"));
                 }
                 let v = meta.value()?.parse::<LitInt>()?.base10_parse::<u16>()?;
                 if v == 0 || fid.replace(v).is_some() {
@@ -116,12 +125,14 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         if sorted.contains_key(&fid) {
             return Err(Error::new_spanned(key, "duplicate field id"));
         }
-        sorted.insert(fid, (key, f.ty, width, tag, custom));
+        let client_name = client_name.unwrap_or_else(|| key.unraw().to_string());
+        sorted.insert(fid, (key, f.ty, width, tag, custom, client_name));
     }
     if sorted.is_empty() {
         return Err(Error::new_spanned(name, "record must have a field"));
     }
     let mut descriptors = Vec::new();
+    let mut names = Vec::new();
     let mut cached = Vec::new();
     let mut access = Vec::new();
     let mut comparisons = Vec::new();
@@ -129,7 +140,8 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let mut writes = Vec::new();
     let mut updates = Vec::new();
     let mut cols = Vec::new();
-    for (i, (fid, (key, ty, width, tag, custom))) in sorted.into_iter().enumerate() {
+    for (i, (fid, (key, ty, width, tag, custom, client_name))) in sorted.into_iter().enumerate() {
+        names.push(client_name);
         let adapter = match custom {
             None => quote!(<#ty as ::custom_serializer::Wire<#lt>>),
             Some(path) => quote!(<#path as ::custom_serializer::Adapter<#lt,#ty>>),
@@ -178,6 +190,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
             };
 
             const FIELD_BYTES: &'static [[u8; 12]] = &[#(#cached),*];
+            const FIELD_NAMES: &'static [&'static str] = &[#(#names),*];
 
             #[inline]
             fn field(&self, index: usize) -> ::custom_serializer::Result<::custom_serializer::Value<'_>> {

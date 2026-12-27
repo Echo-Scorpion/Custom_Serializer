@@ -36,11 +36,26 @@ export interface Schema {
 }
 export type Cell = string | Uint8Array | boolean | bigint | number | null;
 export type Row = Record<number, Cell>;
-export interface Snapshot {
+export interface Snapshot<T extends object = Row> {
   stream: bigint;
   revision: bigint;
-  rows: readonly Row[];
+  rows: readonly T[];
 }
+
+export interface Checkpoint {
+  readonly stream: bigint;
+  readonly revision: bigint;
+  readonly count: number;
+}
+
+/** Treat rows as immutable. Unchanged records are shared across revisions. */
+export interface NamedSnapshot<T extends object> extends Readonly<Snapshot<T>> {
+  readonly checkpoint: Checkpoint;
+  refresh(message: Uint8Array): NamedSnapshot<T>;
+}
+
+/** The stream or revision does not match this receiver's current page. */
+export class SnapshotMismatch extends RangeError {}
 
 const sizes = [0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 1];
 const maxBytes = 64 * 1024 * 1024;
@@ -53,6 +68,12 @@ function check(ok: unknown, reason = "invalid frame"): asserts ok {
 }
 function uint(v: number, max: number = 0xffffffff, min = 0) {
   check(Number.isInteger(v) && v >= min && v <= max, "integer range");
+}
+function u64(v: bigint) {
+  check(
+    typeof v === "bigint" && v >= 0n && v < 1n << 64n,
+    "unsigned 64-bit integer",
+  );
 }
 function size(f: Field): number {
   if (f.kind <= 11) return sizes[f.kind];
@@ -229,6 +250,14 @@ export function schemaFromTemplate(template: Uint8Array): Schema {
 
 /** Read a complete frame. 64-bit integers use bigint. */
 export function decode(s: Schema, input: Uint8Array): Row[] {
+  return decodeRows(s, input);
+}
+
+function decodeRows(
+  s: Schema,
+  input: Uint8Array,
+  names?: readonly string[],
+): Record<string, Cell>[] {
   check(input.length <= maxBytes, "byte limit");
   const r = new Reader(input);
   check(r.word() === 0x31465343, "magic");
@@ -279,12 +308,13 @@ export function decode(s: Schema, input: Uint8Array): Row[] {
     });
     body.end();
   }
-  const rows: Row[] = [];
+  const rows: Record<string, Cell>[] = [];
   for (let j = 0; j < n; j++) {
-    const row: Row = {};
-    for (const [i, f] of s.fields.entries()) {
+    const row: Record<string, Cell> = {};
+    for (let i = 0; i < s.fields.length; i++) {
+      const f = s.fields[i];
       const v = (cols[i] ?? body).cell(f, layout);
-      if (v !== undefined) row[f.id] = v;
+      if (v !== undefined) row[names ? names[i] : f.id] = v;
     }
     rows.push(row);
   }
@@ -323,6 +353,11 @@ class Writer {
   word(v: number) {
     const at = this.reserve(4);
     this.dv.setUint32(at, v, true);
+  }
+  wide(v: bigint) {
+    u64(v);
+    const at = this.reserve(8);
+    this.dv.setBigUint64(at, v, true);
   }
   variable(n: bigint) {
     while (n >= 128n) {
@@ -406,9 +441,9 @@ class Writer {
     const start = this.reserve(b.length);
     this.b.set(b, start);
   }
-  cell(f: Field, row: Row, layout: number) {
-    const present = Object.hasOwn(row, f.id);
-    const v = row[f.id];
+  cell(f: Field, row: object, layout: number, key: string | number) {
+    const present = Object.hasOwn(row, key);
+    const v = present ? (row as Record<string, Cell>)[key] : undefined;
     const tag = !present ? 0 : v === null ? 1 : 2;
     check(
       tag === 2 || (tag === 1 && f.mode) || (tag === 0 && f.mode === 2),
@@ -416,7 +451,10 @@ class Writer {
     );
     if (f.mode) this.byte(tag);
     const at = this.pos;
-    if (tag === 2) this.value(f, v, layout);
+    if (tag === 2) {
+      check(v !== undefined, "explicit undefined");
+      this.value(f, v, layout);
+    }
     if (layout === 2) this.reserve(size(f) - (this.pos - at));
   }
 }
@@ -427,15 +465,29 @@ export function encode(
   rows: readonly Row[],
   layout: number = Layout.General,
 ): Uint8Array {
+  return encodeRows(s, rows, layout);
+}
+
+function encodeRows(
+  s: Schema,
+  rows: readonly object[],
+  layout: number,
+  names?: readonly string[],
+  w = new Writer(),
+): Uint8Array {
   limits(s, rows.length, layout);
-  const ids = new Set(s.fields.map((f) => String(f.id)));
+  const ids = new Set(names ?? s.fields.map((f) => String(f.id)));
   for (const row of rows) {
+    check(
+      typeof row === "object" && row !== null && !Array.isArray(row),
+      "row",
+    );
     check(
       Reflect.ownKeys(row).every((id) => typeof id === "string" && ids.has(id)),
       "extra field",
     );
   }
-  const w = new Writer();
+  const header = w.pos;
   w.word(0x31465343);
   w.byte(layout);
   w.byte(0);
@@ -456,13 +508,18 @@ export function encode(
     w.reserve(4 * (s.fields.length + 1));
     const base = w.pos;
     for (const [i, f] of s.fields.entries()) {
-      for (const row of rows) w.cell(f, row, layout);
+      for (const row of rows) w.cell(f, row, layout, names ? names[i] : f.id);
       w.dv.setUint32(start + 4 * (i + 1), w.pos - base, true);
     }
   } else {
-    for (const row of rows) for (const f of s.fields) w.cell(f, row, layout);
+    for (const row of rows) {
+      for (let i = 0; i < s.fields.length; i++) {
+        const f = s.fields[i];
+        w.cell(f, row, layout, names ? names[i] : f.id);
+      }
+    }
   }
-  w.dv.setUint32(20, w.pos - start, true);
+  w.dv.setUint32(header + 20, w.pos - start, true);
   return w.b.slice(0, w.pos);
 }
 
@@ -472,6 +529,15 @@ export function applyDelta(
   snapshot: Snapshot,
   bytes: Uint8Array,
 ): Snapshot {
+  return readDelta(schema, snapshot, bytes);
+}
+
+function readDelta<T extends object>(
+  schema: Schema,
+  snapshot: Snapshot<T>,
+  bytes: Uint8Array,
+  names?: readonly string[],
+): Snapshot<T> {
   check(bytes.length <= maxBytes, "byte limit");
   const r = new Reader(bytes);
   check(r.word() === 0x31445343, "delta magic");
@@ -480,14 +546,15 @@ export function applyDelta(
     revision = r.wide(),
     count = r.word(),
     n = r.word();
-  check(
-    stream === snapshot.stream &&
-      snapshot.revision === base &&
-      revision > base &&
-      count === snapshot.rows.length &&
-      n <= count,
-    "snapshot",
-  );
+  if (
+    stream !== snapshot.stream ||
+    snapshot.revision !== base ||
+    revision <= base ||
+    count !== snapshot.rows.length
+  ) {
+    throw new SnapshotMismatch("incompatible delta");
+  }
+  check(n <= count, "delta count");
   limits(schema, count, 1);
   const indices: number[] = [];
   for (let i = 0; i < n; i++) {
@@ -502,8 +569,131 @@ export function applyDelta(
       view(frame).getUint32(16, true) === n,
     "delta layout",
   );
-  const changes = decode(schema, frame);
+  const changes = decodeRows(schema, frame, names) as T[];
   const rows = snapshot.rows.slice();
   for (const [i, index] of indices.entries()) rows[index] = changes[i];
   return { stream, revision, rows };
+}
+
+/** Bind a trusted template to client names in increasing field-ID order. */
+export class NamedCodec<T extends object = Record<string, Cell>> {
+  readonly #schema: Schema;
+  readonly #names: readonly string[];
+  constructor(template: Uint8Array, names: readonly string[]) {
+    this.#schema = schemaFromTemplate(template);
+    check(
+      Array.isArray(names) && names.length === this.#schema.fields.length,
+      "name count",
+    );
+    for (const name of names) {
+      check(
+        typeof name === "string" &&
+          name.length > 0 &&
+          !["__proto__", "prototype", "constructor"].includes(name) &&
+          !/[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]/u.test(name),
+        "invalid field name",
+      );
+    }
+    check(new Set(names).size === names.length, "duplicate name");
+    this.#names = names.slice();
+  }
+
+  encode(rows: readonly T[], layout: number = Layout.General): Uint8Array {
+    return encodeRows(this.#schema, rows, layout, this.#names);
+  }
+
+  decode(frame: Uint8Array): T[] {
+    return decodeRows(this.#schema, frame, this.#names) as T[];
+  }
+
+  /** Send a complete page. Stream membership and ordering must stay stable. */
+  snapshot(
+    stream: bigint,
+    revision: bigint,
+    rows: readonly T[],
+    layout: number = Layout.General,
+  ): Uint8Array {
+    const w = new Writer();
+    w.word(0x31535343);
+    w.wide(stream);
+    w.wide(revision);
+    return encodeRows(this.#schema, rows, layout, this.#names, w);
+  }
+
+  /** Write sorted, unique replacements without reconstructing the full page. */
+  changes(
+    base: Checkpoint,
+    revision: bigint,
+    replacements: readonly (readonly [number, T])[],
+  ): Uint8Array {
+    limits(this.#schema, base.count, Layout.General);
+    uint(replacements.length, base.count);
+    const w = new Writer();
+    w.word(0x31445343);
+    w.wide(base.stream);
+    w.wide(base.revision);
+    w.wide(revision);
+    if (revision <= base.revision)
+      throw new SnapshotMismatch("revision must increase");
+    w.word(base.count);
+    w.word(replacements.length);
+    const rows: T[] = [];
+    let previous = -1;
+    for (const [position, row] of replacements) {
+      uint(position, base.count - 1, previous + 1);
+      previous = position;
+      w.word(position);
+      rows.push(row);
+    }
+    check(rows.length === replacements.length, "delta count");
+    return encodeRows(this.#schema, rows, Layout.General, this.#names, w);
+  }
+
+  /** Open a full snapshot for an independently authorized stream. */
+  open(stream: bigint, data: Uint8Array): NamedSnapshot<T> {
+    u64(stream);
+    return this.#full(stream, data);
+  }
+
+  #full(
+    stream: bigint,
+    data: Uint8Array,
+    previous?: Checkpoint,
+  ): NamedSnapshot<T> {
+    check(data.length <= maxBytes, "byte limit");
+    const r = new Reader(data);
+    check(r.word() === 0x31535343, "snapshot signature");
+    const actual = r.wide(),
+      revision = r.wide();
+    const frame = data.subarray(r.at);
+    check(frame.length >= 24, "short frame");
+    if (
+      stream !== actual ||
+      (previous &&
+        (revision <= previous.revision ||
+          view(frame).getUint32(16, true) !== previous.count))
+    ) {
+      throw new SnapshotMismatch("incompatible snapshot");
+    }
+    return this.#page({ stream, revision, rows: this.decode(frame) });
+  }
+
+  #page(snapshot: Snapshot<T>): NamedSnapshot<T> {
+    const { stream, revision, rows } = snapshot;
+    const checkpoint = Object.freeze({ stream, revision, count: rows.length });
+    return Object.freeze({
+      stream,
+      revision,
+      rows,
+      checkpoint,
+      refresh: (data: Uint8Array) => {
+        if (data.length >= 4 && view(data).getUint32(0, true) === 0x31445343) {
+          return this.#page(
+            readDelta(this.#schema, snapshot, data, this.#names),
+          );
+        }
+        return this.#full(stream, data, checkpoint);
+      },
+    });
+  }
 }

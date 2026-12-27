@@ -1,0 +1,21 @@
+// Compile against the declarations produced from the actual Rust record.
+import { codec, type Row } from "./entry.ts";
+
+declare const data: Uint8Array;
+const rows: Row[] = codec.decode(data);
+const row = rows[0];
+const signed: bigint = row.count;
+const optional: string | null | undefined = row.note;
+const nullable: boolean | null = row.checked;
+codec.encode([{ ...row, count: signed, checked: nullable }]);
+if (optional !== undefined) codec.encode([{ ...row, note: optional }]);
+// @ts-expect-error Precision would be lost using number.
+codec.encode([{ ...row, price: 12 }]);
+// @ts-expect-error A nullable field is still required.
+codec.encode([{ ...row, checked: undefined }]);
+// @ts-expect-error Optional means absent, null or a string.
+codec.encode([{ ...row, note: undefined }]);
+// @ts-expect-error A snapshot revision is an exact unsigned 64-bit value.
+codec.snapshot(1n, 5, rows);
+// @ts-expect-error This name is not in the Rust schema.
+codec.encode([{ ...row, stockk: 3 }]);

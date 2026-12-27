@@ -111,8 +111,28 @@ def main():
         env=env,
         check=True,
     )
+    subprocess.run(
+        [sys.executable, "-B", "bindings/python/test_clients.py"],
+        cwd=ROOT,
+        env=env,
+        check=True,
+    )
     ts = ROOT / "bindings/typescript"
     subprocess.run(["node", "test.mjs"], cwd=ts, check=True)
+    subprocess.run(["node", "client.mjs"], cwd=ts, check=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "tools/clients.py",
+            *(["--offline"] if args.offline else []),
+            *(["--stress"] if args.stress else []),
+            *(["--typecheck"] if args.typecheck else []),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=True,
+    )
     cross_check(corpus(expected), cmd, env)
     if args.stress:
         cross_check(supplemental(expected), cmd, env)

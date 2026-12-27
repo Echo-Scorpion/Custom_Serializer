@@ -1,0 +1,51 @@
+"""Exercise a generated module from an independent consumer directory."""
+
+import struct
+import sys
+from pathlib import Path
+
+from entry import codec
+
+
+def main():
+    layouts = ("General", "Fixed", "Columnar", "Compact")
+    frames = {
+        name: bytes.fromhex(data)
+        for name, data in (
+            line.split()
+            for line in Path("v1.txt").read_text(encoding="ascii").splitlines()
+        )
+    }
+    original = codec.decode(frames["General"])
+    assert original[0]["code"] == "0001-Ø"
+    assert original[0]["price"] == 2**64 - 1
+    assert "note" not in original[0] and original[1]["note"] is None
+    assert original[2]["note"] == "01.2300"
+    assert original[0]["bytes"] == bytes([0, 255, 3])
+    prefix = struct.pack("<4sQQ", b"CSS1", 915, 17)
+    for layout, name in enumerate(layouts, 1):
+        assert codec.encode(original, layout) == frames[name]
+        assert codec.snapshot(915, 17, original, layout) == prefix + frames[name]
+        assert codec.open(915, prefix + frames[name]).rows == tuple(original)
+    first = codec.open(915, prefix + frames["General"])
+    updated = {**original[1], "note": "Revised"}
+    assert codec.changes(first.checkpoint, 19, [(1, updated)]) == frames["Delta"]
+    assert first.refresh(frames["Delta"]).rows[1] == updated
+    stream = sys.stdin.buffer
+    while length := stream.read(4):
+        n = int.from_bytes(length, "little")
+        assert len(length) == 4 and n <= 8192
+        data = stream.read(n)
+        assert len(data) == n
+        try:
+            page = first.refresh(data)
+        except ValueError:
+            result = b""
+        else:
+            result = codec.snapshot(page.stream, page.revision, page.rows)
+        sys.stdout.buffer.write(len(result).to_bytes(4, "little") + result)
+    assert first.revision == 17 and first.rows[1]["note"] is None
+
+
+if __name__ == "__main__":
+    main()

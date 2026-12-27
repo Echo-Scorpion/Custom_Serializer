@@ -1,7 +1,11 @@
 //! Binary layouts for typed record batches.
 #![cfg_attr(feature = "derive", doc = include_str!("../docs/api.md"))]
 
+#[cfg(feature = "bindings")]
+mod bindings;
 mod bounded;
+#[cfg(feature = "bindings")]
+pub use bindings::Bindings;
 mod error;
 pub use bounded::BoundedText;
 #[cfg(feature = "delta")]

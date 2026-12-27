@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { codec } from "./entry.ts";
+
+const frames = Object.fromEntries(
+  readFileSync("v1.txt", "ascii")
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => {
+      const [key, data] = line.split(" ");
+      return [key, new Uint8Array(Buffer.from(data, "hex"))];
+    }),
+);
+const original = codec.decode(frames.General);
+assert.equal(original[0].code, "0001-Ø");
+assert.equal(original[0].price, 2n ** 64n - 1n);
+assert.equal("note" in original[0], false);
+assert.equal(original[1].note, null);
+assert.equal(original[2].note, "01.2300");
+assert.deepEqual(original[0].bytes, Uint8Array.of(0, 255, 3));
+function packet(frame) {
+  const bytes = new Uint8Array(20 + frame.length);
+  bytes.set([67, 83, 83, 49]);
+  const data = new DataView(bytes.buffer);
+  data.setBigUint64(4, 915n, true);
+  data.setBigUint64(12, 17n, true);
+  bytes.set(frame, 20);
+  return bytes;
+}
+const layouts = ["General", "Fixed", "Columnar", "Compact"];
+for (const [i, name] of layouts.entries()) {
+  assert.deepEqual(codec.encode(original, i + 1), frames[name]);
+  assert.deepEqual(
+    codec.snapshot(915n, 17n, original, i + 1),
+    packet(frames[name]),
+  );
+  assert.deepEqual(codec.open(915n, packet(frames[name])).rows, original);
+}
+const first = codec.open(915n, packet(frames.General));
+const replacement = { ...original[1], note: "Revised" };
+assert.deepEqual(
+  codec.changes(first.checkpoint, 19n, [[1, replacement]]),
+  frames.Delta,
+);
+assert.deepEqual(first.refresh(frames.Delta).rows[1], replacement);
+
+const input = readFileSync(0);
+const output = [];
+for (let at = 0; at < input.length; ) {
+  const n = input.readUInt32LE(at);
+  at += 4;
+  assert(n <= 8192 && at + n <= input.length);
+  let page;
+  try {
+    page = first.refresh(input.subarray(at, at + n));
+  } catch (err) {
+    assert(
+      err instanceof RangeError ||
+        (err instanceof TypeError &&
+          err.code === "ERR_ENCODING_INVALID_ENCODED_DATA"),
+    );
+  }
+  const response = page
+    ? codec.snapshot(page.stream, page.revision, page.rows)
+    : new Uint8Array(0);
+  const len = Buffer.alloc(4);
+  len.writeUInt32LE(response.length);
+  output.push(len, response);
+  at += n;
+}
+assert.equal(first.revision, 17n);
+assert.equal(first.rows[1].note, null);
+process.stdout.write(Buffer.concat(output));

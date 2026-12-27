@@ -24,6 +24,16 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// Shared frame, value, row, cell and field ceilings for interchange with
+    /// the Python and TypeScript clients. Rust row storage remains bounded.
+    pub fn portable() -> Self {
+        Self {
+            max_rows: 100_000,
+            max_cells: 1_000_000,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub(crate) fn frame(self, n: usize) -> Result<()> {
         if n > self.max_frame_bytes {

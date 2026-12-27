@@ -92,7 +92,54 @@ fn check_corpus() -> custom_serializer::Result<()> {
     Ok(())
 }
 
+fn check_updates(rows: &[Entry<'_>]) -> custom_serializer::Result<()> {
+    use std::io::{self, Read, Write};
+    let mut input = io::stdin().lock();
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    let mut size = [0; 4];
+    while input.read(&mut size[..1]).expect("sample count") != 0 {
+        input.read_exact(&mut size[1..]).expect("sample prefix");
+        let n = u32::from_le_bytes(size) as usize;
+        assert!(n <= 8192, "oversized test message");
+        let mut packet = vec![0; n];
+        input.read_exact(&mut packet).expect("sample");
+        let mut page = Snapshot::new(915, 17, rows.to_vec());
+        let result = match page.refresh(&packet) {
+            Ok(_) => page.encode(Layout::General)?,
+            Err(_) => {
+                assert_eq!(page.revision(), 17);
+                assert_eq!(page.rows(), rows);
+                Vec::new()
+            }
+        };
+        output
+            .write_all(&(result.len() as u32).to_le_bytes())
+            .expect("length");
+        output.write_all(&result).expect("snapshot");
+    }
+    output.flush().expect("flush results");
+    Ok(())
+}
+
 fn main() -> custom_serializer::Result<()> {
+    #[cfg(feature = "bindings")]
+    match std::env::args().nth(1).as_deref() {
+        Some("--python") => {
+            print!(
+                "{}",
+                custom_serializer::Bindings::for_record::<Entry>()?.python
+            );
+            return Ok(());
+        }
+        Some("--typescript") => {
+            print!(
+                "{}",
+                custom_serializer::Bindings::for_record::<Entry>()?.typescript
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     if std::env::args().any(|a| a == "--corpus") {
         return check_corpus();
     }
@@ -146,6 +193,9 @@ fn main() -> custom_serializer::Result<()> {
             f: 0,
         },
     ];
+    if std::env::args().any(|a| a == "--updates") {
+        return check_updates(&rows);
+    }
     for layout in [
         Layout::General,
         Layout::Fixed,

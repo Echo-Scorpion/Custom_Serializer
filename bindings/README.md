@@ -1,8 +1,46 @@
-# Portable reference codecs
+# Generated clients and portable codecs
 
 These implementations have no runtime package dependencies. The Python client requires Python 3.11 or later. The TypeScript module uses standard browser primitives, including `bigint`, `TextEncoder` and a strict `TextDecoder`. Node 24 or later runs the TypeScript tests directly. Both readers and writers are supported as reference implementations during this preview. The Rust library remains the performance target.
 
-Use field IDs as dictionary or object keys. A missing key represents an omitted field. `None` or `null` represents a cleared field. Every field uses its declared type. Python floats must be `float`, opaque data must be `bytes` and 64-bit integers are ordinary Python integers. JavaScript uses `bigint` for both 64-bit integer kinds and revisions, `Uint8Array` for opaque bytes and `number` for other numeric kinds.
+Use names with the generated clients or field IDs with the lower-level codecs. A missing key represents an omitted field. `None` or `null` represents a cleared field. Every field uses its declared type. Python floats must be `float`, opaque data must be `bytes` and 64-bit integers are ordinary Python integers. JavaScript uses `bigint` for both 64-bit integer kinds and revisions, `Uint8Array` for opaque bytes and `number` for other numeric kinds.
+
+## Generate typed imports
+
+Enable the Rust `bindings` feature on the exporting build. A derived record supplies names in ascending field-ID order. Use `#[field(id = 1, client_name = "code")]` to keep a stable client name across a Rust rename. A manual implementation supplies `Record::FIELD_NAMES`. Each name must be unique and nonempty. Control characters, Unicode line and paragraph separators, `__proto__`, `constructor` and `prototype` are reserved. Names are absent from the wire.
+
+```rust
+let files = custom_serializer::Bindings::for_record::<Part>()?;
+std::fs::write("part.py", files.python)?;
+std::fs::write("part.ts", files.typescript)?;
+```
+
+Each module exports `Row` and `codec`. Both contain the same reviewed zero-row template. Regenerate and review the two files when the record changes. The client's types describe physical values. Conversion of tagged quantities or amounts is an application responsibility.
+
+```python
+from part import Row, codec
+
+rows: list[Row] = [{"code": "0003-Ø", "quantity": 12}]
+packet = codec.snapshot(884, 7, rows)
+current = codec.open(884, packet)
+update = codec.changes(current.checkpoint, 8, [(0, {"code": "0003-Ø", "quantity": 9})])
+next_page = current.refresh(update)
+assert next_page.rows[0]["quantity"] == 9
+```
+
+```ts
+import { codec } from "./part.ts";
+
+// packet and update are the two Uint8Array messages from the sender.
+const current = codec.open(884n, packet);
+const next = current.refresh(update);
+console.log(next.rows[0].quantity);
+```
+
+For a single frame, use `codec.encode(rows, layout)` and `codec.decode(frame)`. The default layout is General. Python takes a list or tuple of plain dictionaries. TypeScript takes an array of objects. Enable `exactOptionalPropertyTypes` when type-checking. Omit optional keys instead of supplying `undefined`. Both clients reject extra keys.
+
+Keep a page's records and nested byte values immutable. Successful refreshes share unchanged records. A failed refresh leaves the old page in place. On a missed revision, request a newer full snapshot for the same authorized selection. Pass it through `current.refresh` to enforce the row count and revision. A new selection needs a new authorized stream. Both clients report incompatible revisions or streams as `SnapshotMismatch`. Never fall back to decoding damaged bytes as another format.
+
+Run `python tools/clients.py --typecheck --stress` after installing TypeScript development dependencies. The command generates a temporary consumer, checks typed usage including invalid declarations, then compares accepted snapshots and rejection decisions across all three implementations.
 
 ## Export the schema once
 

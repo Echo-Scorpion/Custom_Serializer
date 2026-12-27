@@ -15,6 +15,7 @@ FEATURES = [
     "derive,columnar",
     "derive,compact",
     "derive,delta",
+    "derive,bindings",
 ]
 
 
@@ -83,7 +84,7 @@ def main():
                 "--features",
                 features,
             )
-        for feature in ("fixed", "columnar", "compact", "delta"):
+        for feature in ("fixed", "columnar", "compact", "delta", "bindings"):
             cargo(
                 "check",
                 "-p",

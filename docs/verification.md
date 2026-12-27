@@ -25,6 +25,10 @@ Use `python tools/interop.py --stress` to also test all eight bit positions in t
 
 For each corpus input the Rust test driver also checks `decode_one` and `rows`. Direct reading must succeed exactly when the batch reader accepts one record. A complete row scan must agree with the full batch reader for every payload, including the values of all fields and the signs of zeroes. The public interface tests exercise every single-bit change to two one-row fixtures in each enabled layout.
 
+## Named clients
+
+`tools/clients.py` generates a separate Python and TypeScript consumer from a Rust record containing all scalar kinds. The clients reproduce frozen frames, templates and changes, then independently refresh the same starting page. For each message the verifier compares the entire resulting General snapshot or requires all readers to reject it. The normal run covers every truncation, trailing data and two bit changes per byte. The stress run covers all bit positions. Original packets must succeed. Truncation and surplus bytes must fail. The TypeScript pass also compiles positive and intentionally invalid uses of the generated declarations.
+
 ## Releasing
 
 The standard benchmark, change-budget sweep and single-record study each have their own pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All three comparisons run against the files unpacked from the release candidate.

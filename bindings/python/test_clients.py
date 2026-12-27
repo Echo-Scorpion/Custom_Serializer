@@ -1,0 +1,134 @@
+"""Behavior of the public named Python client."""
+
+import unittest
+
+from custom_serializer import (
+    Field,
+    Kind,
+    Layout,
+    Mode,
+    NamedCodec,
+    Schema,
+    encode,
+)
+
+SCHEMA = Schema(
+    9,
+    2,
+    (
+        Field(2, Kind.TEXT, max_len=8),
+        Field(4, Kind.I64, tag=2),
+        Field(8, Kind.BOOL, Mode.NULLABLE),
+        Field(22, Kind.BYTES, Mode.OPTIONAL, max_len=4),
+    ),
+)
+TEMPLATE = encode(SCHEMA, [])
+NAMES = ("sku", "stock", "ready", "raw")
+ROWS = [
+    {"sku": "000-Ø", "stock": -(2**63), "ready": None},
+    {"stock": 2**63 - 1, "sku": "二", "ready": False, "raw": None},
+    {"sku": "", "stock": 0, "ready": True, "raw": b"\x00\xff"},
+]
+
+
+class NamedClientTests(unittest.TestCase):
+    def test_named_rows_are_equivalent_to_checked_id_rows(self):
+        codec = NamedCodec(TEMPLATE, NAMES, writer="portable")
+        expected = [
+            {2: "000-Ø", 4: -(2**63), 8: None},
+            {2: "二", 4: 2**63 - 1, 8: False, 22: None},
+            {2: "", 4: 0, 8: True, 22: b"\x00\xff"},
+        ]
+        for layout in Layout:
+            with self.subTest(layout=layout):
+                frame = codec.encode(ROWS, layout)
+                self.assertEqual(frame, encode(SCHEMA, expected, layout))
+                self.assertEqual(codec.decode(frame), ROWS)
+
+    def test_binding_and_input_errors_never_guess_another_field(self):
+        for first in (
+            "",
+            1,
+            "stock",
+            "__proto__",
+            "constructor",
+            "prototype",
+            "a\nb",
+            "\udfff",
+        ):
+            with self.subTest(first=first), self.assertRaises(ValueError):
+                NamedCodec(TEMPLATE, (first, *NAMES[1:]))
+        with self.assertRaises(ValueError):
+            NamedCodec(TEMPLATE, "abcd")
+        codec = NamedCodec(TEMPLATE, NAMES)
+        for bad in (
+            {**ROWS[0], "typo": 1},
+            {**ROWS[0], "sku": "Ø" * 5},
+            {**ROWS[0], "stock": 2**63},
+            {**ROWS[0], "stock": True},
+            {**ROWS[0], "ready": 1},
+            {"sku": "A", "stock": 0},
+            {**ROWS[0], "raw": b"12345"},
+            {**ROWS[0], "raw": bytearray(b"x")},
+            {**ROWS[0], "raw": False},
+            None,
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                codec.encode([bad])
+        self.assertEqual(codec.decode(codec.encode(ROWS)), ROWS)
+
+    def test_refresh_checks_an_exact_base_and_recovers_without_mutating_the_page(self):
+        from custom_serializer import Checkpoint, SnapshotMismatch
+
+        codec = NamedCodec(TEMPLATE, NAMES)
+        stream = (1 << 64) - 1
+        packet = codec.snapshot(stream, 7, ROWS, Layout.COMPACT)
+        self.assertEqual(packet[:12], b"CSS1" + b"\xff" * 8)
+        first = codec.open(stream, packet)
+        self.assertEqual(first.checkpoint, Checkpoint(stream, 7, 3))
+        change = codec.changes(first.checkpoint, 8, [(0, ROWS[2])])
+        self.assertEqual(change[:4], b"CSD1")
+        second = first.refresh(change)
+        self.assertEqual(second.rows[0], ROWS[2])
+        self.assertIs(second.rows[1], first.rows[1])
+        self.assertEqual(first.rows, tuple(ROWS))
+        with self.assertRaises(SnapshotMismatch):
+            second.refresh(change)
+        with self.assertRaises(SnapshotMismatch):
+            first.refresh(codec.changes(second.checkpoint, 9, []))
+        with self.assertRaises(SnapshotMismatch):
+            codec.open(1, packet)
+        recovered = first.refresh(codec.snapshot(stream, 9, second.rows))
+        self.assertEqual(recovered.rows, second.rows)
+        self.assertEqual(recovered.revision, 9)
+        for end in range(len(change)):
+            with self.assertRaises(ValueError):
+                first.refresh(change[:end])
+        self.assertEqual(first.revision, 7)
+
+    def test_reject_bad_change_lists_and_stale_or_malformed_full_messages(self):
+        codec = NamedCodec(TEMPLATE, NAMES)
+        start = codec.open(65, codec.snapshot(65, 7, ROWS))
+        for positions in ([-1], [True], [3], [0, 0], [1, 0]):
+            with self.subTest(positions=positions), self.assertRaises(ValueError):
+                codec.changes(start.checkpoint, 8, [(i, ROWS[0]) for i in positions])
+        with self.assertRaises(ValueError):
+            codec.snapshot(65, 1 << 64, ROWS)
+        with self.assertRaises(ValueError):
+            codec.changes(start.checkpoint, 7, [])
+        for bad in (
+            codec.snapshot(65, 7, ROWS),
+            codec.snapshot(65, 8, ROWS[:1]),
+            codec.snapshot(64, 8, ROWS),
+            codec.snapshot(65, 8, ROWS)[:-1],
+            codec.encode(ROWS),
+        ):
+            with self.assertRaises(ValueError):
+                start.refresh(bad)
+        moved = start.refresh(codec.changes(start.checkpoint, 9, []))
+        self.assertEqual(moved.rows, start.rows)
+        self.assertEqual(moved.revision, 9)
+
+
+if __name__ == "__main__":
+    unittest.main()

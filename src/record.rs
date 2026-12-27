@@ -330,6 +330,10 @@ impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
 /// A row that can be accessed and constructed in increasing field-ID order.
 pub trait Record<'de>: Sized {
     const SCHEMA: Schema;
+    /// Client names in increasing field-ID order. These names are metadata
+    /// for binding generation and never enter a frame. Manual implementations
+    /// may omit them when client generation is unnecessary.
+    const FIELD_NAMES: &'static [&'static str] = &[];
     /// Precomputed descriptors from the derive macro. Manual implementations
     /// can use the generated-on-demand default.
     #[doc(hidden)]

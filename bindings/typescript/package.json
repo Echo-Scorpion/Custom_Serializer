@@ -1,11 +1,11 @@
 {
   "name": "custom-serializer-reference",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": true,
   "scripts": {
-    "check": "tsc --noEmit && prettier --check index.ts test.mjs",
-    "test": "node test.mjs"
+    "check": "tsc --noEmit && prettier --check index.ts test.mjs client.mjs ../tests/consumer.mjs ../tests/shapes.ts",
+    "test": "node test.mjs && node client.mjs"
   },
   "devDependencies": {
     "prettier": "3.8.1",
