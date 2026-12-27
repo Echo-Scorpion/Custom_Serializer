@@ -186,6 +186,8 @@ fn a_checked_index_can_read_and_copy_parts_of_a_variable_frame() {
         dest.push(42);
         assert!(index.copy_range_into(invalid, &mut dest).is_err());
         assert!(dest.is_empty());
+        index.copy_range_into(1..3, &mut dest).unwrap();
+        assert_eq!(dest, General::encode(&rows[1..]).unwrap());
     }
     let empty = General::encode::<Count>(&[]).unwrap();
     let idx = General::index::<Count>(&empty).unwrap();
