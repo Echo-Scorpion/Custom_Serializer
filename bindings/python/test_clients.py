@@ -32,6 +32,88 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_integer_projection_refuses_loss_or_coercion_and_can_be_disabled(self):
+        class Wrapper(int):
+            pass
+
+        schema = Schema(41, 2, (Field(1, Kind.F64), Field(2, Kind.F32)))
+        strict = NamedCodec(encode(schema, []), ("count", "weight"))
+        for names in [("weight",), ("count", "count"), ("unknown",), (True,), ([],)]:
+            with self.assertRaises(ValueError):
+                strict.with_integer_inputs(*names)
+        codec = strict.with_integer_inputs("count")
+        good = {"count": -12, "weight": 2.0}
+        for number in [
+            2**53,
+            -(2**53),
+            2**100,
+            True,
+            None,
+            "1",
+            Wrapper(2),
+            float("inf"),
+            float("nan"),
+        ]:
+            bad = {**good, "count": number}
+            for operation in (codec.encode, codec.prepare):
+                with self.subTest(number=number), self.assertRaises(ValueError):
+                    operation([good, bad])
+        with self.assertRaises(ValueError):
+            codec.with_integer_inputs().encode([good])
+        self.assertEqual(
+            codec.decode(codec.encode([good])), [{"count": -12.0, "weight": 2.0}]
+        )
+
+    def test_exact_integer_projection_is_explicit_and_scoped_to_the_declared_field(
+        self,
+    ):
+        schema = Schema(
+            517,
+            1,
+            (
+                Field(1, Kind.F64),
+                Field(2, Kind.F64, Mode.OPTIONAL),
+                Field(3, Kind.F64),
+            ),
+        )
+        strict = NamedCodec(encode(schema, []), ("quantity", "min", "weight"))
+        codec = strict.with_integer_inputs("quantity", "min")
+        source = [
+            {"quantity": 2**53 - 1, "min": None, "weight": -0.0},
+            {"min": -(2**53 - 1), "quantity": 0, "weight": 1.0},
+            {"weight": -0.0, "quantity": -0.0},
+        ]
+        normalized = [
+            {"quantity": 9007199254740991.0, "min": None, "weight": -0.0},
+            {"quantity": 0.0, "min": -9007199254740991.0, "weight": 1.0},
+            {"quantity": -0.0, "weight": -0.0},
+        ]
+        for layout in Layout:
+            with self.subTest(layout=layout):
+                self.assertEqual(
+                    codec.encode(source, layout), strict.encode(normalized, layout)
+                )
+                self.assertEqual(
+                    codec.snapshot(2, 3, source, layout),
+                    strict.snapshot(2, 3, normalized, layout),
+                )
+        self.assertEqual(
+            codec.prepare(source).select([1, 0]), strict.encode(normalized[1::-1])
+        )
+        base = strict.open(2, strict.snapshot(2, 3, normalized)).checkpoint
+        self.assertEqual(
+            codec.changes(base, 5, [(0, source[1])]),
+            strict.changes(base, 5, [(0, normalized[1])]),
+        )
+        self.assertEqual(
+            codec.with_backend("portable").encode(source), strict.encode(normalized)
+        )
+        self.assertIs(type(source[0]["quantity"]), int)
+        with self.assertRaises(ValueError):
+            strict.encode(source)
+        with self.assertRaises(ValueError):
+            codec.encode([{"quantity": 1, "weight": 1}])
+
     def test_prepared_pages_keep_source_values_and_exact_snapshot_bytes(self):
         codec = NamedCodec(TEMPLATE, NAMES)
         rows = [row.copy() for row in ROWS]

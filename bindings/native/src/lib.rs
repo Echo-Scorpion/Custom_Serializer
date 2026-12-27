@@ -22,7 +22,12 @@ impl From<PyErr> for Failure {
 }
 
 #[inline]
-fn emit(cells: &mut Cells<'_, '_>, kind: Kind, item: &Bound<'_, PyAny>) -> PyResult<()> {
+fn emit(
+    cells: &mut Cells<'_, '_>,
+    kind: Kind,
+    accept_int: bool,
+    item: &Bound<'_, PyAny>,
+) -> PyResult<()> {
     macro_rules! int {
         ($ty:ident) => {
             Value::$ty(item.cast_exact::<PyInt>()?.extract()?)
@@ -42,6 +47,13 @@ fn emit(cells: &mut Cells<'_, '_>, kind: Kind, item: &Bound<'_, PyAny>) -> PyRes
             Kind::I64 => int!(I64),
             Kind::Bool => Value::Bool(item.cast_exact::<PyBool>()?.is_true()),
             Kind::F32 => Value::F32(item.cast_exact::<PyFloat>()?.value() as f32),
+            Kind::F64 if accept_int && item.is_exact_instance_of::<PyInt>() => {
+                let n = item.extract::<i64>()?;
+                if n.unsigned_abs() >= 1 << 53 {
+                    return Err(PyValueError::new_err("integer range"));
+                }
+                Value::F64(n as f64)
+            }
             Kind::F64 => Value::F64(item.cast_exact::<PyFloat>()?.value()),
             Kind::Text => Value::Text(item.cast_exact::<PyString>()?.to_str()?),
             Kind::Bytes => Value::Bytes(item.cast_exact::<PyBytes>()?.as_bytes()),
@@ -54,6 +66,7 @@ fn emit(cells: &mut Cells<'_, '_>, kind: Kind, item: &Bound<'_, PyAny>) -> PyRes
 struct Codec {
     template: Template,
     names: Vec<Py<PyString>>,
+    integer_inputs: Vec<bool>,
     spare: Mutex<Vec<u8>>,
 }
 
@@ -207,7 +220,12 @@ impl Codec {
             if ordered {
                 let expected = self.names[prefix].bind(py);
                 if key.is(expected) || key.to_str()? == expected.to_str()? {
-                    emit(cells, fields[prefix].kind, &value)?;
+                    emit(
+                        cells,
+                        fields[prefix].kind,
+                        self.integer_inputs[prefix],
+                        &value,
+                    )?;
                     prefix += 1;
                 } else {
                     ordered = false;
@@ -215,9 +233,10 @@ impl Codec {
             }
         }
         let mut found = prefix;
-        for (field, key) in fields[prefix..].iter().zip(&self.names[prefix..]) {
+        for (i, field) in fields.iter().enumerate().skip(prefix) {
+            let key = &self.names[i];
             if let Some(item) = row.get_item(key.bind(py))? {
-                emit(cells, field.kind, &item)?;
+                emit(cells, field.kind, self.integer_inputs[i], &item)?;
                 found += 1;
             } else {
                 cells.push(Value::Missing).map_err(invalid)?;
@@ -273,9 +292,22 @@ impl Codec {
 #[pymethods]
 impl Codec {
     #[new]
-    fn new(py: Python<'_>, template: &[u8], names: Vec<String>) -> PyResult<Self> {
+    #[pyo3(signature = (template, names, integer_inputs=None))]
+    fn new(
+        py: Python<'_>,
+        template: &[u8],
+        names: Vec<String>,
+        integer_inputs: Option<Vec<bool>>,
+    ) -> PyResult<Self> {
         let template = Template::from_bytes(template).map_err(invalid)?;
+        let integer_inputs = integer_inputs.unwrap_or_else(|| vec![false; template.fields().len()]);
         if names.len() != template.fields().len()
+            || names.len() != integer_inputs.len()
+            || template
+                .fields()
+                .iter()
+                .zip(&integer_inputs)
+                .any(|(field, &accept)| accept && field.kind != Kind::F64)
             || names
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
@@ -291,6 +323,7 @@ impl Codec {
         Ok(Self {
             template,
             names,
+            integer_inputs,
             spare: Mutex::new(Vec::new()),
         })
     }

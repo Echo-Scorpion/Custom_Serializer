@@ -58,6 +58,7 @@ export interface NamedSnapshot<T extends object> extends Readonly<Snapshot<T>> {
 export class SnapshotMismatch extends RangeError {}
 
 const sizes = [0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 1];
+const integerLimit = [0, 256, 65536, 4294967296, 0, 128, 32768, 2147483648];
 const maxBytes = 64 * 1024 * 1024;
 const maxValue = 8 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -119,14 +120,17 @@ function view(b: Uint8Array) {
 class Reader {
   b: Uint8Array;
   dv: DataView;
-  at = 0;
-  constructor(b: Uint8Array) {
+  at: number;
+  readonly limit: number;
+  constructor(b: Uint8Array, start = 0, limit = b.length, dv = view(b)) {
     this.b = b;
-    this.dv = view(b);
+    this.dv = dv;
+    this.at = start;
+    this.limit = limit;
   }
   skip(n: number) {
     const pos = this.at;
-    check(n >= 0 && this.at + n <= this.b.length, "truncated input");
+    check(n >= 0 && this.at + n <= this.limit, "truncated input");
     this.at += n;
     return pos;
   }
@@ -135,7 +139,7 @@ class Reader {
     return this.b.subarray(pos, pos + n);
   }
   end() {
-    check(this.at === this.b.length, "trailing bytes");
+    check(this.at === this.limit, "trailing bytes");
   }
   byte() {
     return this.dv.getUint8(this.skip(1));
@@ -149,14 +153,31 @@ class Reader {
   wide() {
     return this.dv.getBigUint64(this.skip(8), true);
   }
+  small() {
+    const first = this.byte();
+    if (first < 128) return first;
+    let n = first & 127;
+    for (let shift = 7; shift <= 28; shift += 7) {
+      const b = this.byte();
+      check(shift !== 28 || b <= 15, "varint overflow");
+      n |= (b & 127) << shift;
+      if (b < 128) {
+        check(b !== 0, "overlong varint");
+        return n >>> 0;
+      }
+    }
+    throw new RangeError("varint");
+  }
   variable() {
-    let n = 0n;
-    for (let i = 0; i < 10; i++) {
+    const first = this.byte();
+    if (first < 128) return BigInt(first);
+    let n = BigInt(first & 127);
+    for (let i = 1; i < 10; i++) {
       const b = this.byte();
       check(i !== 9 || b <= 1, "varint overflow");
       n |= BigInt(b & 127) << BigInt(7 * i);
       if (b < 128) {
-        check(i === 0 || b !== 0, "overlong varint");
+        check(b !== 0, "overlong varint");
         return n;
       }
     }
@@ -193,20 +214,28 @@ class Reader {
     }
     return utf8.decode(b.subarray(p, end));
   }
+  content(f: Field, n: number): Cell {
+    check(n <= maxValue && (!f.maxLen || n <= f.maxLen), "value length");
+    return f.kind === Kind.Text ? this.text(n) : Uint8Array.from(this.take(n));
+  }
   value(f: Field, layout: number): Cell {
     const k = f.kind;
     if (k >= 12) {
-      const n = layout === 4 ? Number(this.variable()) : this.word();
-      check(n <= maxValue && (!f.maxLen || n <= f.maxLen), "value length");
-      return k === 12 ? this.text(n) : Uint8Array.from(this.take(n));
+      const n = layout === 4 ? this.small() : this.word();
+      return this.content(f, n);
     }
     if (k <= 8 && layout === 4) {
+      if (sizes[k] < 8) {
+        const n = this.small();
+        check(n < integerLimit[k > 4 ? k - 4 : k], "integer range");
+        return k <= 4 ? n : (n >>> 1) ^ -(n & 1);
+      }
       const encoded = this.variable();
-      check(encoded < 1n << BigInt(8 * sizes[k]), "integer range");
-      const v = k <= 4 ? encoded : (encoded >> 1n) ^ -(encoded & 1n);
-      return sizes[k] === 8 ? v : Number(v);
+      return k === Kind.U64 ? encoded : (encoded >> 1n) ^ -(encoded & 1n);
     }
-    const at = this.skip(sizes[k]);
+    return this.scalar(k, this.skip(sizes[k]));
+  }
+  scalar(k: number, at: number): Cell {
     switch (k) {
       case 1:
         return this.dv.getUint8(at);
@@ -240,15 +269,42 @@ class Reader {
         throw new RangeError("kind");
     }
   }
+  // Only the whole General frame uses this path. Its DataView ends at the
+  // frame boundary, so each scalar load checks the complete read itself.
+  // Columns and fixed slots also need their own inner bounds.
+  general(f: Field): Cell | undefined {
+    if (f.mode) {
+      const tag = this.dv.getUint8(this.at++);
+      if (tag === 1) return null;
+      if (tag === 0 && f.mode === Mode.Optional) return undefined;
+      check(tag === 2, "presence");
+    }
+    const k = f.kind,
+      at = this.at;
+    if (k >= Kind.Text) {
+      this.at += 4;
+      return this.content(f, this.dv.getUint32(at, true));
+    }
+    this.at += sizes[k];
+    return this.scalar(k, at);
+  }
   cell(f: Field, layout: number): Cell | undefined {
     const tag = f.mode ? this.byte() : 2;
     check(tag === 1 || tag === 2 || (tag === 0 && f.mode === 2), "presence");
-    const body = layout === 2 ? new Reader(this.take(size(f))) : this;
+    if (layout !== Layout.Fixed)
+      return tag === 2 ? this.value(f, layout) : tag === 1 ? null : undefined;
+    const stop = this.at + size(f);
+    check(stop <= this.limit, "truncated slot");
+    // Fixed text and byte lengths are bounded by the checked field maxLen.
+    // All other kinds have a known width. Absent slots are entirely padding.
     const result =
-      tag === 2 ? body.value(f, layout) : tag === 1 ? null : undefined;
-    if (layout === 2) {
-      while (body.at < body.b.length) check(body.byte() === 0, "padding");
+      tag === 2 ? this.value(f, layout) : tag === 1 ? null : undefined;
+    check(this.at <= stop, "slot length");
+    while (this.at + 4 <= stop) {
+      check(this.dv.getUint32(this.at, true) === 0, "padding");
+      this.at += 4;
     }
+    while (this.at < stop) check(this.b[this.at++] === 0, "padding");
     return result;
   }
 }
@@ -287,8 +343,10 @@ export function decode(s: Schema, input: Uint8Array): Row[] {
 }
 
 type BuildRow<T> = (next: () => Cell | undefined) => T;
-interface GeneralPlan {
+interface NamedPlan {
   template: DataView;
+  header: Uint8Array;
+  keys: ReadonlySet<string>;
   minimum: number;
   build?: BuildRow<object> | undefined;
 }
@@ -306,7 +364,7 @@ function plannedRows(
     const i = index;
     index = -1; // A failed read cannot be caught and skipped by the constructor.
     check(i >= 0 && i < fields.length, "extra cell");
-    const value = body.cell(fields[i], Layout.General);
+    const value = body.general(fields[i]);
     index = i + 1;
     return value;
   };
@@ -324,7 +382,7 @@ function decodeRows(
   s: Schema,
   input: Uint8Array,
   names?: readonly string[],
-  plan?: GeneralPlan,
+  plan?: NamedPlan,
 ): Record<string, Cell>[] {
   check(input.length <= maxBytes, "byte limit");
   const r = new Reader(input);
@@ -373,15 +431,15 @@ function decodeRows(
       "cell count",
     );
   }
-  const body = new Reader(r.take(len));
-  r.end();
+  check(r.at + len === input.length, "frame length");
+  const body = r;
   const cols: Reader[] = [];
   if (layout === 3) {
     const offsets = Array.from({ length: s.fields.length + 1 }, () =>
       body.word(),
     );
     check(
-      offsets[0] === 0 && offsets.at(-1) === len - body.at,
+      offsets[0] === 0 && offsets.at(-1) === body.limit - body.at,
       "column offsets",
     );
     s.fields.forEach((f, i) => {
@@ -390,7 +448,8 @@ function decodeRows(
       check(span >= required, "short column");
       if (!f.mode && f.kind <= Kind.Bool)
         check(span === required, "column length");
-      cols.push(new Reader(body.take(span)));
+      const start = body.skip(span);
+      cols.push(new Reader(input, start, start + span, body.dv));
     });
     body.end();
   }
@@ -417,6 +476,11 @@ class Writer {
     const start = this.pos,
       end = start + n;
     check(n >= 0 && end <= maxBytes, "byte limit");
+    this.ensure(end);
+    this.pos = end;
+    return start;
+  }
+  ensure(end: number) {
     if (end > this.b.length) {
       const next = new Uint8Array(
         Math.min(maxBytes, Math.max(this.b.length * 2, end)),
@@ -425,8 +489,6 @@ class Writer {
       this.b = next;
       this.dv = view(next);
     }
-    this.pos = end;
-    return start;
   }
   byte(v: number) {
     const at = this.reserve(1);
@@ -445,7 +507,15 @@ class Writer {
     const at = this.reserve(8);
     this.dv.setBigUint64(at, v, true);
   }
+  small(n: number) {
+    while (n >= 128) {
+      this.byte((n & 127) | 128);
+      n >>>= 7;
+    }
+    this.byte(n);
+  }
   variable(n: bigint) {
+    if (n <= 0xffffffffn) return this.small(Number(n));
     while (n >= 128n) {
       this.byte(Number(n & 127n) | 128);
       n >>= 7n;
@@ -453,37 +523,31 @@ class Writer {
     this.byte(Number(n));
   }
   integer(k: number, v: Cell, layout: number) {
-    const bits = 8 * sizes[k],
+    const width = sizes[k],
       signed = k > 4;
-    let n: bigint;
-    if (bits === 64) {
+    if (width === 8) {
       check(typeof v === "bigint", "64-bit values require bigint");
-      n = v;
-    } else {
-      check(typeof v === "number" && Number.isSafeInteger(v), "integer");
-      n = BigInt(v);
-    }
-    const high = 1n << BigInt(bits - (signed ? 1 : 0));
-    check(n >= (signed ? -high : 0n) && n < high, "integer range");
-    if (layout === 4) {
-      this.variable(!signed ? n : n < 0n ? -2n * n - 1n : 2n * n);
+      const limit = signed ? 1n << 63n : 1n << 64n;
+      check(v >= (signed ? -limit : 0n) && v < limit, "integer range");
+      if (layout === Layout.Compact) {
+        this.variable(!signed ? v : v < 0n ? -2n * v - 1n : 2n * v);
+      } else {
+        const at = this.reserve(8);
+        this.dv.setBigUint64(at, v, true);
+      }
       return;
     }
-    const at = this.reserve(sizes[k]);
-    switch (bits) {
-      case 8:
-        this.dv.setUint8(at, Number(n));
-        break;
-      case 16:
-        this.dv.setUint16(at, Number(n), true);
-        break;
-      case 32:
-        this.dv.setUint32(at, Number(n), true);
-        break;
-      case 64:
-        this.dv.setBigUint64(at, n, true);
-        break;
-    }
+    check(typeof v === "number" && Number.isInteger(v), "integer");
+    check(
+      v >= (signed ? -integerLimit[k] : 0) && v < integerLimit[k],
+      "integer range",
+    );
+    if (layout === Layout.Compact)
+      return this.small(signed ? ((v << 1) ^ (v >> 31)) >>> 0 : v);
+    const at = this.reserve(width);
+    if (width === 1) this.dv.setUint8(at, v);
+    else if (width === 2) this.dv.setUint16(at, v, true);
+    else this.dv.setUint32(at, v, true);
   }
   value(f: Field, v: Cell, layout: number) {
     const k = f.kind;
@@ -507,6 +571,15 @@ class Writer {
     }
     let b: Uint8Array;
     if (k === 12) {
+      if (typeof v === "string" && v.length <= 128 && !/[^\x00-\x7f]/.test(v)) {
+        const n = v.length;
+        check(!f.maxLen || n <= f.maxLen, "value length");
+        if (layout === Layout.Compact) this.small(n);
+        else this.word(n);
+        const at = this.reserve(n);
+        for (let i = 0; i < n; i++) this.b[at + i] = v.charCodeAt(i);
+        return;
+      }
       check(
         typeof v === "string" &&
           v.length <= maxValue &&
@@ -522,7 +595,7 @@ class Writer {
       b.length <= maxValue && (!f.maxLen || b.length <= f.maxLen),
       "value length",
     );
-    if (layout === 4) this.variable(BigInt(b.length));
+    if (layout === 4) this.small(b.length);
     else this.word(b.length);
     const start = this.reserve(b.length);
     this.b.set(b, start);
@@ -560,35 +633,49 @@ function encodeRows(
   layout: number,
   names?: readonly string[],
   w = new Writer(),
+  plan?: NamedPlan,
 ): Uint8Array {
   check(Array.isArray(rows), "row array required");
-  limits(s, rows.length, layout);
-  const ids = new Set(names ?? s.fields.map((f) => String(f.id)));
+  let sizeHint = 0;
+  if (plan && layout !== Layout.Fixed) {
+    uint(layout, 4, 1);
+    counts(s, rows.length);
+    if (layout !== Layout.Compact) sizeHint = rows.length * plan.minimum;
+  } else sizeHint = limits(s, rows.length, layout);
+  const ids = plan?.keys ?? new Set(s.fields.map((f) => String(f.id)));
   for (const row of rows) {
     check(
       typeof row === "object" && row !== null && !Array.isArray(row),
       "row",
     );
-    check(
-      Reflect.ownKeys(row).every((id) => typeof id === "string" && ids.has(id)),
-      "extra field",
-    );
+    for (const id of Reflect.ownKeys(row))
+      check(typeof id === "string" && ids.has(id), "extra field");
   }
   const header = w.pos;
-  w.word(0x31465343);
-  w.byte(layout);
-  w.byte(0);
-  w.short(s.fields.length);
-  w.word(s.id);
-  w.word(s.version);
-  w.word(rows.length);
-  w.word(0);
-  for (const f of s.fields) {
-    w.short(f.id);
-    w.byte(f.kind);
-    w.byte(f.mode ?? 0);
-    w.word(f.maxLen ?? 0);
-    w.word(f.tag ?? 0);
+  if (plan) {
+    const estimate = header + plan.header.length + sizeHint;
+    check(estimate <= maxBytes, "byte limit");
+    w.ensure(estimate);
+    w.reserve(plan.header.length);
+    w.b.set(plan.header, header);
+    w.b[header + 4] = layout;
+    w.dv.setUint32(header + 16, rows.length, true);
+  } else {
+    w.word(0x31465343);
+    w.byte(layout);
+    w.byte(0);
+    w.short(s.fields.length);
+    w.word(s.id);
+    w.word(s.version);
+    w.word(rows.length);
+    w.word(0);
+    for (const f of s.fields) {
+      w.short(f.id);
+      w.byte(f.kind);
+      w.byte(f.mode ?? 0);
+      w.word(f.maxLen ?? 0);
+      w.word(f.tag ?? 0);
+    }
   }
   const start = w.pos;
   if (layout === 3) {
@@ -607,7 +694,7 @@ function encodeRows(
     }
   }
   w.dv.setUint32(header + 20, w.pos - start, true);
-  return w.b.slice(0, w.pos);
+  return w.b.length === w.pos ? w.b : w.b.slice(0, w.pos);
 }
 
 /** Return a new snapshot. Objects for unchanged rows are shared. */
@@ -624,7 +711,7 @@ function readDelta<T extends object>(
   snapshot: Snapshot<T>,
   bytes: Uint8Array,
   names?: readonly string[],
-  plan?: GeneralPlan,
+  plan?: NamedPlan,
 ): Snapshot<T> {
   check(bytes.length <= maxBytes, "byte limit");
   const r = new Reader(bytes);
@@ -686,7 +773,7 @@ const reservedNames = new Set([
 export class NamedCodec<T extends object = Record<string, Cell>> {
   readonly #schema: Schema;
   readonly #names: readonly string[];
-  readonly #plan: GeneralPlan;
+  readonly #plan: NamedPlan;
   /** The optional trusted constructor is emitted by Rust for General reads.
    * It consumes every checked cell in ID order synchronously, once per row. */
   constructor(
@@ -695,14 +782,6 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     build?: BuildRow<T>,
   ) {
     this.#schema = schemaFromTemplate(template);
-    this.#plan = {
-      template: view(Uint8Array.from(template)),
-      minimum: this.#schema.fields.reduce(
-        (n, f) => n + minimum(f, Layout.General),
-        0,
-      ),
-      build,
-    };
     check(
       Array.isArray(names) && names.length === this.#schema.fields.length,
       "name count",
@@ -717,10 +796,28 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     }
     check(new Set(names).size === names.length, "duplicate name");
     this.#names = names.slice();
+    const header = Uint8Array.from(template);
+    this.#plan = {
+      header,
+      keys: new Set(this.#names),
+      template: view(header),
+      minimum: this.#schema.fields.reduce(
+        (n, f) => n + minimum(f, Layout.General),
+        0,
+      ),
+      build,
+    };
   }
 
   encode(rows: readonly T[], layout: number = Layout.General): Uint8Array {
-    return encodeRows(this.#schema, rows, layout, this.#names);
+    return encodeRows(
+      this.#schema,
+      rows,
+      layout,
+      this.#names,
+      undefined,
+      this.#plan,
+    );
   }
 
   decode(frame: Uint8Array): T[] {
@@ -738,7 +835,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     w.word(0x31535343);
     w.wide(stream);
     w.wide(revision);
-    return encodeRows(this.#schema, rows, layout, this.#names, w);
+    return encodeRows(this.#schema, rows, layout, this.#names, w, this.#plan);
   }
 
   /** Write sorted, unique replacements without reconstructing the full page. */
@@ -773,7 +870,14 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       rows.push(row);
     }
     check(rows.length === replacements.length, "delta count");
-    return encodeRows(this.#schema, rows, Layout.General, this.#names, w);
+    return encodeRows(
+      this.#schema,
+      rows,
+      Layout.General,
+      this.#names,
+      w,
+      this.#plan,
+    );
   }
 
   /** Open a full snapshot for an independently authorized stream. */

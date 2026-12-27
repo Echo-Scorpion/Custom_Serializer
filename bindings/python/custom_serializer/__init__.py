@@ -298,7 +298,7 @@ def _write(out, f, v, layout):
         raise ValueError("number out of range") from exc
 
 
-def _cell(out, f, v, layout):
+def _cell(out, f, v, layout, accept_int):
     tag = 0 if v is _MISSING else 1 if v is None else 2
     _require(
         tag == 2 or (tag == 1 and f.mode != 0) or (tag == 0 and f.mode == 2), "presence"
@@ -307,6 +307,9 @@ def _cell(out, f, v, layout):
         out.append(tag)
     pos = len(out)
     if tag == 2:
+        if accept_int and type(v) is int:
+            _integer(v, -(2**53 - 1), 2**53 - 1)
+            v = float(v)
         _write(out, f, v, layout)
     if layout == 2:
         out.extend(bytes(f.size - (len(out) - pos)))
@@ -330,7 +333,7 @@ def _bounded_input(schema, values, layout):
     return values
 
 
-def _encode(schema, rows, layout, keys, key_type, *, offsets=None):
+def _encode(schema, rows, layout, keys, key_type, *, offsets=None, integer_inputs=()):
     _integer(layout, 1, 4)
     rows = _bounded_input(schema, rows, layout)
     ids = set(keys)
@@ -346,7 +349,10 @@ def _encode(schema, rows, layout, keys, key_type, *, offsets=None):
             )
         _require(all(type(i) is key_type and i in ids for i in row), "extra field")
     fields = len(schema.fields)
-    plan = tuple(zip(schema.fields, keys, strict=True))
+    plan = tuple(
+        (f, key, key in integer_inputs)
+        for f, key in zip(schema.fields, keys, strict=True)
+    )
     out = bytearray(
         _HEADER.pack(
             b"CSF1", layout, 0, fields, schema.id, schema.version, len(rows), 0
@@ -357,16 +363,16 @@ def _encode(schema, rows, layout, keys, key_type, *, offsets=None):
     if layout == 3:
         out.extend(bytes(4 * (fields + 1)))
         base = len(out)
-        for i, (f, key) in enumerate(plan, 1):
+        for i, (f, key, accept_int) in enumerate(plan, 1):
             for row in rows:
-                _cell(out, f, row.get(key, _MISSING), layout)
+                _cell(out, f, row.get(key, _MISSING), layout, accept_int)
             _WORD.pack_into(out, start + 4 * i, len(out) - base)
     else:
         if offsets is not None:
             offsets.append(start)
         for row in rows:
-            for f, key in plan:
-                _cell(out, f, row.get(key, _MISSING), layout)
+            for f, key, accept_int in plan:
+                _cell(out, f, row.get(key, _MISSING), layout, accept_int)
             if offsets is not None:
                 offsets.append(len(out))
     _WORD.pack_into(out, 20, len(out) - start)
@@ -592,7 +598,14 @@ class PreparedBatch:
 class NamedCodec(Generic[_Row]):
     """Bind a trusted schema template to names in ascending field ID order."""
 
-    def __init__(self, template: bytes, names: Sequence[str], *, backend="auto"):
+    def __init__(
+        self,
+        template: bytes,
+        names: Sequence[str],
+        *,
+        backend="auto",
+        integer_inputs: Sequence[str] = (),
+    ):
         _require(type(template) is bytes, "expected template bytes")
         self._template = template
         self._schema = Schema.from_template(template)
@@ -609,6 +622,21 @@ class NamedCodec(Generic[_Row]):
                 "invalid field name",
             )
         _require(len(set(self._names)) == len(self._names), "duplicate name")
+        _require(type(integer_inputs) in (tuple, list), "expected integer input names")
+        self._integer_inputs = tuple(integer_inputs)
+        doubles = {
+            name
+            for name, field in zip(self._names, self._schema.fields, strict=True)
+            if field.kind == Kind.F64
+        }
+        _require(
+            all(type(name) is str and name in doubles for name in self._integer_inputs),
+            "expected F64 field",
+        )
+        _require(
+            len(set(self._integer_inputs)) == len(self._integer_inputs),
+            "duplicate integer input",
+        )
         _require(backend in ("auto", "portable", "native"), "unknown backend")
         self._native = None
         if backend != "portable":
@@ -620,7 +648,11 @@ class NamedCodec(Generic[_Row]):
             else:
                 if getattr(native, "BACKEND_API", None) != 3:
                     raise ImportError("incompatible custom-serializer-native backend")
-                self._native = native.Codec(template, self._names)
+                self._native = native.Codec(
+                    template,
+                    self._names,
+                    [name in self._integer_inputs for name in self._names],
+                )
 
     @property
     def backend(self) -> str:
@@ -629,7 +661,20 @@ class NamedCodec(Generic[_Row]):
 
     def with_backend(self, backend: str) -> "NamedCodec[_Row]":
         """Bind the same trusted schema using auto, native or portable codecs."""
-        return NamedCodec(self._template, self._names, backend=backend)
+        return NamedCodec(
+            self._template,
+            self._names,
+            backend=backend,
+            integer_inputs=self._integer_inputs,
+        )
+
+    def with_integer_inputs(self, *names: str) -> "NamedCodec[_Row]":
+        """Also accept exact built-in integers up to 2**53 - 1 in magnitude
+        for only these F64 fields. No names restores strict float inputs.
+        """
+        return NamedCodec(
+            self._template, self._names, backend=self.backend, integer_inputs=names
+        )
 
     def prepare(self, rows: Sequence[_Row]) -> PreparedBatch:
         """Capture every record once, including records outside the first page."""
@@ -641,7 +686,13 @@ class NamedCodec(Generic[_Row]):
                 raise ValueError("invalid field type or range") from exc
         offsets = array("I")
         frame = _encode(
-            self._schema, rows, Layout.GENERAL, self._names, str, offsets=offsets
+            self._schema,
+            rows,
+            Layout.GENERAL,
+            self._names,
+            str,
+            offsets=offsets,
+            integer_inputs=self._integer_inputs,
         )
         batch = _PortableBatch(frame, memoryview(offsets.tobytes()).cast("I"))
         return PreparedBatch(self._schema, batch)
@@ -655,7 +706,14 @@ class NamedCodec(Generic[_Row]):
                 return self._native.encode(rows)
             except (TypeError, OverflowError) as exc:
                 raise ValueError("invalid field type or range") from exc
-        return _encode(self._schema, rows, layout, self._names, str)
+        return _encode(
+            self._schema,
+            rows,
+            layout,
+            self._names,
+            str,
+            integer_inputs=self._integer_inputs,
+        )
 
     def decode(self, data: bytes) -> list[_Row]:
         """Read named records from any layout of this schema."""

@@ -2,7 +2,9 @@
 
 These implementations have no runtime package dependencies. The Python client requires Python 3.11 or later. The TypeScript module uses standard browser primitives, including `bigint`, `TextEncoder` and a strict `TextDecoder`. Node 24 or later runs the TypeScript tests directly. Both readers and writers are supported as reference implementations during this preview. The Rust library remains the performance target.
 
-Use names with the generated clients or field IDs with the lower-level codecs. A missing key represents an omitted field. `None` or `null` represents a cleared field. Every field uses its declared type. Python floats must be `float`, opaque data must be `bytes` and 64-bit integers are ordinary Python integers. JavaScript uses `bigint` for both 64-bit integer kinds and revisions, `Uint8Array` for opaque bytes and `number` for other numeric kinds.
+Use names with the generated clients or field IDs with the lower-level codecs. A missing key represents an omitted field. `None` or `null` represents a cleared field. Every field uses its declared type. Python expects `float` for floats by default, `bytes` for opaque data and ordinary integers for 64-bit integers. JavaScript uses `bigint` for both 64-bit integer kinds and revisions, `Uint8Array` for opaque bytes and `number` for other numeric kinds.
+
+For a named F64 field that also receives small integers, call `amounts = codec.with_integer_inputs("quantity")`. This returns a new client. Only the listed F64 fields accept built-in integers from `-(2**53 - 1)` through `2**53 - 1`. Booleans, subclasses, strings, larger integers and nonfinite floats remain invalid. The wire value and decoded type are always binary64. Presence rules are unchanged. This avoids making a converted copy of each input dictionary. The option applies to all layouts, prepared batches, snapshots and changes. It survives `with_backend`. Call `amounts.with_integer_inputs()` to restore strict inputs. For financial quantities requiring exact decimal representation use a declared scaled-integer field with appropriate domain checks.
 
 ## Generate typed imports
 

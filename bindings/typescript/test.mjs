@@ -128,7 +128,91 @@ new DataView(short.buffer).setUint32(
   true,
 );
 assert.throws(() => decode(schema, short), /fixed payload length/);
+
+// Every padding byte belongs to its slot, including the tail after a word.
+const slots = {
+  id: 12,
+  version: 1,
+  fields: [
+    { id: 1, kind: 12, mode: 2, maxLen: 27 },
+    { id: 2, kind: 3 },
+  ],
+};
+for (const item of [{ 2: 7 }, { 1: null, 2: 7 }, { 1: "A", 2: 7 }]) {
+  const fixed = encode(slots, [item], 2);
+  assert.deepEqual(decode(slots, fixed), [item]);
+  for (let i = 49 + (item[1] ? 5 : 0); i < 80; i++) {
+    const broken = fixed.slice();
+    broken[i] = 1;
+    assert.throws(() => decode(slots, broken), RangeError);
+  }
+}
+// A column cannot consume the length or body of the next column.
+const crossed = encode(slots, [{ 1: "x", 2: 9 }], 3);
+new DataView(crossed.buffer).setUint32(61, 2, true);
+assert.throws(() => decode(slots, crossed), RangeError);
 const delta = frames.Delta;
+const words = {
+  id: 104,
+  version: 1,
+  fields: [{ id: 1, kind: 12, maxLen: 260 }],
+};
+for (const size of [0, 1, 8, 27, 31, 32, 33, 127, 128, 129, 255]) {
+  for (const suffix of ["\0\x7f", "ß", "😀"]) {
+    const text = "Q".repeat(size) + suffix;
+    for (const layout of [1, 2, 3, 4]) {
+      const packet = encode(words, [{ 1: text }], layout);
+      assert.deepEqual(decode(words, packet), [{ 1: text }]);
+      if (layout === 1)
+        assert.deepEqual(packet.slice(40), new TextEncoder().encode(text));
+    }
+  }
+}
+for (const value of [
+  "a".repeat(261),
+  "a".repeat(259) + "ö",
+  "b".repeat(127) + "\udefa",
+]) {
+  assert.throws(() => encode(words, [{ 1: value }], 4), RangeError);
+}
+const narrow = {
+  id: 100,
+  version: 1,
+  fields: [
+    { id: 1, kind: 3 },
+    { id: 2, kind: 7 },
+  ],
+};
+for (const n of [
+  0, 1, 127, 128, 16383, 16384, 0x7fffffff, 0x80000000, 0xffffffff,
+]) {
+  const row = { 1: n, 2: (n >>> 1) ^ -(n & 1) };
+  for (const layout of [1, 2, 3, 4]) {
+    assert.deepEqual(decode(narrow, encode(narrow, [row], layout)), [row]);
+  }
+}
+const maxNarrow = encode(narrow, [{ 1: 0xffffffff, 2: -0x80000000 }], 4);
+assert.deepEqual(
+  [...maxNarrow.slice(48)],
+  [255, 255, 255, 255, 15, 255, 255, 255, 255, 15],
+);
+for (const end of [52, 57]) {
+  for (const value of [0, 16, 127, 128, 255]) {
+    const bad = maxNarrow.slice();
+    bad[end] = value;
+    assert.throws(() => decode(narrow, bad), RangeError);
+  }
+}
+for (const invalid of [
+  { 1: 0x100000000, 2: 0 },
+  { 1: -1, 2: 0 },
+  { 1: 1, 2: 0x80000000 },
+  { 1: 1, 2: -0x80000001 },
+  { 1: 1n, 2: 0 },
+  { 1: 1, 2: 0.25 },
+]) {
+  assert.throws(() => encode(narrow, [invalid], 4), RangeError);
+}
 const snapshot = { stream: 915n, revision: 17n, rows };
 const next = applyDelta(schema, snapshot, delta);
 assert.deepEqual(next, {
