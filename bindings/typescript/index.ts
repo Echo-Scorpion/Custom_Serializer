@@ -130,17 +130,22 @@ const runtime = (
   globalThis as {
     process?: {
       release?: { name?: string };
-      getBuiltinModule?: (
-        id: "node:buffer",
-      ) => { Buffer?: { compare?: CompareBytes } } | undefined;
+      getBuiltinModule?: (id: "node:buffer") =>
+        | {
+            Buffer?: { compare?: CompareBytes };
+            isUtf8?: (value: Uint8Array) => boolean;
+          }
+        | undefined;
     };
   }
 ).process;
-const compareBytes =
+const nodeBuffer =
   runtime?.release?.name === "node" &&
   typeof runtime.getBuiltinModule === "function"
-    ? runtime.getBuiltinModule("node:buffer")?.Buffer?.compare
+    ? runtime.getBuiltinModule("node:buffer")
     : undefined;
+const compareBytes = nodeBuffer?.Buffer?.compare;
+const validUtf8 = nodeBuffer?.isUtf8;
 
 function samePacket(a: Uint8Array, b: Uint8Array): boolean {
   const end = a.length;
@@ -184,6 +189,15 @@ function freezeRow(row: Record<string, Cell>, byteKeys: readonly string[]) {
     }
   }
   Object.freeze(row);
+}
+
+function checkSize(f: Field, n: number) {
+  check(n <= maxValue && (!f.maxLen || n <= f.maxLen), "value length");
+}
+function present(tag: number, mode: number) {
+  if (tag === 1 || (tag === 0 && mode === Mode.Optional)) return false;
+  check(tag === 2, "presence");
+  return true;
 }
 
 class Reader {
@@ -252,85 +266,120 @@ class Reader {
     }
     throw new RangeError("varint");
   }
+  ascii(start: number, end: number): boolean {
+    let i = start,
+      mask = 0;
+    for (; i + 4 <= end; i += 4) mask |= this.dv.getUint32(i, true);
+    for (; i < end; ++i) mask |= this.b[i];
+    return (mask & 0x80808080) === 0;
+  }
   // Short ASCII keys and codes need no per-string view or decoder call.
   // A high bit anywhere takes the same fatal UTF-8 path as long strings.
   text(n: number): string {
     const p = this.skip(n),
       end = p + n;
     const b = this.b;
-    if (n <= 32) {
-      let i = p,
-        mask = 0;
-      for (; i + 4 <= end; i += 4) mask |= this.dv.getUint32(i, true);
-      for (; i < end; ++i) mask |= b[i];
-      if ((mask & 0x80808080) === 0) {
-        let s = "";
-        i = p;
-        for (; i + 8 <= end; i += 8)
-          s += String.fromCharCode(
-            b[i],
-            b[i + 1],
-            b[i + 2],
-            b[i + 3],
-            b[i + 4],
-            b[i + 5],
-            b[i + 6],
-            b[i + 7],
+    if (n <= 32 && this.ascii(p, end)) {
+      let s = "";
+      let i = p;
+      for (; i + 8 <= end; i += 8)
+        s += String.fromCharCode(
+          b[i],
+          b[i + 1],
+          b[i + 2],
+          b[i + 3],
+          b[i + 4],
+          b[i + 5],
+          b[i + 6],
+          b[i + 7],
+        );
+      // Avoid a chain of short-lived strings for the last 0–7 bytes.
+      switch (end - i) {
+        case 1:
+          return s + String.fromCharCode(b[i]);
+        case 2:
+          return s + String.fromCharCode(b[i], b[i + 1]);
+        case 3:
+          return s + String.fromCharCode(b[i], b[i + 1], b[i + 2]);
+        case 4:
+          return s + String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+        case 5:
+          return (
+            s +
+            String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4])
           );
-        // Avoid a chain of short-lived strings for the last 0–7 bytes.
-        switch (end - i) {
-          case 1:
-            return s + String.fromCharCode(b[i]);
-          case 2:
-            return s + String.fromCharCode(b[i], b[i + 1]);
-          case 3:
-            return s + String.fromCharCode(b[i], b[i + 1], b[i + 2]);
-          case 4:
-            return s + String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
-          case 5:
-            return (
-              s +
-              String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4])
-            );
-          case 6:
-            return (
-              s +
-              String.fromCharCode(
-                b[i],
-                b[i + 1],
-                b[i + 2],
-                b[i + 3],
-                b[i + 4],
-                b[i + 5],
-              )
-            );
-          case 7:
-            return (
-              s +
-              String.fromCharCode(
-                b[i],
-                b[i + 1],
-                b[i + 2],
-                b[i + 3],
-                b[i + 4],
-                b[i + 5],
-                b[i + 6],
-              )
-            );
-          default:
-            return s;
-        }
+        case 6:
+          return (
+            s +
+            String.fromCharCode(
+              b[i],
+              b[i + 1],
+              b[i + 2],
+              b[i + 3],
+              b[i + 4],
+              b[i + 5],
+            )
+          );
+        case 7:
+          return (
+            s +
+            String.fromCharCode(
+              b[i],
+              b[i + 1],
+              b[i + 2],
+              b[i + 3],
+              b[i + 4],
+              b[i + 5],
+              b[i + 6],
+            )
+          );
+        default:
+          return s;
       }
     }
     return utf8.decode(b.subarray(p, end));
   }
-  content(f: Field, n: number, validateOnly = false): Cell {
-    check(n <= maxValue && (!f.maxLen || n <= f.maxLen), "value length");
-    if (validateOnly && f.kind === Kind.Bytes) {
-      this.skip(n);
-      return null;
-    }
+  content(f: Field, n: number): Cell {
+    checkSize(f, n);
     return f.kind === Kind.Text ? this.text(n) : Uint8Array.from(this.take(n));
+  }
+
+  // Check the complete General payload in place. Every integer bit pattern
+  // is valid. DataView bounds all loads and each row end is checked as well.
+  indexGeneral(fields: readonly Field[], n: number) {
+    const offsets = new Uint32Array(n + 1);
+    const dv = this.dv;
+    let at = this.at;
+    offsets[0] = at;
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < fields.length; j++) {
+        const f = fields[j];
+        if (f.mode && !present(dv.getUint8(at++), f.mode)) continue;
+        const k = f.kind;
+        if (k >= Kind.Text) {
+          const size = dv.getUint32(at, true);
+          at += 4;
+          const end = at + size;
+          checkSize(f, size);
+          check(end <= this.limit, "truncated input");
+          if (k === Kind.Text && (size > 48 || !this.ascii(at, end))) {
+            const value = this.b.subarray(at, end);
+            if (typeof validUtf8 === "function")
+              check(validUtf8(value), "invalid UTF-8");
+            else utf8.decode(value);
+          }
+          at = end;
+        } else {
+          if (k > Kind.I64) this.scalar(k, at);
+          at += sizes[k];
+        }
+      }
+      check(at <= this.limit, "truncated input");
+      offsets[i + 1] = at;
+    }
+    this.at = at;
+    this.end();
+    return offsets;
   }
   value(f: Field, layout: number): Cell {
     const k = f.kind;
@@ -386,23 +435,16 @@ class Reader {
   // Only the whole General frame uses this path. Its DataView ends at the
   // frame boundary, so each scalar load checks the complete read itself.
   // Columns and fixed slots also need their own inner bounds.
-  general(f: Field, validateOnly = false): Cell | undefined {
+  general(f: Field): Cell | undefined {
     if (f.mode) {
       const tag = this.dv.getUint8(this.at++);
-      if (tag === 1) return null;
-      if (tag === 0 && f.mode === Mode.Optional) return undefined;
-      check(tag === 2, "presence");
+      if (!present(tag, f.mode)) return tag === 1 ? null : undefined;
     }
     const k = f.kind,
       at = this.at;
     if (k >= Kind.Text) {
       this.at += 4;
-      return this.content(f, this.dv.getUint32(at, true), validateOnly);
-    }
-    // Every fixed-width integer bit pattern is valid. Bounds still apply.
-    if (validateOnly && k <= Kind.I64) {
-      this.skip(sizes[k]);
-      return undefined;
+      return this.content(f, this.dv.getUint32(at, true));
     }
     this.at += sizes[k];
     return this.scalar(k, at);
@@ -1019,7 +1061,7 @@ class PreparedRecords implements PreparedBatch {
   readonly #schema: Schema;
   readonly #bytes: Uint8Array;
   readonly #offsets: Uint32Array;
-  readonly #edits?: Edits;
+  readonly #edits: Edits | undefined;
   readonly #size: number;
   readonly length: number;
 
@@ -1386,20 +1428,16 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   /** Own and check a whole General frame. Callers authorize each selection. */
   prepareFrame(frame: Uint8Array): PreparedBatch {
     check(
-      frame instanceof Uint8Array && frame.byteLength <= maxBytes,
+      frame instanceof Uint8Array &&
+        ArrayBuffer.isView(frame) &&
+        Reflect.get(typedArray, "byteLength", frame) <= maxBytes,
       "expected bounded frame",
     );
     // Even a Buffer or shared view must not alias retained bytes.
     const bytes = new Uint8Array(frame);
     const { body, layout, n } = frameBody(this.#schema, bytes, this.#plan);
     check(layout === Layout.General, "expected General frame");
-    const offsets = new Uint32Array(n + 1);
-    offsets[0] = body.at;
-    for (let i = 0; i < n; i++) {
-      for (const f of this.#schema.fields) body.general(f, true);
-      offsets[i + 1] = body.at;
-    }
-    body.end();
+    const offsets = body.indexGeneral(this.#schema.fields, n);
     return new PreparedRecords(captureKey, this.#schema, bytes, offsets);
   }
 

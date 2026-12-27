@@ -69,6 +69,44 @@ console.log("Named records match ID records in every layout");
   }
 }
 
+// Validation must catch malformed text even when the affected row is skipped.
+{
+  const text = new NamedCodec(
+    encode({ id: 22, version: 3, fields: [{ id: 1, kind: Kind.Text }] }, []),
+    ["value"],
+  );
+  for (const n of [0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 33, 64, 4097]) {
+    const prefix = "A".repeat(n);
+    for (const value of [
+      prefix + "\0",
+      prefix + "č零",
+      prefix + "💡",
+      prefix + "\ufeff",
+    ]) {
+      const input = [{ value: "safe" }, { value }, { value: "end" }];
+      const packet = text.encode(input);
+      assert.deepEqual(text.prepareFrame(packet).pages().frame(0, 3), packet);
+      assert.deepEqual(text.decode(packet), input);
+    }
+    // The invalid byte appears at each possible alignment, including the end.
+    const rows = [{ value: "ok" }, { value: prefix + "ABCD" }];
+    const packet = text.encode(rows);
+    for (const bytes of [
+      [0x80],
+      [0xff],
+      [0xc0, 0x80],
+      [0xed, 0xa0, 0x80],
+      [0xe2, 0x80],
+      [0xf4, 0x90, 0x80, 0x80],
+    ]) {
+      const bad = packet.slice();
+      bad.set(bytes, bad.length - bytes.length);
+      assert.throws(() => text.decode(bad));
+      assert.throws(() => text.prepareFrame(bad));
+    }
+  }
+}
+
 // Prepared captures own their byte storage and preserve requested order.
 {
   const source = records.map((r) => structuredClone(r));

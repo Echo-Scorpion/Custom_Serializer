@@ -47,7 +47,8 @@ try {
   // Exercise the portable comparator in the actual offline bundle.
   const repeated = await page.evaluate(async () => {
     const { codec } = await import("inventory");
-    const { Layout } = await import("custom-serializer-reference");
+    const { Layout, Kind, NamedCodec, encode } =
+      await import("custom-serializer-reference");
     const fixture = JSON.parse(document.getElementById("capture").textContent);
     const raw = Uint8Array.from(atob(fixture.General.start.data), (c) =>
       c.charCodeAt(0),
@@ -68,6 +69,29 @@ try {
       )
     )
       throw Error("prepared page");
+    const spare = new Uint8Array(view.snapshotByteLength(0, 3) + 10).fill(144);
+    const written = view.snapshotInto(spare.subarray(3), 745n, 17n, 0, 3);
+    if (
+      !bytesEqual(written, codec.snapshot(745n, 17n, picked)) ||
+      spare[2] !== 144 ||
+      spare.at(-7) !== 144
+    )
+      throw Error("page destination");
+    const text = new NamedCodec(
+      encode({ id: 9, version: 1, fields: [{ id: 1, kind: Kind.Text }] }, []),
+      ["label"],
+    );
+    const utf = text.encode([{ label: "A" }, { label: "💡零" }]);
+    if (text.prepareFrame(utf).length !== 2) throw Error("unicode relay");
+    utf[utf.length - 1] = 255;
+    let rejected = false;
+    try {
+      text.prepareFrame(utf);
+    } catch (err) {
+      if (!(err instanceof TypeError || err instanceof RangeError)) throw err;
+      rejected = true;
+    }
+    if (!rejected) throw Error("invalid text accepted");
     const patch = codec.prepare([source.rows[3]]);
     const delta = patch.changes(source.checkpoint, 18n, [7], [0]);
     if (
