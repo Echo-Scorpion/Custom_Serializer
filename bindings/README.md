@@ -36,7 +36,7 @@ const next = current.refresh(update);
 console.log(next.rows[0].quantity);
 ```
 
-For a single frame, use `codec.encode(rows, layout)` and `codec.decode(frame)`. The default layout is General. Python takes a list or tuple of plain dictionaries. TypeScript takes an array of objects. Enable `exactOptionalPropertyTypes` when type-checking. Omit optional keys instead of supplying `undefined`. Both clients reject extra keys.
+For a single frame, use `codec.encode(rows, layout)` and `codec.decode(frame)`. The default layout is General. Python takes a list or tuple of plain dictionaries. TypeScript takes an array of objects. Enable `exactOptionalPropertyTypes` when type-checking. Omit optional keys instead of supplying `undefined`. Both clients reject extra keys. Pass replacements as a list or tuple in Python and an array in TypeScript. Each entry is exactly one pair of an integer position and a complete row, in strictly increasing position order.
 
 Keep a page's records and nested byte values immutable. Successful refreshes share unchanged records. A failed refresh leaves the old page in place. On a missed revision, request a newer full snapshot for the same authorized selection. Pass it through `current.refresh` to enforce the row count and revision. A new selection needs a new authorized stream. Both clients report incompatible revisions or streams as `SnapshotMismatch`. Never fall back to decoding damaged bytes as another format.
 

@@ -115,6 +115,23 @@ class NamedClientTests(unittest.TestCase):
     def test_reject_bad_change_lists_and_stale_or_malformed_full_messages(self):
         codec = NamedCodec(TEMPLATE, NAMES)
         start = codec.open(65, codec.snapshot(65, 7, ROWS))
+
+        class ImplicitInt(int):
+            pass
+
+        for invalid in (
+            "",
+            {},
+            b"",
+            None,
+            [(0, ROWS[0], ROWS[1])],
+            [(0,)],
+            [None],
+            [(ImplicitInt(0), ROWS[0])],
+            [iter((0, ROWS[0]))],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                codec.changes(start.checkpoint, 8, invalid)
         for positions in ([-1], [True], [3], [0, 0], [1, 0]):
             with self.subTest(positions=positions), self.assertRaises(ValueError):
                 codec.changes(start.checkpoint, 8, [(i, ROWS[0]) for i in positions])

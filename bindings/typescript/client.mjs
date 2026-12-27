@@ -114,6 +114,22 @@ console.log("Rejected unsafe names, lossy values, hidden and inherited fields");
 const stream = 2n ** 64n - 1n;
 const firstBytes = codec.snapshot(stream, 7n, records, Layout.Compact);
 const first = codec.open(stream, firstBytes);
+for (const invalid of ["", new Uint8Array(), null, { length: 0 }]) {
+  assert.throws(() => codec.encode(invalid), RangeError);
+  assert.throws(() => codec.snapshot(stream, 7n, invalid), RangeError);
+  assert.throws(() => codec.changes(first.checkpoint, 8n, invalid), RangeError);
+}
+for (const invalid of [
+  [0, records[0], records[1]],
+  [0],
+  new Set([0, records[0]]),
+  null,
+]) {
+  assert.throws(
+    () => codec.changes(first.checkpoint, 8n, [invalid]),
+    RangeError,
+  );
+}
 assert.deepEqual(first.checkpoint, { stream, revision: 7n, count: 3 });
 assert.deepEqual(first.rows, records);
 const patch = codec.changes(first.checkpoint, 8n, [[0, records[2]]]);

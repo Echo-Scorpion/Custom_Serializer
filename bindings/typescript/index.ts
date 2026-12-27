@@ -561,6 +561,7 @@ function encodeRows(
   names?: readonly string[],
   w = new Writer(),
 ): Uint8Array {
+  check(Array.isArray(rows), "row array required");
   limits(s, rows.length, layout);
   const ids = new Set(names ?? s.fields.map((f) => String(f.id)));
   for (const row of rows) {
@@ -746,6 +747,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     revision: bigint,
     replacements: readonly (readonly [number, T])[],
   ): Uint8Array {
+    check(Array.isArray(replacements), "replacement array required");
     limits(this.#schema, base.count, Layout.General);
     uint(replacements.length, base.count);
     const w = new Writer();
@@ -759,7 +761,12 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     w.word(replacements.length);
     const rows: T[] = [];
     let previous = -1;
-    for (const [position, row] of replacements) {
+    for (const pair of replacements) {
+      check(
+        Array.isArray(pair) && pair.length === 2,
+        "expected position and row",
+      );
+      const [position, row] = pair;
       uint(position, base.count - 1, previous + 1);
       previous = position;
       w.word(position);

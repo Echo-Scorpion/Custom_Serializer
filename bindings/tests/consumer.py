@@ -16,6 +16,7 @@ def main():
             for line in Path("v1.txt").read_text(encoding="ascii").splitlines()
         )
     }
+    assert codec.encode([]) == frames["Template"]
     original = codec.decode(frames["General"])
     assert original[0]["code"] == "0001-Ø"
     assert original[0]["price"] == 2**64 - 1

@@ -152,21 +152,16 @@ impl Codec {
 
     fn replacement(&self, pair: &Bound<'_, PyAny>, cells: &mut Cells<'_, '_>) -> PyResult<usize> {
         // Common case without a Python iterator or a second list of records.
-        if let Ok(pair) = pair.cast::<PyTuple>() {
+        if let Ok(pair) = pair.cast_exact::<PyTuple>() {
             if let [index, row] = pair.as_slice() {
                 let position = index.cast_exact::<PyInt>()?.extract()?;
                 self.row(row, cells)?;
                 return Ok(position);
             }
-        } else {
-            let mut it = pair.try_iter()?;
-            if let (Some(index), Some(row), None) = (
-                it.next().transpose()?,
-                it.next().transpose()?,
-                it.next().transpose()?,
-            ) {
-                let position = index.cast_exact::<PyInt>()?.extract()?;
-                self.row(&row, cells)?;
+        } else if let Ok(pair) = pair.cast_exact::<PyList>() {
+            if pair.len() == 2 {
+                let position = pair.get_item(0)?.cast_exact::<PyInt>()?.extract()?;
+                self.row(&pair.get_item(1)?, cells)?;
                 return Ok(position);
             }
         }

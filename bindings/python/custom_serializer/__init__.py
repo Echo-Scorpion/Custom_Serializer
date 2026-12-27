@@ -451,18 +451,7 @@ class Snapshot(Generic[_Row]):
 
     def refresh(self, data: bytes) -> "Snapshot[_Row]":
         """Return a new snapshot only after validating the entire update."""
-        if data[:4] == b"CSD1":
-            revision, rows = _apply_delta(
-                self._codec._schema,
-                self.stream,
-                self.revision,
-                self.rows,
-                data,
-                self._codec._names,
-                self._codec._native,
-            )
-            return Snapshot(self.stream, revision, tuple(rows), self._codec)
-        return self._codec._open(self.stream, data, self.checkpoint)
+        return self._codec._refresh(self, data)
 
 
 class NamedCodec(Generic[_Row]):
@@ -579,6 +568,20 @@ class NamedCodec(Generic[_Row]):
         rows = self._read(data, src.pos)
         return Snapshot(stream, revision, tuple(rows), self)
 
+    def _refresh(self, current: Snapshot[_Row], data: bytes) -> Snapshot[_Row]:
+        if data[:4] != b"CSD1":
+            return self._open(current.stream, data, current.checkpoint)
+        revision, rows = _apply_delta(
+            self._schema,
+            current.stream,
+            current.revision,
+            current.rows,
+            data,
+            self._names,
+            self._native,
+        )
+        return Snapshot(current.stream, revision, tuple(rows), self)
+
     def changes(
         self, base: Checkpoint, revision: int, replacements: Sequence[tuple[int, _Row]]
     ) -> bytes:
@@ -586,7 +589,8 @@ class NamedCodec(Generic[_Row]):
         _integer(revision, 0, _U64)
         if revision <= base.revision:
             raise SnapshotMismatch("revision must increase")
-        if self._native is not None and type(replacements) in (list, tuple):
+        _require(type(replacements) in (list, tuple), "expected list or tuple")
+        if self._native is not None:
             try:
                 return self._native.changes(
                     base.stream, base.revision, base.count, revision, replacements
@@ -607,7 +611,13 @@ class NamedCodec(Generic[_Row]):
         )
         rows = []
         previous = -1
-        for i, row in replacements:
+        for pair in replacements:
+            _require(
+                type(pair) in (list, tuple) and len(pair) == 2,
+                "expected position and record",
+            )
+            i, row = pair
+            _require(type(i) is int, "expected integer position")
             _integer(i, previous + 1, base.count - 1)
             prefix.extend(_WORD.pack(i))
             previous = i

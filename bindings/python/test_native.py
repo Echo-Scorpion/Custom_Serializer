@@ -158,6 +158,9 @@ class NativeCodecTests(unittest.TestCase):
             )
         codec = portable.with_backend("native")
         for changes in (
+            [iter((0, GOOD))],
+            [None],
+            "",
             [(True, GOOD)],
             [(-1, GOOD)],
             [(0, GOOD), (0, GOOD)],

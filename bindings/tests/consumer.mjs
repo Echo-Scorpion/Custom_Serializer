@@ -11,6 +11,7 @@ const frames = Object.fromEntries(
       return [key, new Uint8Array(Buffer.from(data, "hex"))];
     }),
 );
+assert.deepEqual(codec.encode([]), frames.Template);
 const original = codec.decode(frames.General);
 assert.equal(original[0].code, "0001-Ø");
 assert.equal(original[0].price, 2n ** 64n - 1n);
