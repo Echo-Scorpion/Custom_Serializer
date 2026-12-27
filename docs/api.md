@@ -199,7 +199,7 @@ assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }
 
 For an incoming General frame and a trusted dynamic template, `template.prepare_frame(bytes, limits)` checks the descriptors, dimensions, payload length and every cell before returning a [`PreparedBatch`]. It copies the frame once and retains four bytes per row. This avoids building application records for a relay. For borrowed typed inputs use `General::index`. Check the surrounding stream and authorization separately. The frame method only accepts a bare General frame.
 
-Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Changing the source requires a new batch. Check authorization on each request and change streams whenever order, membership or authority changes.
+Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Check authorization on each request and change streams whenever order, membership or authority changes.
 
 When a destination needs an exact allocation, use `select(positions)` to check the order and calculate the result size. This borrows the source and positions without allocating. With the `delta` feature, call `selected.snapshot(stream, revision)?` before asking for `byte_len()` to include the envelope. `write_exact` fills a slice of exactly that length. A size error leaves that slice untouched.
 
@@ -210,6 +210,25 @@ For consecutive rows, `select_range(start..end)` checks two endpoints in constan
 For a destination that can consume borrowed buffers, `segments()` iterates over header fragments followed by runs of whole rows. The iterator needs no temporary output buffer. Write each fragment literally when `frame_offset` is `None`. When present, the offset identifies the exact borrowed bytes in the original frame. Pin that source and reauthorize the requested positions before reusing any offset. Repeated positions must still appear in the output. A vectored writer can make partial progress, so keep the selection alive and handle short writes. Bound the segment count or fall back to a contiguous buffer for scattered pages.
 
 For a small change to a stable sequence, prepare just the replacement records and call `batch.replaced(&positions, &patch)`. Positions must increase strictly, with one per patch record. The layout, field descriptors, schema ID, version and limits must match. The operation copies the resulting body and offsets once, preserving both inputs. Budget memory for the old, patch and new batch at the same time. Rebuilding is usually simpler when most records change. The caller verifies keys and invalidates affected selections, aggregates and caches before publishing a new revision.
+
+With exclusive access, use `batch.replace_in_place(&positions, &patch)`. All checks finish before any write. When each changed record keeps its own encoded length, the batch reuses its allocation and overwrites only the changed records. A change to any individual length requires rebuilding the bytes and offsets, even when the total size stays constant. A rejected update leaves the existing batch usable. Keep `replaced` for immutable revisions in use by other readers.
+
+```rust
+use custom_serializer::{General, Record};
+#[derive(Record, Debug, PartialEq)]
+#[record(id = 39, version = 1)]
+struct Stock {
+    #[field(id = 1)]
+    key: u32,
+    #[field(id = 2)]
+    count: i32,
+}
+let mut shelf = General::prepare(&[Stock { key: 9, count: 2 }])?;
+let patch = General::prepare(&[Stock { key: 9, count: 5 }])?;
+shelf.replace_in_place(&[0], &patch)?;
+assert_eq!(General::decode::<Stock>(shelf.as_bytes())?[0].count, 5);
+# Ok::<(), custom_serializer::Error>(())
+```
 
 ## Read large responses a row at a time
 

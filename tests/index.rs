@@ -351,10 +351,34 @@ macro_rules! exercise {
                 let patch = <$codec>::prepare(&changes).unwrap();
                 let next = batch.replaced(&positions, &patch).unwrap();
                 assert_eq!(next.as_bytes(), <$codec>::encode(&expected).unwrap());
+                let mut owned = <$codec>::prepare(&fixture()).unwrap();
+                owned.replace_in_place(&positions, &patch).unwrap();
+                assert_eq!(owned.as_bytes(), next.as_bytes());
                 let mut reply = Vec::new();
+                owned.copy_selected_into(&positions, &mut reply).unwrap();
+                assert_eq!(reply, patch.as_bytes());
                 next.copy_selected_into(&positions, &mut reply).unwrap();
                 assert_eq!(reply, patch.as_bytes());
                 assert_eq!(batch.as_bytes(), raw);
+            }
+            // Boolean changes have identical wire sizes in either layout.
+            let mut owned = <$codec>::prepare(&fixture()).unwrap();
+            let address = owned.as_bytes().as_ptr();
+            let mut expected = fixture();
+            for positions in [&[0, 1, 3][..], &[1], &[0, 2], &[0, 1, 2, 3], &[]] {
+                let changes = positions
+                    .iter()
+                    .map(|&i| {
+                        expected[i].ready = !expected[i].ready;
+                        let mut changed = fixture().remove(i);
+                        changed.ready = expected[i].ready;
+                        changed
+                    })
+                    .collect::<Vec<_>>();
+                let patch = <$codec>::prepare(&changes).unwrap();
+                owned.replace_in_place(positions, &patch).unwrap();
+                assert_eq!(owned.as_bytes().as_ptr(), address);
+                assert_eq!(owned.as_bytes(), <$codec>::encode(&expected).unwrap());
             }
             let mut out = Vec::new();
             batch.copy_selected_into(&[3, 1, 1], &mut out).unwrap();
@@ -412,7 +436,7 @@ exercise!(General, general);
 fn replacement_rejects_incompatible_batches_and_preserves_both_inputs() {
     use custom_serializer::Error;
     let rows = fixture();
-    let base = General::prepare(&rows).unwrap();
+    let mut base = General::prepare(&rows).unwrap();
     let changes = General::prepare(&rows[..2]).unwrap();
     for positions in [
         &[2, 0][..],
@@ -423,6 +447,8 @@ fn replacement_rejects_incompatible_batches_and_preserves_both_inputs() {
         &[0, usize::MAX],
     ] {
         assert!(base.replaced(positions, &changes).is_err());
+        assert!(base.replace_in_place(positions, &changes).is_err());
+        assert_eq!(base.as_bytes(), General::encode(&rows).unwrap());
     }
     #[derive(Record)]
     #[record(id = 32, version = 4)]
@@ -437,6 +463,10 @@ fn replacement_rejects_incompatible_batches_and_preserves_both_inputs() {
         ready: bool,
     }
     let alternate = General::prepare::<Retagged>(&[]).unwrap();
+    assert_eq!(
+        base.replace_in_place(&[], &alternate),
+        Err(Error::SchemaMismatch)
+    );
     assert!(matches!(
         base.replaced(&[], &alternate),
         Err(Error::SchemaMismatch)
@@ -453,9 +483,14 @@ fn replacement_rejects_incompatible_batches_and_preserves_both_inputs() {
         max_frame_bytes: base.as_bytes().len(),
         ..Limits::default()
     };
-    let bounded = General::prepare_with_limits(&rows, limits).unwrap();
+    let mut bounded = General::prepare_with_limits(&rows, limits).unwrap();
     assert!(bounded.replaced(&[0, 1], &changes).is_err());
+    assert!(bounded.replace_in_place(&[0, 1], &changes).is_err());
     let larger = General::prepare_with_limits(&rows[1..2], limits).unwrap();
+    assert_eq!(
+        bounded.replace_in_place(&[0], &larger),
+        Err(Error::Limit("frame bytes"))
+    );
     assert!(matches!(
         bounded.replaced(&[0], &larger),
         Err(Error::Limit("frame bytes"))

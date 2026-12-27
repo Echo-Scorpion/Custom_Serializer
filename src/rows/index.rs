@@ -177,7 +177,7 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
     }
 }
 
-/// An immutable, owned General or Compact frame with row offsets captured
+/// An owned General or Compact frame with row offsets captured
 /// during encoding. Rebuild it or apply verified replacements on a source change. Use
 /// [`RowIndex`] instead when receiving an existing frame.
 pub struct PreparedBatch {
@@ -185,6 +185,12 @@ pub struct PreparedBatch {
     start: usize,
     ends: Vec<u32>,
     limits: Limits,
+}
+
+struct PatchPlan {
+    total: usize,
+    payload: [u8; 4],
+    same_widths: bool,
 }
 
 impl PreparedBatch {
@@ -209,6 +215,28 @@ impl PreparedBatch {
     /// This copies the final bytes and offsets, without decoding the cells.
     /// Both inputs are unchanged even when the new frame exceeds its limit.
     pub fn replaced(&self, positions: &[usize], patch: &Self) -> Result<Self> {
+        let plan = self.check_patch(positions, patch)?;
+        self.copy_with_patch(positions, patch, plan)
+    }
+
+    /// Replace whole records in an exclusively owned batch. Apply the same
+    /// schema, order and limit checks as [`Self::replaced`] before writing.
+    /// The caller must establish that positions still denote the same records.
+    ///
+    /// If each replacement keeps its original byte length, only those bytes
+    /// change, with no extra allocation. Otherwise a new frame and offsets are
+    /// built before committing. An error leaves the batch unchanged.
+    pub fn replace_in_place(&mut self, positions: &[usize], patch: &Self) -> Result<()> {
+        let plan = self.check_patch(positions, patch)?;
+        if plan.same_widths {
+            self.overwrite(positions, patch);
+        } else {
+            *self = self.copy_with_patch(positions, patch, plan)?;
+        }
+        Ok(())
+    }
+
+    fn check_patch(&self, positions: &[usize], patch: &Self) -> Result<PatchPlan> {
         let base = self.view();
         let changed = patch.view();
         if base.header[4] != changed.header[4] {
@@ -226,11 +254,16 @@ impl PreparedBatch {
         }
         let mut retained = base.body.len();
         let mut first = 0;
-        for &i in positions {
+        let mut same_widths = true;
+        let mut previous = 0;
+        for (&i, &end) in positions.iter().zip(&patch.ends) {
             if i < first || i >= self.len() {
                 return Err(Error::Invalid("replacement position"));
             }
-            retained -= base.offset(i + 1) - base.offset(i);
+            let old = base.offset(i + 1) - base.offset(i);
+            retained -= old;
+            same_widths &= old == (end - previous) as usize;
+            previous = end;
             first = i + 1;
         }
         let size = retained
@@ -239,13 +272,55 @@ impl PreparedBatch {
         let payload = wire::len32(size)?;
         let total = self.start.checked_add(size).ok_or(Error::Capacity)?;
         self.limits.frame(total)?;
+        Ok(PatchPlan {
+            total,
+            payload,
+            same_widths,
+        })
+    }
+
+    // Called only after verifying each row width separately. Equal aggregate
+    // size alone does not establish the boundaries of the changed records.
+    fn overwrite(&mut self, positions: &[usize], patch: &Self) {
+        let mut offset = 0;
+        let input = &patch.frame[patch.start..];
+        let output = &mut self.frame[self.start..];
+        for (&i, &end) in positions.iter().zip(&patch.ends) {
+            let end = end as usize;
+            let stop = self.ends[i] as usize;
+            let start = stop - (end - offset);
+            output[start..stop].copy_from_slice(&input[offset..end]);
+            offset = end;
+        }
+    }
+
+    fn copy_with_patch(&self, positions: &[usize], patch: &Self, plan: PatchPlan) -> Result<Self> {
+        let PatchPlan {
+            total,
+            payload,
+            same_widths,
+        } = plan;
         let mut frame = Vec::new();
         let mut ends = Vec::new();
         frame.try_reserve_exact(total)?;
         ends.try_reserve_exact(self.len())?;
+        if positions.len() == self.len() {
+            frame.extend_from_slice(&patch.frame);
+            ends.extend_from_slice(&patch.ends);
+            return Ok(Self::new(frame, self.start, ends, self.limits));
+        }
+        if same_widths && positions.len() <= self.len() / 4 {
+            frame.extend_from_slice(&self.frame);
+            ends.extend_from_slice(&self.ends);
+            let mut copy = Self::new(frame, self.start, ends, self.limits);
+            copy.overwrite(positions, patch);
+            return Ok(copy);
+        }
+        let base = self.view();
+        let changed = patch.view();
         frame.extend_from_slice(base.header);
         frame[20..24].copy_from_slice(&payload);
-        first = 0;
+        let mut first = 0;
         let mut cursor = 0;
         // Destinations have already passed the strict order and bounds checks.
         // Copy each contiguous patch run with a single offset adjustment.
