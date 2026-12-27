@@ -1,7 +1,10 @@
 """Build and install verified private Python and TypeScript artifacts."""
 
 import argparse
+import base64
+import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -91,7 +94,44 @@ def copy_inputs(root, folder, names):
         target.write_bytes(source.read_text(encoding="utf8").encode("utf8"))
 
 
+def wheel_record(entries, record):
+    """The private wheels use sorted, SHA-256 hashed RECORD rows."""
+    text = io.StringIO()
+    rows = csv.writer(text, lineterminator="\n")
+    for name, data in sorted(entries.items()):
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
+        rows.writerow((name, "sha256=" + digest.decode("ascii"), len(data)))
+    rows.writerow((record, "", ""))
+    return text.getvalue().encode("utf8")
+
+
+def verify_record(archive, record):
+    entries = {n: archive.read(n) for n in archive.namelist() if n != record}
+    if archive.read(record) != wheel_record(entries, record):
+        raise ValueError("wheel RECORD disagrees with its contents")
+
+
+def write_portable_wheel(source, path):
+    """Normalize setuptools' host-specific ZIP attributes and metadata."""
+    meta = f"custom_serializer-{VERSION}.dist-info/"
+    record = meta + "RECORD"
+    names = source.namelist()
+    if len(names) != len(set(names)) or record not in names:
+        raise ValueError("expected one entry per portable wheel member")
+    entries = {n: source.read(n) for n in sorted(names) if n != record}
+    entries[meta + "METADATA"] = entries[meta + "METADATA"].replace(b"\r\n", b"\n")
+    entries[record] = wheel_record(entries, record)
+    with zipfile.ZipFile(path, "w") as dest:
+        for name, data in entries.items():
+            entry = zipfile.ZipInfo(name, (2024, 1, 1, 0, 0, 0))
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            dest.writestr(entry, data, compress_type=zipfile.ZIP_STORED)
+
+
 def build_portable(work, stage, env):
+    from wheel.wheelfile import WheelFile
+
     python = work / "python"
     copy_inputs(
         ROOT / "bindings/python",
@@ -114,13 +154,16 @@ def build_portable(work, stage, env):
             "--no-build-isolation",
             "--no-cache-dir",
             "--wheel-dir",
-            stage,
+            work / "portable",
             ".",
         ],
         cwd=python,
         env=env,
         check=True,
     )
+    # Validate the backend's hashes as we read, then rehash the final bytes.
+    with WheelFile(work / "portable" / WHEEL) as reader:
+        write_portable_wheel(reader, stage / WHEEL)
     ts = work / "typescript"
     source = ROOT / "bindings/typescript"
     copy_inputs(source, ts, ["package.json", "tsconfig.json", "index.ts"])
@@ -305,6 +348,7 @@ def verify_files(folder, native):
                 }
             if names != expected:
                 raise ValueError(f"unexpected wheel entries {names ^ expected}")
+            verify_record(z, meta + "RECORD")
             for name in names:
                 check_content(name, z.read(name))
     with tarfile.open(folder / NPM, mode="r:gz") as archive:

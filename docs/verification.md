@@ -43,6 +43,8 @@ The offline browser test exercises the layout switch, filters, page navigation, 
 
 ## Releasing
 
+The portable wheel test builds equivalent archives with Windows and Unix permissions and metadata line endings, then requires identical bytes. It checks that normalization leaves Python source untouched. Verification recomputes every entry's SHA-256 and length in both kinds of wheel, including the empty type marker in the portable wheel. A missing or extra file fails the check.
+
 The native release gate builds an extension from the checkout and again from the unpacked source archive. The second build uses a fresh target directory and the same pinned tools. The check covers the entire wheel, including the platform library, dependency inventory, entry metadata and checksums. It catches changes to Cargo's identity for a path dependency when the checkout moves. The standard tooling tests also check that the staged dependency stays inside its workspace with the same source files, locked versions and features.
 
 The standard benchmark, change-budget sweep, single-record study, index study, inventory pilot and [batching study](batching.md) each have a pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All six comparisons run against the files unpacked from the release candidate. Each comparison rejects identical process samples even if a copy has different gzip metadata, line endings, case order or run numbers. The check can detect reused samples. It cannot prove how measurements were collected.

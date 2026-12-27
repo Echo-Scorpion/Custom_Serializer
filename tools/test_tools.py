@@ -249,6 +249,58 @@ class BatchingEvidence(unittest.TestCase):
 
 
 class ClientDistribution(unittest.TestCase):
+    def test_portable_wheel_is_identical_across_hosts(self):
+        meta = f"custom_serializer-{client_packages.VERSION}.dist-info/"
+        code = "custom_serializer/__init__.py"
+        payload = b"unchanged = True\r\n"
+        wheels = []
+        for system, mode, newline in ((0, 0o100666, b"\r\n"), (3, 0o100644, b"\n")):
+            raw, built = io.BytesIO(), io.BytesIO()
+            with zipfile.ZipFile(raw, "w") as source:
+                for name, data in (
+                    (code, payload),
+                    (meta + "METADATA", b"Name: custom-serializer" + newline),
+                    (meta + "RECORD", b"old"),
+                ):
+                    entry = zipfile.ZipInfo(name)
+                    entry.create_system, entry.external_attr = system, mode << 16
+                    source.writestr(entry, data)
+            with zipfile.ZipFile(raw) as source:
+                client_packages.write_portable_wheel(source, built)
+            with zipfile.ZipFile(built) as result:
+                self.assertEqual(result.read(code), payload)
+                self.assertEqual(
+                    result.read(meta + "METADATA"), b"Name: custom-serializer\n"
+                )
+                self.assertTrue(
+                    all(
+                        e.create_system == 3 and e.external_attr >> 16 == 0o100644
+                        for e in result.infolist()
+                    )
+                )
+                client_packages.verify_record(result, meta + "RECORD")
+            wheels.append(built.getvalue())
+        self.assertEqual(*wheels)
+
+    def test_wheel_record_must_match_all_contents(self):
+        raw = io.BytesIO()
+        record = "project.dist-info/RECORD"
+        with zipfile.ZipFile(raw, "w") as archive:
+            archive.writestr("empty", b"")
+            archive.writestr(
+                record,
+                f"empty,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0\n{record},,\n",
+            )
+        with zipfile.ZipFile(raw) as source:
+            client_packages.verify_record(source, record)
+        with zipfile.ZipFile(raw, "a") as archive:
+            archive.writestr("extra", b"")
+        with (
+            zipfile.ZipFile(raw) as source,
+            self.assertRaisesRegex(ValueError, "RECORD"),
+        ):
+            client_packages.verify_record(source, record)
+
     def test_native_build_uses_a_workspace_relative_core_with_the_same_inputs(self):
         root = client_packages.ROOT
         with tempfile.TemporaryDirectory() as work:
