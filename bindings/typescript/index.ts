@@ -208,8 +208,49 @@ class Reader {
             b[i + 6],
             b[i + 7],
           );
-        for (; i < end; i++) s += String.fromCharCode(b[i]);
-        return s;
+        // Avoid a chain of short-lived strings for the last 0–7 bytes.
+        switch (end - i) {
+          case 1:
+            return s + String.fromCharCode(b[i]);
+          case 2:
+            return s + String.fromCharCode(b[i], b[i + 1]);
+          case 3:
+            return s + String.fromCharCode(b[i], b[i + 1], b[i + 2]);
+          case 4:
+            return s + String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+          case 5:
+            return (
+              s +
+              String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4])
+            );
+          case 6:
+            return (
+              s +
+              String.fromCharCode(
+                b[i],
+                b[i + 1],
+                b[i + 2],
+                b[i + 3],
+                b[i + 4],
+                b[i + 5],
+              )
+            );
+          case 7:
+            return (
+              s +
+              String.fromCharCode(
+                b[i],
+                b[i + 1],
+                b[i + 2],
+                b[i + 3],
+                b[i + 4],
+                b[i + 5],
+                b[i + 6],
+              )
+            );
+          default:
+            return s;
+        }
       }
     }
     return utf8.decode(b.subarray(p, end));
@@ -356,6 +397,8 @@ function plannedRows(
   body: Reader,
   n: number,
   build: BuildRow<object>,
+  layout: number,
+  cols?: Reader[],
 ) {
   const rows: Record<string, Cell>[] = [];
   const fields = s.fields;
@@ -364,7 +407,10 @@ function plannedRows(
     const i = index;
     index = -1; // A failed read cannot be caught and skipped by the constructor.
     check(i >= 0 && i < fields.length, "extra cell");
-    const value = body.general(fields[i]);
+    const value =
+      layout === Layout.General
+        ? body.general(fields[i])
+        : (cols?.[i] ?? body).cell(fields[i], layout);
     index = i + 1;
     return value;
   };
@@ -375,6 +421,7 @@ function plannedRows(
     index = -1;
   }
   body.end();
+  if (cols) for (const col of cols) col.end();
   return rows;
 }
 
@@ -411,7 +458,7 @@ function decodeRows(
       );
     }
     r.at = end;
-    if (plan.build) return plannedRows(s, r, n, plan.build);
+    if (plan.build) return plannedRows(s, r, n, plan.build, layout);
   } else {
     const fixedSize = limits(s, n, layout);
     if (layout === Layout.Fixed)
@@ -453,6 +500,7 @@ function decodeRows(
     });
     body.end();
   }
+  if (plan?.build) return plannedRows(s, body, n, plan.build, layout, cols);
   const rows: Record<string, Cell>[] = [];
   for (let j = 0; j < n; j++) {
     const row: Record<string, Cell> = {};
@@ -774,7 +822,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   readonly #schema: Schema;
   readonly #names: readonly string[];
   readonly #plan: NamedPlan;
-  /** The optional trusted constructor is emitted by Rust for General reads.
+  /** Rust emits the optional trusted constructor for all four layouts.
    * It consumes every checked cell in ID order synchronously, once per row. */
   constructor(
     template: Uint8Array,

@@ -7,7 +7,7 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 - Prepare General and Compact batches once in Rust and Python. Copy a bounded page or snapshot in caller-specified order, including repeated positions. A checked row index also supports forwarding a selection.
 - Replace changed records in an immutable prepared batch. Determine the exact size of a selected frame or snapshot before writing it into a caller-owned slice.
 - Allow selected Python F64 fields to accept exactly representable integers in the interoperable range. The default remains strict. Use matching 0.3 packages for the optional native backend.
-- Reduce conversion and allocation on checked TypeScript reads and writes. Existing generated clients can still use the same schema templates.
+- Reduce conversion and allocation on checked TypeScript reads and writes. Generated row constructors now consume checked fields in every layout. Existing generated clients can still use the same schema templates.
 
 ## Private preview · 0.2.0
 

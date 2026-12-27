@@ -55,6 +55,25 @@ const textRows = strings.map((sku) => ({ ...records[0], sku }));
 const wire = codec.encode(textRows);
 assert.deepEqual(mapped.decode(wire), textRows);
 assert.equal(built, textRows.length);
+for (const layout of Object.values(Layout)) {
+  const frame = codec.encode(records, layout);
+  built = 0;
+  assert.deepEqual(mapped.decode(frame), records);
+  assert.equal(built, records.length);
+  const short = new NamedCodec(template, names, (next) => {
+    next();
+    return {};
+  });
+  const long = new NamedCodec(template, names, (next) => {
+    for (let i = 0; i < names.length; ++i) next();
+    assert.throws(next, RangeError);
+    return {};
+  });
+  assert.throws(() => short.decode(frame), RangeError);
+  assert.throws(() => long.decode(frame), RangeError);
+  for (let i = 0; i < frame.length; i++)
+    assert.throws(() => mapped.decode(frame.subarray(0, i)));
+}
 for (const consume of [0, 3, 5]) {
   const stale = new NamedCodec(template, names, (next) => {
     for (let i = 0; i < consume; i++) next();
@@ -68,6 +87,35 @@ assert.throws(() => mapped.decode(badText));
 const badDescriptor = wire.slice();
 badDescriptor[24 + 12 + 8] ^= 1;
 assert.throws(() => mapped.decode(badDescriptor), RangeError);
+// Exhaust every short ASCII tail and both sides of the decoder cutoff.
+const textCodec = new NamedCodec(
+  encode(
+    { id: 8, version: 1, fields: [{ id: 1, kind: Kind.Text, maxLen: 48 }] },
+    [],
+  ),
+  ["label"],
+  (next) => ({ label: next() }),
+);
+for (let n = 0; n <= 40; n++) {
+  const label = Array.from({ length: n }, (_, j) =>
+    String.fromCharCode((j * 97 + n) % 128),
+  ).join("");
+  for (const layout of Object.values(Layout)) {
+    const packet = textCodec.encode([{ label }], layout);
+    assert.deepEqual(textCodec.decode(packet), [{ label }]);
+    const payload =
+      36 +
+      (layout === Layout.Columnar ? 8 : 0) +
+      (layout === Layout.Compact ? 1 : 4);
+    for (let i = 0; i < n; i++) {
+      const bad = packet.slice();
+      bad[payload + i] = 0x80;
+      assert.throws(() => textCodec.decode(bad));
+    }
+    const mixed = [{ label: label + "π" }];
+    assert.deepEqual(textCodec.decode(textCodec.encode(mixed, layout)), mixed);
+  }
+}
 const original = Buffer.from(template);
 const strict = new NamedCodec(original, names);
 original.fill(0);
