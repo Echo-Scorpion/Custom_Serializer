@@ -32,6 +32,103 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_receiver_rejects_reentry_and_can_retry_after_a_decode_error(self):
+        class ReentrantCodec(NamedCodec):
+            attempt = True
+
+            def open(self, stream, data):
+                if self.attempt:
+                    self.attempt = False
+                    reader.accept(data)
+                return super().open(stream, data)
+
+        codec = ReentrantCodec(TEMPLATE, NAMES)
+        wire = codec.snapshot(22, 9, ROWS)
+        reader = codec.receiver(22)
+        with self.assertRaisesRegex(ValueError, "receiver busy"):
+            reader.accept(wire)
+        self.assertEqual(reader.accept(wire).copy_rows(), ROWS)
+
+    def test_receiver_rejects_gaps_and_conflicts_without_losing_prior_snapshot(self):
+        from custom_serializer import SnapshotMismatch
+
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            for stream in (True, -1, 2**64):
+                with self.assertRaises(ValueError):
+                    codec.receiver(stream)
+            reader = codec.receiver(5)
+            packet = codec.snapshot(5, 7, ROWS)
+            current = codec.open(5, packet)
+            changed = [ROWS[2], ROWS[1], ROWS[2]]
+            delta = codec.changes(current.checkpoint, 8, [(0, ROWS[2])])
+            with self.assertRaises(ValueError):
+                reader.accept(delta)
+            first = reader.accept(packet)
+            for bad in (
+                bytearray(packet),
+                memoryview(packet),
+                packet[:-1],
+                delta[:-1],
+                packet + b"extra",
+            ):
+                with self.assertRaises(ValueError):
+                    reader.accept(bad)
+                self.assertIs(first, reader.accept(packet))
+            for conflict in (
+                codec.snapshot(5, 7, changed),
+                codec.snapshot(5, 6, ROWS),
+                codec.snapshot(6, 8, ROWS),
+                codec.snapshot(5, 9, ROWS[:2]),
+            ):
+                with self.assertRaises(SnapshotMismatch):
+                    reader.accept(conflict)
+                self.assertIs(first, reader.accept(packet))
+            second = reader.accept(delta)
+            self.assertEqual(second.copy_rows(), changed)
+            self.assertEqual(first.copy_rows(), ROWS)
+            for stale in (delta, packet, codec.snapshot(5, 8, changed)):
+                with self.assertRaises(SnapshotMismatch):
+                    reader.accept(stale)
+            last = codec.snapshot(5, 12, ROWS, Layout.COMPACT)
+            recovered = reader.accept(last)
+            self.assertEqual(recovered.copy_rows(), ROWS)
+            self.assertIs(recovered, reader.accept(last))
+            self.assertEqual(second.revision, 8)
+
+    def test_receiver_reuses_only_identical_full_packets_and_copies_requested_rows(
+        self,
+    ):
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            for layout in Layout:
+                wire = codec.snapshot(5, 7, ROWS, layout)
+                reader = codec.receiver(5)
+                page = reader.accept(wire)
+                self.assertEqual(page.checkpoint, codec.open(5, wire).checkpoint)
+                self.assertEqual((page.stream, page.revision, len(page)), (5, 7, 3))
+                copies = page.copy_rows()
+                self.assertEqual(copies, ROWS)
+                copies[0]["stock"] = 11
+                copies[1]["raw"] = b""
+                copies.clear()
+                again = reader.accept(bytes(bytearray(wire)))
+                self.assertIs(page, again)
+                self.assertEqual(again.copy_rows(), ROWS)
+                self.assertEqual(again.copy_rows(1), ROWS[1:])
+                self.assertEqual(again.copy_rows(1, 2), ROWS[1:2])
+                self.assertEqual(again.copy_rows(3, 3), [])
+                for bounds in [
+                    (-1, 1),
+                    (1, 0),
+                    (1, 4),
+                    (True, 2),
+                    (1, False),
+                    (1.0, 3),
+                ]:
+                    with self.assertRaises(ValueError):
+                        again.copy_rows(*bounds)
+
     def test_replace_updates_only_sorted_positions_without_changing_existing_pages(
         self,
     ):

@@ -28,7 +28,8 @@ def main():
         assert codec.encode(original, layout) == frames[name]
         assert codec.snapshot(915, 17, original, layout) == prefix + frames[name]
         assert codec.open(915, prefix + frames[name]).rows == tuple(original)
-    first = codec.open(915, prefix + frames["General"])
+    packet = prefix + frames["General"]
+    first = codec.open(915, packet)
     batch = codec.prepare(original)
     assert batch.select([2, 0, 2]) == codec.encode([original[i] for i in (2, 0, 2)])
     Path("prepared.bin").write_bytes(batch.snapshot(916, 2**64 - 1, (2, 0, 2)))
@@ -44,12 +45,26 @@ def main():
         assert len(length) == 4 and n <= 8192
         data = stream.read(n)
         assert len(data) == n
+        reader = codec.receiver(915)
+        prior = reader.accept(packet)
+        assert reader.accept(bytes(bytearray(packet))) is prior
         try:
             page = first.refresh(data)
         except ValueError:
             result = b""
+            if data != packet:
+                try:
+                    reader.accept(data)
+                except ValueError:
+                    assert reader.accept(packet) is prior
+                else:
+                    raise AssertionError("receiver accepted a rejected update")
         else:
             result = codec.snapshot(page.stream, page.revision, page.rows)
+            received = reader.accept(data)
+            assert received.checkpoint == page.checkpoint
+            assert codec.snapshot(915, page.revision, received.copy_rows()) == result
+            assert prior.copy_rows() == original
         sys.stdout.buffer.write(len(result).to_bytes(4, "little") + result)
     assert first.revision == 17 and first.rows[1]["note"] is None
 

@@ -75,6 +75,21 @@ Use `accept` for every message in the stream. A byte-identical repeat of the mos
 
 The receiver retains one complete packet while eligible and the current decoded rows. It freezes the rows and returns a fresh copy on each byte-field read. First use includes allocation and freezing. Compare that cost with the expected number of repeats. Drop the receiver when authority, membership, ordering or stream changes. Check request identity, freshness and permission on every delivery, including repeats. For a one-off reply, use `open`.
 
+In Python, a receiver accepts immutable `bytes` and keeps the checked dictionaries private. Use `copy_rows()` when the application needs independent mutable results. A strict half-open range limits the number of copies. All fields in the packet are still validated before the first copy.
+
+```python
+reader = codec.receiver(884)
+page = reader.accept(packet)
+assert reader.accept(bytes(bytearray(packet))) is page
+local = page.copy_rows(0, 1)
+local[0]["quantity"] = 42
+assert page.copy_rows()[0]["quantity"] == 12
+newer = reader.accept(update)
+assert newer.revision == 8
+```
+
+Use one receiver per authorized stream and serialize calls to `accept`. Overlapping calls fail. A receiver retains at most one full packet for comparison and one current decoded snapshot. Keeping earlier returned pages alive also keeps their rows alive. Discard the receiver and any retained pages on a change of scope. Freshness and authorization checks belong to the caller on every read.
+
 For a single frame, use `codec.encode(rows, layout)` and `codec.decode(frame)`. The default layout is General. Python takes a list or tuple of plain dictionaries. TypeScript takes an array of objects. Enable `exactOptionalPropertyTypes` when type-checking. Omit optional keys instead of supplying `undefined`. Both clients reject extra keys. Pass replacements as a list or tuple in Python and an array in TypeScript. Each entry is exactly one pair of an integer position and a complete row, in strictly increasing position order.
 
 Keep a page's records and nested byte values immutable. Successful refreshes share unchanged records. A failed refresh leaves the old page in place. On a missed revision, request a newer full snapshot for the same authorized selection. Pass it through `current.refresh` to enforce the row count and revision. A new selection needs a new authorized stream. Both clients report incompatible revisions or streams as `SnapshotMismatch`. Never fall back to decoding damaged bytes as another format.

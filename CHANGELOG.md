@@ -10,6 +10,7 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 - Allow selected Python F64 fields to accept exactly representable integers in the interoperable range. The default remains strict. Use matching 0.3 packages for the optional native backend.
 - Reduce conversion and allocation on checked TypeScript reads and writes. Generated row constructors now consume checked fields in every layout. Existing generated clients can still use the same schema templates.
 - Opt into a one-stream TypeScript receiver that recognizes an identical complete reply and protects retained rows and byte fields. Delta replay remains invalid.
+- Use a Python receiver to accept exact repeats and copy independent row dictionaries for all or part of a verified snapshot.
 
 ## Private preview · 0.2.0
 

@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from enum import IntEnum
 from itertools import pairwise
 from math import isfinite
-from typing import Generic, TypeVar
+from threading import Lock
+from typing import Generic, TypeVar, cast
 
 
 class Layout(IntEnum):
@@ -673,6 +674,69 @@ class PreparedBatch:
             raise ValueError("invalid snapshot type or range") from exc
 
 
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class ReceivedSnapshot(Generic[_Row]):
+    """One verified revision. Each copy gives the caller independent dictionaries."""
+
+    checkpoint: Checkpoint
+    __rows: tuple[dict, ...]
+
+    @property
+    def stream(self) -> int:
+        return self.checkpoint.stream
+
+    @property
+    def revision(self) -> int:
+        return self.checkpoint.revision
+
+    def __len__(self) -> int:
+        return self.checkpoint.count
+
+    def copy_rows(self, start: int = 0, stop: int | None = None) -> list[_Row]:
+        """Return a fresh list of rows from the strict half-open interval [start, stop)."""
+        if stop is None:
+            stop = len(self)
+        _require(
+            type(start) is int
+            and type(stop) is int
+            and 0 <= start <= stop <= len(self),
+            "page bounds",
+        )
+        # All decoded cells are immutable, including bytes.
+        return cast(list[_Row], list(map(dict.copy, self.__rows[start:stop])))
+
+
+class SnapshotReceiver(Generic[_Row]):
+    """Retain one decoded snapshot for a single authorized stream."""
+
+    def __init__(self, codec: "NamedCodec[_Row]", stream: int):
+        _require(type(stream) is int and 0 <= stream <= _U64, "stream")
+        self.__codec = codec
+        self.__stream = stream
+        self.__lock = Lock()
+        self.__state = None
+
+    def accept(self, data: bytes) -> ReceivedSnapshot[_Row]:
+        """Validate a full snapshot, exact repeat or delta. Serialize calls per stream."""
+        _require(type(data) is bytes and len(data) <= _LIMIT, "expected bounded bytes")
+        _require(self.__lock.acquire(blocking=False), "receiver busy")
+        try:
+            if self.__state is None:
+                page = self.__codec.open(self.__stream, data)
+            else:
+                current, complete, prior = self.__state
+                if data == complete:
+                    return prior
+                page = current.refresh(data)
+            result: ReceivedSnapshot[_Row] = ReceivedSnapshot(
+                page.checkpoint, cast(tuple[dict, ...], page.rows)
+            )
+            self.__state = (page, data if data.startswith(b"CSS1") else None, result)
+            return result
+        finally:
+            self.__lock.release()
+
+
 class NamedCodec(Generic[_Row]):
     """Bind a trusted schema template to names in ascending field ID order."""
 
@@ -834,6 +898,10 @@ class NamedCodec(Generic[_Row]):
     def open(self, stream: int, data: bytes) -> Snapshot[_Row]:
         """Open a full snapshot for an independently authorized stream."""
         return self._open(stream, data, None)
+
+    def receiver(self, stream: int) -> SnapshotReceiver[_Row]:
+        """Create an independent receiver. Discard it if the authorization scope changes."""
+        return SnapshotReceiver(self, stream)
 
     def _open(self, stream, data, previous):
         _integer(stream, 0, _U64)
