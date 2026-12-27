@@ -309,7 +309,7 @@ pub(crate) fn decode_as<'a, R: Record<'a>, const L: u8>(
 // All strict and compatible decoders check the same frame envelope and
 // dimensions before constructing any record.
 #[inline]
-fn payload<'a, R: Record<'a>, const L: u8>(
+pub(crate) fn payload<'a, R: Record<'a>, const L: u8>(
     mut data: &'a [u8],
     limits: Limits,
     source: Schema,

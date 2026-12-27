@@ -129,3 +129,29 @@ struct TooWide {
 const TEMPLATE: Schema = TooWide::SCHEMA;
 fn main() { println!("{TEMPLATE:?}"); }
 ```
+
+## Read large responses a row at a time
+
+`rows::<T>(&frame)` validates the envelope first. It then decodes one record per call and borrows text or bytes from the frame. General, Fixed and Compact need no row vector. Columnar keeps one cursor per field. Use `rows_with_limits` to bound the whole frame while allowing just one record's worth of row storage. If you keep every result, your collection will still need memory for those records.
+
+```rust
+use custom_serializer::{FrameReader, General, Record};
+#[derive(Record)]
+#[record(id = 17, version = 1)]
+struct Part<'a> {
+    #[field(id = 1)]
+    code: &'a str,
+}
+let frame = General::encode(&[Part { code: "A" }, Part { code: "B" }])?;
+let mut input = FrameReader::new(frame.as_slice());
+while let Some(mut parts) = input.next_rows::<Part>()? {
+    let first = parts.next().transpose()?.map(|part| part.code);
+    parts.finish()?; // Check the remaining rows before using the result.
+    assert_eq!(first, Some("A"));
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A scan stops on its first error. `finish()` remembers that error and also checks an unread tail. A successful first read alone says nothing about later records. Dropping a scan skips validation of the unread tail. The final row is returned only after checking that all bytes have been consumed. Handle each result or use `finish()` before committing side effects.
+
+`FrameReader` holds one complete CSF1 frame in a reusable buffer. It accepts a blocking `std::io::Read`, including short reads. Clean EOF between frames returns `None`. Truncation, invalid framing or an I/O error ends the stream. A value error in a fully framed message leaves the next frame available. Configure timeouts on the transport. Use `next_frame()` for raw bytes when routing different schemas. This checks lengths and basic framing only. Apply the required typed decoder and limits separately.

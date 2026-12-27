@@ -1,6 +1,6 @@
 # Verification plan
 
-[Project scope](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1) covers the public interfaces below. Each test exercises an observable result using synthetic data.
+The [first preview](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1) and [second preview](https://github.com/Echo-Scorpion/Custom_Serializer/issues/2) share the public interfaces below. Each test exercises an observable result using synthetic data.
 
 | Interface | Detects | Outside its scope |
 | --- | --- | --- |
@@ -11,6 +11,9 @@
 | Layout choice | Unsupported formats and loss of required constraints | Predicting time on a new machine |
 | Portable vectors | Byte differences or conflicting accept and reject decisions across implementations | Full client integration |
 | Clean consumer builds and packaging | Missing dependencies, feature interactions, incomplete archives | Registry ownership |
+| Row iteration and stream reads | Delayed validation errors, short reads, invalid dimensions and buffer reuse | Transport timeouts |
+| Named bindings and generated declarations | Mapping drift, integer precision, nulls, missing keys and unknown fields | Application-specific meanings |
+| Inventory pilot | Agreed final state after refresh, rejection and recovery across processes | Live queries, access decisions and production latency |
 
 Performance comparisons use the same source values, destination ownership and validation. Report payload size alongside time. An improvement in one stage does not establish a gain for a complete application.
 
@@ -20,7 +23,7 @@ The Rust example checks typed records against the frozen frames. Each reference 
 
 Use `python tools/interop.py --stress` to also test all eight bit positions in the frozen frames and 3,000 generated batches across four layouts. Each generated frame has six mutations. Each original must be accepted. For mutations every implementation must make the same decision and every accepted input must re-encode exactly. The generated cases exercise Unicode, nulls, omitted fields, integer limits, finite floating-point values and opaque bytes. The stress set overlaps the standard cases.
 
-For each corpus input the Rust test driver also checks `decode_one`. It must succeed exactly when the batch reader accepts one record, and both must agree on the wire values. The public interface tests exercise every single-bit change to two one-row fixtures in each enabled layout.
+For each corpus input the Rust test driver also checks `decode_one` and `rows`. Direct reading must succeed exactly when the batch reader accepts one record. A complete row scan must agree with the full batch reader for every payload, including the values of all fields and the signs of zeroes. The public interface tests exercise every single-bit change to two one-row fixtures in each enabled layout.
 
 ## Releasing
 

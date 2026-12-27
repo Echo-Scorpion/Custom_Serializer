@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased · 0.1.0
+## Private preview · 0.2.0
+
+This preview keeps the v1 frame and delta formats. See [issue #2](https://github.com/Echo-Scorpion/Custom_Serializer/issues/2) for the scope.
+
+- Read concatenated frames and scan records under a one-record storage budget in all four layouts.
+
+## Private preview · 0.1.0
 
 - Define versioned records with field IDs, adapters, explicit byte limits and semantic tags.
 - Encode and decode General, Fixed, Compact and Columnar frames.

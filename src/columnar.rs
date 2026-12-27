@@ -162,7 +162,7 @@ pub(crate) fn single_cell(mut data: &[u8], fields: usize, index: usize) -> Resul
     data.get(start..end).ok_or(Error::Invalid("column offset"))
 }
 
-fn split(data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u8]>> {
+pub(crate) fn split(data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u8]>> {
     let fields = schema.fields;
     let mut directory = Directory::new(data, fields.len())?;
     let mut out = Vec::with_capacity(fields.len());

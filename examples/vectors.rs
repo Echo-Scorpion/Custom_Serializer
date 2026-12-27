@@ -64,9 +64,16 @@ fn check_corpus() -> custom_serializer::Result<()> {
         let mut data = vec![0; len];
         input.read_exact(&mut data).expect("read sample");
         let one = custom_serializer::decode_one::<Entry>(&data);
+        let scan = custom_serializer::rows::<Entry>(&data);
         match custom_serializer::decode::<Entry>(&data) {
             Ok(rows) => {
                 assert_eq!(Layout::peek(&data)?.encode(&rows)?, data);
+                let mut scan = scan?;
+                for record in &rows {
+                    assert!(scan.next().expect("missing record")?.wire_eq(record)?);
+                }
+                assert!(scan.next().is_none());
+                scan.finish()?;
                 if let [record] = rows.as_slice() {
                     assert!(one?.wire_eq(record)?);
                 } else {
@@ -75,6 +82,7 @@ fn check_corpus() -> custom_serializer::Result<()> {
                 verdicts.push('1');
             }
             Err(_) => {
+                assert!(scan.and_then(|reader| reader.finish()).is_err());
                 assert!(one.is_err());
                 verdicts.push('0');
             }

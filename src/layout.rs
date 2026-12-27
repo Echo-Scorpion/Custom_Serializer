@@ -117,6 +117,19 @@ impl Layout {
     }
 }
 
+/// Inspect one record at a time. Use [`crate::Rows::finish`] to check any unread tail.
+pub fn rows<'a, R: Record<'a>>(data: &'a [u8]) -> Result<crate::Rows<'a, R>> {
+    rows_with_limits(data, Limits::default())
+}
+
+/// Limit the whole frame and the storage required to construct a single record.
+pub fn rows_with_limits<'a, R: Record<'a>>(
+    data: &'a [u8],
+    limits: Limits,
+) -> Result<crate::Rows<'a, R>> {
+    dispatch!(Layout::peek(data)?, rows, R, data, limits)
+}
+
 /// Dispatch once from the layout ID and check the complete typed frame.
 pub fn decode<'a, R: Record<'a>>(data: &'a [u8]) -> Result<Vec<R>> {
     decode_with_limits(data, Limits::default())

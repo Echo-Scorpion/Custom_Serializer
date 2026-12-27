@@ -11,12 +11,16 @@ pub use delta::{Delta, Snapshot};
 mod layout;
 pub use layout::{
     decode, decode_compatible, decode_compatible_with_limits, decode_into, decode_into_with_limits,
-    decode_one, decode_one_with_limits, decode_with_limits, Goal, Layout,
+    decode_one, decode_one_with_limits, decode_with_limits, rows, rows_with_limits, Goal, Layout,
 };
 mod record;
+mod rows;
+pub use rows::Rows;
 #[cfg(feature = "serde")]
 mod serde_support;
 mod slot;
+mod stream;
+pub use stream::FrameReader;
 mod wire;
 #[doc(hidden)]
 pub use wire::{RowReader, RowWriter};
@@ -35,6 +39,12 @@ macro_rules! codec {
         pub struct $name;
 
         impl $name {
+            pub(crate) fn rows<'a, R: Record<'a>>(
+                data: &'a [u8], limits: Limits,
+            ) -> Result<Rows<'a, R>> {
+                Rows::open::<{ Layout::$name as u8 }>(data, limits)
+            }
+
             /// Allocate and encode a batch with default resource limits.
             pub fn encode<'a, R: Record<'a>>(rows: &[R]) -> Result<Vec<u8>> {
                 let mut out = Vec::new();
