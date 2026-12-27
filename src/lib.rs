@@ -155,8 +155,36 @@ macro_rules! projected_rows {
                 out: &mut Vec<u8>,
                 limits: Limits,
             ) -> Result<()> {
+                Self::try_encode_iter_into_with_limits(rows.map(Ok), out, limits)
+            }
+
+            /// Encode fallible conversions in one pass. The first error is returned
+            /// unchanged. The error type must also accept codec errors.
+            pub fn try_encode_iter<'a, R: Record<'a>, E: From<Error>>(
+                rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
+            ) -> core::result::Result<Vec<u8>, E> {
+                let mut buffer = Vec::new();
+                Self::try_encode_iter_into(rows, &mut buffer)?;
+                Ok(buffer)
+            }
+
+            /// Replace a buffer with a fallible projection. Errors leave it empty.
+            pub fn try_encode_iter_into<'a, R: Record<'a>, E: From<Error>>(
+                rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
+                out: &mut Vec<u8>,
+            ) -> core::result::Result<(), E> {
+                Self::try_encode_iter_into_with_limits(rows, out, Limits::default())
+            }
+
+            /// Apply explicit limits before consuming a fallible projection.
+            /// A conversion or codec error clears all partial output.
+            pub fn try_encode_iter_into_with_limits<'a, R: Record<'a>, E: From<Error>>(
+                rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
+                out: &mut Vec<u8>,
+                limits: Limits,
+            ) -> core::result::Result<(), E> {
                 out.clear();
-                let result = wire::encode_iter::<R, { Layout::$name as u8 }>(rows, out, limits);
+                let result = wire::encode_iter::<R, E, { Layout::$name as u8 }>(rows, out, limits);
                 if result.is_err() {
                     out.clear();
                 }

@@ -61,8 +61,7 @@ fn begin<'a, R: Record<'a>, const L: u8>(
     let start = HEADER + 12 * fields.len();
     limits.frame(start)?;
     let estimate = if L == FIXED {
-        let total = R::SCHEMA
-            .fixed_width()?
+        let total = const { R::SCHEMA.fixed_width() }?
             .checked_mul(count)
             .and_then(|n| start.checked_add(n))
             .ok_or(Error::Capacity)?;
@@ -108,22 +107,22 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8>(
     finish(writer, start)
 }
 
-pub(crate) fn encode_iter<'a, R: Record<'a>, const L: u8>(
-    mut rows: impl ExactSizeIterator<Item = R>,
+pub(crate) fn encode_iter<'a, R: Record<'a>, E: From<Error>, const L: u8>(
+    mut rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
     out: &mut Vec<u8>,
     limits: Limits,
-) -> Result<()> {
+) -> core::result::Result<(), E> {
     let count = rows.len();
     let mut writer = begin::<R, L>(count, out, limits)?;
     let start = writer.cursor;
     for _ in 0..count {
-        let row = rows.next().ok_or(Error::Invalid("iterator length"))?;
+        let row = rows.next().ok_or(Error::Invalid("iterator length"))??;
         row.visit(&mut writer)?;
     }
-    if rows.next().is_some() {
-        return Err(Error::Invalid("iterator length"));
+    if rows.next().transpose()?.is_some() {
+        return Err(Error::Invalid("iterator length").into());
     }
-    finish(writer, start)
+    finish(writer, start).map_err(E::from)
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -136,11 +135,23 @@ pub(crate) fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
 pub(crate) fn word(data: &mut &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
 }
-// Compare blocks of zeroes using the standard library's slice equality.
+// The ends of a short slice cover every byte when N <= len <= 2N.
+// Use fixed-size comparisons so the compiler can emit direct loads.
 #[inline]
 fn zero_padding(bytes: &[u8]) -> bool {
-    const ZERO: [u8; 64] = [0; 64];
-    bytes.chunks(64).all(|s| s == &ZERO[..s.len()])
+    #[inline]
+    fn ends<const N: usize>(s: &[u8]) -> bool {
+        s[..N] == [0; N] && s[s.len() - N..] == [0; N]
+    }
+    match bytes.len() {
+        0 => true,
+        n @ 1..=3 => bytes[0] | bytes[n / 2] | bytes[n - 1] == 0,
+        4..=7 => ends::<4>(bytes),
+        8..=15 => ends::<8>(bytes),
+        16..=31 => ends::<16>(bytes),
+        32..=64 => ends::<32>(bytes),
+        _ => bytes.chunks(64).all(|s| s == &[0; 64][..s.len()]),
+    }
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -283,15 +294,29 @@ pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
     R::VALIDATION?;
     let count = parse::<L>(&mut data, source, R::FIELD_BYTES, limits)?;
     limits.check(count, R::SCHEMA.fields.len())?;
-    if L == FIXED && source.fixed_width()?.checked_mul(count) != Some(data.len()) {
-        return Err(Error::Invalid("fixed payload length"));
+    // Compatible reads may have a shorter descriptor prefix. Exact reads
+    // can use a compile-time constant for the width or minimum.
+    let full = source.fields.len() == R::SCHEMA.fields.len();
+    if L == FIXED {
+        let width = if full {
+            const { R::SCHEMA.fixed_width() }?
+        } else {
+            source.fixed_width()?
+        };
+        if width.checked_mul(count) != Some(data.len()) {
+            return Err(Error::Invalid("fixed payload length"));
+        }
     }
     #[cfg(feature = "columnar")]
     if L == COLUMNAR {
         return crate::columnar::decode::<R, REUSE>(data, count, limits, source, rows);
     }
     if L != FIXED {
-        let minimum: usize = source.fields.iter().map(|f| minimum_cell::<L>(*f)).sum();
+        let minimum = if full {
+            const { minimum_row::<L>(R::SCHEMA) }
+        } else {
+            minimum_row::<L>(source)
+        };
         if data.len() < minimum.checked_mul(count).ok_or(Error::Capacity)? {
             return Err(Error::Truncated);
         }
@@ -310,16 +335,31 @@ pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
     Ok(())
 }
 
+// A validated schema has at most u16::MAX fields and the minimum
+// never exceeds eight bytes per field.
+const fn minimum_row<const L: u8>(schema: Schema) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < schema.fields.len() {
+        n += minimum_cell::<L>(schema.fields[i]);
+        i += 1;
+    }
+    n
+}
+
 /// Smallest legal encoding, including a null or omission tag when allowed.
 /// Fixed uses an exact payload length instead.
-pub(crate) fn minimum_cell<const L: u8>(field: Field) -> usize {
-    if field.mode != Mode::Required {
+pub(crate) const fn minimum_cell<const L: u8>(field: Field) -> usize {
+    if !matches!(field.mode, Mode::Required) {
         return 1;
     }
     if L == COMPACT && !matches!(field.kind, Kind::F32 | Kind::F64) {
         return 1;
     }
-    field.kind.width().unwrap_or(4)
+    match field.kind.width() {
+        Some(width) => width,
+        None => 4,
+    }
 }
 
 /// Cursor used by generated record implementations. Only the library creates

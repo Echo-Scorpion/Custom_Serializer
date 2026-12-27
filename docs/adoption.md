@@ -23,6 +23,7 @@ If there is no shared supported schema or layout, choose a previously agreed fal
 | Preserve the old page on any failure | Decode into a second vector and swap after validation | Keep previous values until success |
 | Keep small strings without per-string allocation | `BoundedText<N>` | Store up to N UTF-8 bytes in each record |
 | Convert records while encoding | `General::encode_iter(records.iter().map(convert))` | The iterator must report an exact length |
+| Reject values outside the wire range | `General::try_encode_iter(records.iter().map(checked_conversion))` | Return the original error and stop at the first failed row |
 | Apply changes to a stable selection | `Snapshot::apply` | Borrowed rows may refer to the original frame and later patches |
 
 Row projection also works with Fixed and Compact. Columnar revisits the input and requires a slice. Use a reusable destination to reduce allocations. A cleared vector can retain capacity. Clearing its length does not erase private data from memory.
@@ -31,7 +32,13 @@ Row projection also works with Fixed and Compact. Columnar revisits the input an
 
 Set the row, field, cell, value, storage and frame limits from the application contract. Check the total transport length before reading a whole body into memory. Authenticate the sender and keep the selection bound to its authorized session. A numeric stream ID has no authentication properties. Issue a fresh snapshot after a selection, permission or ordering change. Do the same after a stale delta, a gap that cannot be replayed, or any disagreement about the base revision.
 
-## 5. Check impact at the application boundary
+## 5. Limit the number of changes
+
+When change positions are unavailable, `Delta::encode_if_sparse(&base, revision, &rows, max_changes)` compares fields in ID order. A result of `Some(patch)` means the patch fits the change budget. Apply it atomically with `Snapshot::apply`. A result of `None` means another row changed after that budget was reached. Encode and validate the complete page on the agreed route. The decision can stop before examining the remaining rows. A schema error, bad base or failed conversion is an error, separate from the cutoff.
+
+Choose the cutoff with representative measurements of both the writer and the receiver. Fewer changes can still be expensive if finding them requires a scan. A complete, already available list can use `encode_known`. When a full page replaces a snapshot, carry the stream and revision in the application's existing response metadata. The frame itself does not carry snapshot identity. Keep the previous page until success if a failed replacement must leave the old view intact.
+
+## 6. Check impact at the application boundary
 
 Compare equivalent requests against the current route and an optimized alternative. Include model validation, projection, framing, transport, client decoding and the first correct display. Check errors, cancellation, stale pages, supported older clients and peak memory. Collect medians and tail latency across repeated runs. Roll out behind an application-level switch only after equivalence and latency are verified. Keep the existing contract available for clients that cannot negotiate the new route.
 

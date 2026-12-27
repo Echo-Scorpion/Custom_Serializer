@@ -96,3 +96,38 @@ fn indexed_rows_check_the_frame_shape_and_only_decode_requested_slots() {
     assert_eq!(index.get(1).unwrap().unwrap().code, "xyz");
     assert!(Fixed::decode::<Ledger>(&frame).is_err());
 }
+
+#[test]
+fn fixed_width_is_available_to_const_consumers() {
+    const WIDTH: usize = match Ledger::SCHEMA.fixed_width() {
+        Ok(width) => width,
+        Err(_) => panic!("invalid fixed schema"),
+    };
+    assert_eq!(WIDTH, 33);
+}
+
+#[test]
+fn fixed_rows_check_each_padding_byte_across_block_boundaries() {
+    #[derive(Record, Debug, PartialEq)]
+    #[record(id = 129, version = 1)]
+    struct Wide<'a> {
+        #[field(id = 1, max_len = 131)]
+        raw: &'a [u8],
+    }
+    let contents = [0x9a; 131];
+    for used in 0..=contents.len() {
+        let row = Wide {
+            raw: &contents[..used],
+        };
+        let mut frame = Fixed::encode(std::slice::from_ref(&row)).unwrap();
+        assert_eq!(Fixed::decode::<Wide>(&frame).unwrap(), [row]);
+        for i in frame.len() - (contents.len() - used)..frame.len() {
+            frame[i] = 1;
+            assert!(
+                Fixed::index::<Wide>(&frame).unwrap().get(0).is_err(),
+                "accepted changed byte {i} at length {used}"
+            );
+            frame[i] = 0;
+        }
+    }
+}

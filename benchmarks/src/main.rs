@@ -1,6 +1,7 @@
 //! Timing is kept out of correctness tests. Use the release profile.
 #[cfg(test)]
 mod serde_tests;
+mod updates;
 use custom_serializer::{BoundedText, Columnar, Compact, Fixed, General, Record, Value};
 use serde::{Deserialize, Serialize};
 use std::{hint::black_box, time::Instant};
@@ -157,17 +158,17 @@ macro_rules! suite {
         let rows = $input;
         let json = serde_json::to_vec(rows).unwrap();
         let post = postcard::to_allocvec(rows).unwrap();
+        // Keep immutable frames alive through all reader and copy controls.
+        let general = General::encode(rows).unwrap();
+        let fixed = Fixed::encode(rows).unwrap();
+        let compact = Compact::encode(rows).unwrap();
+        let columnar = Columnar::encode(rows).unwrap();
         let mut fresh = vec![case("json", json.len(), || {
             serde_json::to_vec(black_box(rows)).unwrap()
         })];
         let mut reuse = vec![buffer("json", json.len(), |out| {
             serde_json::to_writer(out, black_box(rows)).unwrap()
         })];
-        // Keep immutable frame storage alive until all readers are dropped.
-        let general = General::encode(rows).unwrap();
-        let fixed = Fixed::encode(rows).unwrap();
-        let compact = Compact::encode(rows).unwrap();
-        let columnar = Columnar::encode(rows).unwrap();
         assert_eq!(serde_json::from_slice::<Vec<$row>>(&json).unwrap(), rows);
         let mut reads = vec![case("json", json.len(), || {
             serde_json::from_slice::<Vec<$row>>(black_box(&json)).unwrap()
@@ -222,6 +223,16 @@ macro_rules! suite {
         compare!(Compact, "compact", compact);
         compare!(Columnar, "columnar", columnar);
         compare!(Fixed, "fixed", fixed);
+        // Diagnostic controls only. Both inputs already have the requested
+        // representation, so these timings include no serialization work.
+        if $ownership == "borrow" {
+            fresh.push(case("copy_frame", general.len(), || {
+                black_box(general.as_slice()).to_vec()
+            }));
+        }
+        if $ownership == "owned" {
+            reads.push(case("clone_rows", 0, || black_box(rows).to_vec()));
+        }
         $study.time(rows.len(), $ownership, "write", fresh);
         $study.time(rows.len(), $ownership, "reuse", reuse);
         $study.time(rows.len(), $ownership, "read", reads);
@@ -365,6 +376,7 @@ fn measure(study: &Study, n: usize) {
     let owned: Vec<Owned> = serde_json::from_slice(&json).unwrap();
     suite!(study, "borrow", Item, rows.as_slice());
     suite!(study, "owned", Owned, owned.as_slice());
+    updates::measure(study, &owned);
     let inline: Vec<Inline> = serde_json::from_slice(&json).unwrap();
     assert_eq!(serde_json::to_vec(&inline).unwrap(), json);
     suite!(study, "inline", Inline, inline.as_slice());
@@ -421,4 +433,18 @@ fn main() {
             measure(&study, n)
         }
     }
+}
+
+#[test]
+fn all_benchmark_paths_agree_on_a_small_batch() {
+    // Exercise every setup assertion in normal CI without an optimized link.
+    // Test mode makes no claims about the printed timings.
+    measure(
+        &Study {
+            quick: true,
+            trial: 1,
+            raw: false,
+        },
+        16,
+    );
 }

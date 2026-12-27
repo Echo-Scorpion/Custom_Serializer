@@ -2,7 +2,7 @@
 //! one selection and authority scope. It is not a credential.
 use crate::layout::GENERAL;
 use crate::wire::{header, len32, take, word};
-use crate::{Error, General, Limits, Record, Result, Value};
+use crate::{Error, General, Limits, Record, Result};
 
 const PREFIX: usize = 36;
 
@@ -108,14 +108,6 @@ fn check_indices(indices: impl Iterator<Item = usize>, count: usize) -> Result<(
     Ok(())
 }
 
-fn same(a: Value<'_>, b: Value<'_>) -> bool {
-    match (a, b) {
-        (Value::F32(x), Value::F32(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
-        (Value::F64(x), Value::F64(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
-        _ => a == b,
-    }
-}
-
 /// Encode changes to an existing snapshot. The order and membership must stay stable.
 pub struct Delta;
 
@@ -146,6 +138,40 @@ impl Delta {
         known: Option<&[usize]>,
         limits: Limits,
     ) -> Result<Vec<u8>> {
+        // At most one change can be emitted per row.
+        Self::encode_if_sparse_with_limits(base, revision, rows, known, rows.len(), limits)?
+            .ok_or(Error::Invalid("delta count"))
+    }
+
+    /// Return a delta when at most `max_changes` rows differ. Otherwise
+    /// stop comparing and return `Ok(None)` so the caller can encode a full page.
+    /// This decision does not validate the remaining rows. A stale base is an error.
+    pub fn encode_if_sparse<'a, R: Record<'a>>(
+        base: &Snapshot<R>,
+        revision: u64,
+        rows: &[R],
+        max_changes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        Self::encode_if_sparse_with_limits(
+            base,
+            revision,
+            rows,
+            None,
+            max_changes,
+            Limits::default(),
+        )
+    }
+
+    /// Apply a change budget and explicit resource limits. A supplied position
+    /// list must be complete, strictly increasing and in range even if over budget.
+    pub fn encode_if_sparse_with_limits<'a, R: Record<'a>>(
+        base: &Snapshot<R>,
+        revision: u64,
+        rows: &[R],
+        known: Option<&[usize]>,
+        max_changes: usize,
+        limits: Limits,
+    ) -> Result<Option<Vec<u8>>> {
         if base.rows.len() != rows.len() || revision <= base.revision {
             return Err(Error::SnapshotMismatch);
         }
@@ -155,14 +181,18 @@ impl Delta {
         let mut found = Vec::new();
         let indices = if let Some(list) = known {
             check_indices(list.iter().copied(), rows.len())?;
+            if list.len() > max_changes {
+                return Ok(None);
+            }
             list
         } else {
             for (i, (old, new)) in base.rows.iter().zip(rows).enumerate() {
-                for j in 0..fields.len() {
-                    if !same(old.field(j)?, new.field(j)?) {
-                        found.push(i);
-                        break;
+                if !old.wire_eq(new)? {
+                    if found.len() == max_changes {
+                        return Ok(None);
                     }
+                    found.try_reserve(1)?;
+                    found.push(i);
                 }
             }
             &found
@@ -199,6 +229,6 @@ impl Delta {
         writer.out.truncate(writer.cursor);
         let length = len32(out.len() - start)?;
         out[inner + 20..inner + 24].copy_from_slice(&length);
-        Ok(out)
+        Ok(Some(out))
     }
 }

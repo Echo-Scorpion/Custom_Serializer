@@ -52,6 +52,12 @@ fn main() -> custom_serializer::Result<()> {
         },
     ];
     let patch = Delta::encode_known(&page, 2, &updated, &[1])?;
+    assert_eq!(
+        Delta::encode_if_sparse(&page, 2, &updated, 1)?.as_deref(),
+        Some(patch.as_slice())
+    );
+    // A zero-change budget requests a full response as soon as a row differs.
+    assert!(Delta::encode_if_sparse(&page, 2, &updated, 0)?.is_none());
     assert_eq!(page.apply(&patch)?, 1);
     assert_eq!(page.rows(), updated);
     assert!(page.apply(&patch).is_err()); // stale base

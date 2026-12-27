@@ -90,3 +90,75 @@ fn a_bad_size_hint_never_returns_a_partial_frame() {
         assert!(out.is_empty());
     }
 }
+
+#[test]
+fn fallible_projection_keeps_domain_errors_and_stops_at_the_first_failure() {
+    #[derive(Debug, PartialEq)]
+    enum ProjectionError {
+        OutOfRange(usize),
+        Codec(Error),
+    }
+    impl From<Error> for ProjectionError {
+        fn from(value: Error) -> Self {
+            Self::Codec(value)
+        }
+    }
+    let source = [1_i64, i64::MAX, 8];
+    macro_rules! check {
+        ($codec:ident) => {{
+            let mut out = vec![1, 2, 3];
+            let mut visited = 0;
+            let projected = source.iter().enumerate().map(|(i, &n)| {
+                visited += 1;
+                let quantity = i32::try_from(n).map_err(|_| ProjectionError::OutOfRange(i))?;
+                Ok::<_, ProjectionError>(Row {
+                    key: "001",
+                    quantity,
+                })
+            });
+            assert_eq!(
+                $codec::try_encode_iter_into(projected, &mut out),
+                Err(ProjectionError::OutOfRange(1))
+            );
+            assert_eq!(visited, 2);
+            assert!(out.is_empty());
+
+            let make = || {
+                [Ok::<_, ProjectionError>(Row {
+                    key: "001",
+                    quantity: 1,
+                })]
+                .into_iter()
+            };
+            let frame = $codec::try_encode_iter(make()).unwrap();
+            assert_eq!(
+                frame,
+                $codec::encode(&[Row {
+                    key: "001",
+                    quantity: 1
+                }])
+                .unwrap()
+            );
+            let limits = Limits {
+                max_rows: 0,
+                ..Limits::default()
+            };
+            assert_eq!(
+                $codec::try_encode_iter_into_with_limits(make(), &mut out, limits),
+                Err(ProjectionError::Codec(Error::Limit("row count")))
+            );
+            assert!(out.is_empty());
+        }};
+    }
+    check!(General);
+    #[cfg(feature = "fixed")]
+    {
+        use custom_serializer::Fixed;
+        check!(Fixed);
+    }
+    #[cfg(feature = "compact")]
+    {
+        use custom_serializer::Compact;
+        check!(Compact);
+    }
+}

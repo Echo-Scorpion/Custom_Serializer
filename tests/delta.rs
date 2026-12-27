@@ -57,3 +57,118 @@ fn apply_is_atomic_and_checks_stream_revision_and_positions() {
     assert_eq!(snap.apply(&none).unwrap(), 0);
     assert_eq!(snap.revision(), 9);
 }
+
+#[test]
+fn wire_comparison_observes_signed_zero_presence_and_invalid_numbers() {
+    #[derive(Record)]
+    #[record(id = 897, version = 1)]
+    struct Counter<'a> {
+        #[field(id = 1)]
+        counter: Option<f32>,
+        #[field(id = 2)]
+        label: custom_serializer::Presence<&'a str>,
+    }
+    use custom_serializer::Presence::{Missing, Null, Value};
+    let a = Counter {
+        counter: Some(0.0),
+        label: Missing,
+    };
+    let positive = Counter {
+        counter: Some(0.0),
+        label: Missing,
+    };
+    let negative = Counter {
+        counter: Some(-0.0),
+        label: Missing,
+    };
+    let invalid = Counter {
+        counter: Some(f32::INFINITY),
+        label: Missing,
+    };
+    assert!(a.wire_eq(&positive).unwrap());
+    assert!(!a.wire_eq(&negative).unwrap());
+    assert!(!invalid.wire_eq(&invalid).unwrap());
+    for label in [Null, Value("")] {
+        assert!(!a
+            .wire_eq(&Counter {
+                counter: Some(0.0),
+                label
+            })
+            .unwrap());
+    }
+    let base = Snapshot::new(12, 65, vec![a]);
+    assert!(Delta::encode(&base, 66, &[invalid]).is_err());
+    assert_eq!(
+        Delta::encode(&base, 66, std::slice::from_ref(&negative)).unwrap(),
+        Delta::encode_known(&base, 66, &[negative], &[0]).unwrap(),
+    );
+}
+
+#[test]
+fn sparse_updates_stop_at_the_callers_budget_and_never_mask_a_bad_base() {
+    use custom_serializer::{Error, Limits};
+    let base = Snapshot::new(77, 2, rows());
+    let mut proposed = rows();
+    let unchanged = Delta::encode_if_sparse(&base, 3, &proposed, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unchanged,
+        Delta::encode_known(&base, 3, &proposed, &[]).unwrap()
+    );
+
+    proposed[0].total = -0.0;
+    assert!(Delta::encode_if_sparse(&base, 3, &proposed, 0)
+        .unwrap()
+        .is_none());
+    let exact = Delta::encode_if_sparse(&base, 3, &proposed, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exact, Delta::encode(&base, 3, &proposed).unwrap());
+
+    proposed[1].total = 42.5;
+    assert!(Delta::encode_if_sparse(&base, 3, &proposed, 1)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        Delta::encode_if_sparse(&base, 2, &proposed, 0),
+        Err(Error::SnapshotMismatch)
+    );
+    assert_eq!(
+        Delta::encode_if_sparse(&base, 3, &proposed[..2], 0),
+        Err(Error::SnapshotMismatch)
+    );
+    assert!(Delta::encode_if_sparse_with_limits(
+        &base,
+        3,
+        &proposed,
+        Some(&[2, 1]),
+        0,
+        Limits::default()
+    )
+    .is_err());
+    assert!(Delta::encode_if_sparse_with_limits(
+        &base,
+        3,
+        &proposed,
+        Some(&[0, 1]),
+        1,
+        Limits::default()
+    )
+    .unwrap()
+    .is_none());
+    assert!(Delta::encode_if_sparse_with_limits(
+        &base,
+        3,
+        &proposed,
+        None,
+        1,
+        Limits {
+            max_rows: 4,
+            ..Limits::default()
+        }
+    )
+    .is_err());
+    assert_eq!(base.revision(), 2);
+    assert_eq!(base.rows(), rows());
+}

@@ -85,7 +85,7 @@ impl Layout {
             Goal::FixedWidth => Self::Fixed,
         };
         let usable = |layout: Self| {
-            layout.enabled() && (layout != Self::Fixed || R::SCHEMA.fixed_width().is_ok())
+            layout.enabled() && (layout != Self::Fixed || const { R::SCHEMA.fixed_width().is_ok() })
         };
         for layout in [preferred, Self::General] {
             if peer.contains(&layout) && usable(layout) {

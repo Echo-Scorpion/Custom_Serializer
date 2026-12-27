@@ -26,6 +26,34 @@ assert_eq!(items.as_slice(), decoded);
 the layouts understood by a peer. [`decode`] dispatches once per frame. For untrusted
 input, specify [`Limits`] and validate authority and application rules separately.
 
+## Fallible projection
+
+Use `try_encode_iter` when converting a field can fail. The following conversion rejects a quantity that cannot fit the chosen wire type. An application can use its own error type if it implements `From<custom_serializer::Error>`.
+
+```rust
+use custom_serializer::{Error, General, Record, Result};
+
+#[derive(Record)]
+#[record(id = 29, version = 1)]
+struct Balance {
+    #[field(id = 1)]
+    quantity: i32,
+}
+
+fn project(quantity: i64) -> Result<Balance> {
+    let quantity = i32::try_from(quantity).map_err(|_| Error::Invalid("quantity range"))?;
+    Ok(Balance { quantity })
+}
+
+let values = [8_i64, -2, i64::MAX];
+let mut frame = Vec::new();
+let result = General::try_encode_iter_into(values.into_iter().map(project), &mut frame);
+assert_eq!(result, Err(Error::Invalid("quantity range")));
+assert!(frame.is_empty());
+```
+
+General, Compact and Fixed support both iterator forms. They require an exact length. Conversion stops at the first failure. For a reusable buffer with explicit limits use `try_encode_iter_into_with_limits`.
+
 ## Declarations
 
 A record must use nonzero identifiers, named fields and no more than one borrow lifetime.

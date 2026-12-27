@@ -26,8 +26,22 @@ def expected_cases(sizes):
             yield "borrow", rows, "convert_write", codec
             if codec != "columnar":
                 yield "borrow", rows, "stream_write", codec
+        yield "borrow", rows, "write", "copy_frame"
+        yield "owned", rows, "read", "clone_rows"
         yield "scan", rows, "quantity", "json"
         yield "scan", rows, "quantity", "columnar"
+        for action in ("unchanged", "one_changed", "all_changed"):
+            if action == "all_changed" and rows == "1":
+                continue
+            for codec in (
+                "json",
+                "postcard",
+                "general",
+                "delta",
+                "known_delta",
+                "capped",
+            ):
+                yield "update", rows, action, codec
 
 
 def load_samples(path):
@@ -42,7 +56,10 @@ def load_samples(path):
             if ns <= 0 or batch <= 0 or len(data[key][trial]) != int(row["iteration"]):
                 raise ValueError("invalid sample or duplicate iteration")
             expected_batch = {"1": 96, "16": 8}.get(key[1], 1)
-            if batch != expected_batch or int(row["bytes"]) <= 0:
+            length = int(row["bytes"])
+            if batch != expected_batch or (
+                length != 0 if key[3] == "clone_rows" else length <= 0
+            ):
                 raise ValueError("bad batch or byte count")
             if sizes.setdefault(key, int(row["bytes"])) != int(row["bytes"]):
                 raise ValueError("payload size changed")
@@ -56,6 +73,8 @@ def load_samples(path):
     ):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
+        if key[3] == "copy_frame" and sizes[key] != sizes[(*key[:3], "general")]:
+            raise ValueError("copy control does not match frame size")
         expected = 11 if quick else (51 if key[1] == "4096" else 101)
         if any(len(s) != expected for s in trials.values()):
             raise ValueError("incomplete sample series")
@@ -95,7 +114,7 @@ def summarize(path):
             "runs": len(trials),
             "median_ns": round(median(median(s) for s in series.values()), 2),
             "p95_ns": round(median(p95(s) for s in series.values()), 2),
-            "speedup": round(median(gains), 4),
+            "speedup": median(gains),
             "postcard_x": round(post_gain, 4) if post_gain is not None else "",
             "min_x": round(min(gains), 4),
             "p95_x": round(median(tails), 4),
@@ -143,13 +162,58 @@ def run(folder, runs, quick, offline):
     return samples
 
 
-def report(archive):
-    rows = list(summarize(archive))
+def csv_text(rows):
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows({**r, "speedup": round(r["speedup"], 4)} for r in rows)
     return out.getvalue()
+
+
+def verified(folder):
+    rows = list(summarize(folder / "samples.csv.gz"))
+    if csv_text(rows) != (folder / "summary.csv").read_text(encoding="ascii"):
+        raise ValueError("summary disagrees with samples")
+    return rows
+
+
+def compare(first, second):
+    """Count paired outcomes against JSON before rounding ratios for display."""
+
+    def by_case(rows):
+        return {
+            (r["ownership"], r["rows"], r["operation"], r["codec"]): r for r in rows
+        }
+
+    a, b = by_case(first), by_case(second)
+    if a.keys() != b.keys():
+        raise ValueError("different cases in the two studies")
+    totals = defaultdict(lambda: [0, 0, 0, 0])
+    for key, left in a.items():
+        right = b[key]
+        model, size, _, codec = key
+        if left["bytes"] != right["bytes"]:
+            raise ValueError("different payload sizes in the two studies")
+        if codec in ("json", "postcard", "copy_frame", "clone_rows"):
+            continue
+        group = "update" if model == "update" else "codec"
+        pair = (left, right)
+        for bucket in (size, "all"):
+            line = totals[group, bucket]
+            line[0] += 1
+            line[1] += all(x["speedup"] >= 10 for x in pair)
+            line[2] += all(x["runs_ge10"] == x["runs"] for x in pair)
+            line[3] += all(x["p95_ge10"] == x["runs"] for x in pair)
+    return {key: tuple(values) for key, values in totals.items()}
+
+
+def print_comparison(first, second):
+    counts = compare(verified(first), verified(second))
+    print("group,rows,cases,both_medians_ge10,all_run_medians_ge10,all_run_p95_ge10")
+    for group in ("codec", "update"):
+        for size in ("1", "16", "200", "4096", "all"):
+            if (group, size) in counts:
+                print(group, size, *counts[group, size], sep=",")
 
 
 def main():
@@ -158,12 +222,21 @@ def main():
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--verify", type=Path)
+    read = parser.add_mutually_exclusive_group()
+    read.add_argument("--verify", type=Path)
+    read.add_argument(
+        "--compare",
+        type=Path,
+        nargs=2,
+        metavar=("PRIMARY", "REPEAT"),
+        help="Verify two series and count repeated tenfold improvements",
+    )
     args = parser.parse_args()
+    if args.compare:
+        print_comparison(*args.compare)
+        return
     if args.verify:
-        output = report(args.verify / "samples.csv.gz")
-        if output != (args.verify / "summary.csv").read_text(encoding="ascii"):
-            raise ValueError("summary disagrees with samples")
+        verified(args.verify)
         print("Measurements verified")
         return
     if not 1 <= args.runs <= 100:
@@ -177,7 +250,9 @@ def main():
         folder = Path(tempfile.mkdtemp(dir=root, prefix="timing-"))
     print(folder, flush=True)
     path = run(folder, args.runs, args.quick, args.offline)
-    (folder / "summary.csv").write_bytes(report(path).encode("ascii"))
+    (folder / "summary.csv").write_bytes(
+        csv_text(list(summarize(path))).encode("ascii")
+    )
 
 
 if __name__ == "__main__":

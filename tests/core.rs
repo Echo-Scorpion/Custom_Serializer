@@ -37,6 +37,8 @@ fn manual_record_matches_the_v1_wire_format() {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 52, 18,
     ];
     let rows = [Count(0), Count(0x1234)];
+    assert!(rows[0].wire_eq(&Count(0)).unwrap());
+    assert!(!rows[0].wire_eq(&rows[1]).unwrap());
     assert_eq!(General::encode(&rows).unwrap(), expected);
     assert_eq!(decode::<Count>(&expected).unwrap(), rows);
     let mut existing = vec![Count(99)];

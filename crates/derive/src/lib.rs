@@ -124,6 +124,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let mut descriptors = Vec::new();
     let mut cached = Vec::new();
     let mut access = Vec::new();
+    let mut comparisons = Vec::new();
     let mut build = Vec::new();
     let mut writes = Vec::new();
     let mut updates = Vec::new();
@@ -156,6 +157,11 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
             }
         }));
         access.push(quote!(#i => #adapter::as_value(&self.#key)));
+        comparisons.push(quote! {
+            if !#adapter::as_value(&self.#key)?.wire_eq(#adapter::as_value(&other.#key)?) {
+                return ::core::result::Result::Ok(false);
+            }
+        });
         updates.push(quote!(#adapter::update(&mut self.#key, reader.cell(#field)?)?;));
         build.push(quote!(#key: #adapter::from_value(reader.cell(#field)?)?));
     }
@@ -181,6 +187,14 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 }
             }
 
+            #[inline]
+            fn wire_eq(&self, other: &Self) -> ::custom_serializer::Result<bool> {
+                #(#comparisons)*
+                ::core::result::Result::Ok(true)
+            }
+
+            // Keep row projections next to writes so a mapped iterator can
+            // feed the output buffer without moving an intermediate record.
             #[cfg_attr(not(debug_assertions), inline(always))]
             fn visit<const __L: u8>(
                 &self,
@@ -190,7 +204,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 ::core::result::Result::Ok(())
             }
 
-            #[cfg_attr(not(debug_assertions), inline(always))]
+            #[inline]
             fn visit_column<const __L: u8>(
                 rows: &[Self], index: usize,
                 writer: &mut ::custom_serializer::RowWriter<'_, __L>,
@@ -202,7 +216,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 ::core::result::Result::Ok(())
             }
 
-            #[cfg_attr(not(debug_assertions), inline(always))]
+            #[inline]
             fn read_into<const __L: u8>(
                 &mut self, reader: &mut ::custom_serializer::RowReader<'_, #lt, __L>,
             ) -> ::custom_serializer::Result<()> {
@@ -210,6 +224,8 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 ::core::result::Result::Ok(())
             }
 
+            // Construct a fresh record directly inside the destination loop.
+            // A separate call would move the entire record on every row.
             #[cfg_attr(not(debug_assertions), inline(always))]
             fn read<const __L: u8>(
                 reader: &mut ::custom_serializer::RowReader<'_, #lt, __L>,

@@ -39,6 +39,19 @@ pub enum Value<'a> {
     Missing,
 }
 
+impl Value<'_> {
+    /// Equality for change discovery. Signed zeroes differ and a non-finite
+    /// number always counts as a change so encoding will reject it.
+    #[inline]
+    pub fn wire_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::F32(x), Self::F32(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
+            (Self::F64(x), Self::F64(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
+            _ => self == other,
+        }
+    }
+}
+
 /// A stable field identifier and its physical representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Field {
@@ -313,6 +326,17 @@ pub trait Record<'de>: Sized {
     const PREFERRED: crate::Layout = crate::Layout::General;
     fn field(&self, index: usize) -> Result<Value<'_>>;
 
+    /// Compare field representations in ID order, stopping at the first
+    /// change. This does not validate bounds or business constraints.
+    fn wire_eq(&self, other: &Self) -> Result<bool> {
+        for i in 0..Self::SCHEMA.fields.len() {
+            if !self.field(i)?.wire_eq(other.field(i)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Visit cells in descriptor order. Derived records unroll this loop.
     #[doc(hidden)]
     fn visit<const L: u8>(&self, writer: &mut crate::RowWriter<'_, L>) -> Result<()> {
@@ -385,16 +409,17 @@ impl Field {
         Ok(())
     }
 
-    pub(crate) fn slot(self) -> Result<usize> {
+    pub(crate) const fn slot(self) -> Result<usize> {
         if let Some(w) = self.kind.width() {
             return Ok(w);
         }
         if self.max_len == 0 {
             return Err(Error::Invalid("unbounded fixed field"));
         }
-        4usize
-            .checked_add(self.max_len as usize)
-            .ok_or(Error::Capacity)
+        match 4usize.checked_add(self.max_len as usize) {
+            Some(n) => Ok(n),
+            None => Err(Error::Capacity),
+        }
     }
 }
 
@@ -421,12 +446,33 @@ impl Schema {
         Ok(())
     }
     /// Width of one row with padding and optional tags. Fails for unbounded text or bytes.
-    pub fn fixed_width(self) -> Result<usize> {
-        self.validate()?;
-        self.fields.iter().try_fold(0usize, |acc, f| {
-            acc.checked_add(f.slot()?)
-                .and_then(|n| n.checked_add(usize::from(f.mode != Mode::Required)))
-                .ok_or(Error::Capacity)
-        })
+    pub const fn fixed_width(self) -> Result<usize> {
+        if let Err(e) = self.validate() {
+            return Err(e);
+        }
+        let mut width = 0usize;
+        let mut i = 0;
+        while i < self.fields.len() {
+            let field = self.fields[i];
+            let slot = match field.slot() {
+                Ok(slot) => slot,
+                Err(e) => return Err(e),
+            };
+            let tag = if matches!(field.mode, Mode::Required) {
+                0
+            } else {
+                1
+            };
+            // On 32-bit targets a variable slot alone can fill the address space.
+            let Some(cell) = slot.checked_add(tag) else {
+                return Err(Error::Capacity);
+            };
+            let Some(next) = width.checked_add(cell) else {
+                return Err(Error::Capacity);
+            };
+            width = next;
+            i += 1;
+        }
+        Ok(width)
     }
 }
