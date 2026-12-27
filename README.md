@@ -1,8 +1,8 @@
 # Custom Serializer
 
-Define a typed Rust record once, then choose how to store a batch. The same record can produce length-prefixed rows, fixed slots, compact integers or a table of columns. Each frame identifies its schema, version and layout. The Rust library has no runtime dependencies beyond the standard library.
+Define a typed Rust record once, then choose how to store a batch. The same record can produce length-prefixed rows, fixed slots, compact integers or a table of columns. Each frame identifies its schema, version and layout. The default Rust library uses only the standard library at runtime. An optional integration adds Serde traits.
 
-**Private development preview.** Use a path dependency or the source archive. The format is experimental. Registry publishing is disabled. All examples use synthetic data.
+**Private development preview.** Use a path dependency or the source archive. The format is experimental. Registry publishing is disabled. All examples use synthetic data. The [adoption guide](docs/adoption.md) walks through a read-only page in an existing application.
 
 ## Try it
 
@@ -45,9 +45,11 @@ The derive macro uses field IDs in ascending order. Reordering Rust fields or ch
 
 Choose directly with `General::encode`, set a default with `#[record(id = 17, version = 1, layout = "compact")]`, or call `Layout::select::<Part>(Goal::Scan, &peer_layouts)`. Selection uses the declared schema and allowed layouts once per batch. It never probes incoming data to guess the format. A goal is a preference. Use an explicit layout for a hard requirement. The [workflow example](examples/workflow.rs) covers negotiation, column access, reusable storage and deltas.
 
+When records come from another model, `General::encode_iter(source.iter().map(convert))` can write records one by one without collecting a page. Fixed and Compact provide the same interface. The iterator must have an exact length.
+
 For a single row, `Fixed::index::<Part>(&bytes)?.get(i)?` checks frame structure and reads just that slot. Invalid contents in other rows are detected only when those rows are read. Use `Fixed::decode` to validate everything eagerly.
 
-All layouts support `encode_into`. It replaces a vector's contents while retaining usable capacity. A failed write clears the destination. For page refreshes, `General::decode_into(&bytes, &mut rows)` and its counterparts can reuse existing `String` and `Vec<u8>` storage. Errors clear the entire destination. To preserve a previous page, decode separately and swap on success. Call `custom_serializer::decode::<Part>(&frame)` to dispatch from a checked layout ID. Use a layout-specific reader to reject other formats.
+All layouts support `encode_into`. It replaces a vector's contents while retaining usable capacity. A failed write clears the destination. For page refreshes, `custom_serializer::decode_into(&bytes, &mut rows)` or `General::decode_into(&bytes, &mut rows)` can reuse existing `String` and `Vec<u8>` storage. Errors clear the entire destination. To preserve a previous page, decode separately and swap on success. Call `custom_serializer::decode::<Part>(&frame)` to dispatch from a checked layout ID. Use a layout-specific reader to reject other formats.
 
 You can export the Rust schema with `General::encode::<Part>(&[])?` and load this template in [Python or TypeScript](bindings/README.md#export-the-schema-once). Both clients keep the same field IDs and bounds without copying the declaration into another language.
 
@@ -61,7 +63,7 @@ You can export the Rust schema with `General::encode::<Part>(&[])?` and load thi
 
 ## Build and quality
 
-Use Rust 1.85 or newer. General is always available. Optional Cargo features are `derive`, `fixed`, `compact`, `columnar` and `delta`, all enabled by default. For a minimal build run `cargo build --locked -p custom-serializer --no-default-features`.
+Use Rust 1.85 or newer. General is always available. Default features are `derive`, `fixed`, `compact`, `columnar` and `delta`. An opt-in `serde` feature adds support for `BoundedText` and `Presence` on existing JSON routes. See [using one Rust record with JSON and binary data](docs/development.md#json-interoperability). For a minimal build run `cargo build --locked -p custom-serializer --no-default-features`.
 
 | Task | Command |
 | --- | --- |

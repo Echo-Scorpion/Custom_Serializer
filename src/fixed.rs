@@ -1,4 +1,5 @@
 //! Direct access to one fixed-width record. Decode only the slots requested.
+use crate::layout::FIXED;
 use crate::{wire, Error, Fixed, Limits, Record, Result, RowReader};
 use std::marker::PhantomData;
 
@@ -25,7 +26,7 @@ impl Fixed {
     ) -> Result<FixedIndex<'a, R>> {
         limits.frame(data.len())?;
         let width = R::SCHEMA.fixed_width()?;
-        let count = wire::parse::<2>(&mut data, R::SCHEMA, limits)?;
+        let count = wire::parse::<FIXED>(&mut data, R::SCHEMA, R::FIELD_BYTES, limits)?;
         if width.checked_mul(count) != Some(data.len()) {
             return Err(Error::Invalid("fixed payload length"));
         }
@@ -69,7 +70,7 @@ impl<'a, R: Record<'a>> FixedIndex<'a, R> {
 
     fn read(&self, mut slot: &'a [u8]) -> Result<R> {
         self.limits.storage::<R>(1)?;
-        let mut reader = RowReader::<2> {
+        let mut reader = RowReader::<FIXED> {
             row: &mut slot,
             columns: &mut [],
             present: R::SCHEMA.fields.len(),

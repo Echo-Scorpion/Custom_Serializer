@@ -38,6 +38,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install ${{ matrix.channel }} --profile minimal --no-self-update
       - run: cargo +${{ matrix.channel }} test --locked --workspace --all-features
+      - name: Compile optimized consumer examples
+        if: matrix.channel == 'stable' && matrix.os == 'ubuntu-latest'
+        run: cargo +stable build --locked --release -p custom-serializer --examples --all-features
 
   quality:
     runs-on: ubuntu-latest
@@ -51,14 +54,12 @@ jobs:
       - run: cargo +1.93.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo +1.93.0 clippy --no-default-features --lib --locked -- -D warnings
       - run: cargo +1.93.0 doc --no-deps --all-features --workspace --locked
-      - run: cargo +1.93.0 test --locked -p custom-serializer --no-default-features --test core
       - run: cargo +1.93.0 run --locked --example parts
       - run: cargo +1.93.0 run --locked --example workflow
-      - name: Check optional layouts individually
-        run: |
-          for features in derive derive,fixed derive,columnar derive,compact derive,delta; do
-            cargo +1.93.0 check --locked --no-default-features --features "$features" --tests
-          done
+      - name: Check the same feature matrix as local builds
+        env:
+          RUSTUP_TOOLCHAIN: '1.93.0'
+        run: python3 tools/check.py --matrix-only --jobs 2
 
   portable:
     name: Portable codecs and packaging

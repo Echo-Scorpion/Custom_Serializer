@@ -10,9 +10,12 @@ mod delta;
 pub use delta::{Delta, Snapshot};
 mod layout;
 pub use layout::{
-    decode, decode_compatible, decode_compatible_with_limits, decode_with_limits, Goal, Layout,
+    decode, decode_compatible, decode_compatible_with_limits, decode_into, decode_into_with_limits,
+    decode_with_limits, Goal, Layout,
 };
 mod record;
+#[cfg(feature = "serde")]
+mod serde_support;
 mod slot;
 mod wire;
 #[doc(hidden)]
@@ -27,7 +30,7 @@ mod limits;
 pub use limits::Limits;
 
 macro_rules! codec {
-    ($(#[$attr:meta])* $name:ident, $id:literal) => {
+    ($(#[$attr:meta])* $name:ident) => {
         $(#[$attr])*
         pub struct $name;
 
@@ -49,7 +52,7 @@ macro_rules! codec {
                 rows: &[R], out: &mut Vec<u8>, limits: Limits,
             ) -> Result<()> {
                 out.clear();
-                let result = wire::encode::<R, $id>(rows, out, limits);
+                let result = wire::encode::<R, { Layout::$name as u8 }>(rows, out, limits);
                 if result.is_err() {
                     out.clear();
                 }
@@ -65,7 +68,13 @@ macro_rules! codec {
             pub fn decode_with_limits<'a, R: Record<'a>>(
                 data: &'a [u8], limits: Limits,
             ) -> Result<Vec<R>> {
-                wire::decode::<R, $id>(data, limits)
+                wire::decode::<R, { Layout::$name as u8 }>(data, limits)
+            }
+
+            pub(crate) fn decode_as<'a, R: Record<'a>>(
+                data: &'a [u8], limits: Limits, source: Schema,
+            ) -> Result<Vec<R>> {
+                wire::decode_as::<R, { Layout::$name as u8 }>(data, limits, source)
             }
 
             /// Refresh a batch, retaining row capacity and reusable owned fields.
@@ -78,7 +87,7 @@ macro_rules! codec {
             pub fn decode_into_with_limits<'a, R: Record<'a>>(
                 data: &'a [u8], rows: &mut Vec<R>, limits: Limits,
             ) -> Result<()> {
-                let result = wire::read_batch::<R, $id, true>(data, limits, R::SCHEMA, rows);
+                let result = wire::read_batch::<R, { Layout::$name as u8 }, true>(data, limits, R::SCHEMA, rows);
                 if result.is_err() {
                     rows.clear();
                 }
@@ -89,7 +98,7 @@ macro_rules! codec {
 }
 codec!(
     /// Length-prefixed values in row order.
-    General, 1
+    General
 );
 #[cfg(feature = "fixed")]
 mod fixed;
@@ -98,14 +107,14 @@ pub use fixed::FixedIndex;
 #[cfg(feature = "fixed")]
 codec!(
     /// Row-oriented slots with explicit lengths and checked zero padding.
-    Fixed, 2
+    Fixed
 );
 #[cfg(feature = "compact")]
 mod compact;
 #[cfg(feature = "compact")]
 codec!(
     /// Canonical variable-length integers and lengths in row order.
-    Compact, 4
+    Compact
 );
 #[cfg(feature = "columnar")]
 mod columnar;
@@ -114,5 +123,50 @@ pub use columnar::{Column, Columns};
 #[cfg(feature = "columnar")]
 codec!(
     /// One region per field for scanning individual columns.
-    Columnar, 3
+    Columnar
 );
+
+// These layouts only need one pass over the input. Columnar visits each
+// field separately and intentionally keeps its slice-based interface.
+macro_rules! projected_rows {
+    ($name:ident) => {
+        impl $name {
+            /// Encode a one-pass projection without collecting a second page of records.
+            /// The iterator must know the exact record count.
+            pub fn encode_iter<'a, R: Record<'a>>(
+                rows: impl ExactSizeIterator<Item = R>,
+            ) -> Result<Vec<u8>> {
+                let mut buffer = Vec::new();
+                Self::encode_iter_into(rows, &mut buffer)?;
+                Ok(buffer)
+            }
+
+            /// Refresh a buffer using an iterator with a known length.
+            pub fn encode_iter_into<'a, R: Record<'a>>(
+                rows: impl ExactSizeIterator<Item = R>,
+                out: &mut Vec<u8>,
+            ) -> Result<()> {
+                Self::encode_iter_into_with_limits(rows, out, Limits::default())
+            }
+
+            /// Apply frame limits to a projection. A failed write clears the output.
+            pub fn encode_iter_into_with_limits<'a, R: Record<'a>>(
+                rows: impl ExactSizeIterator<Item = R>,
+                out: &mut Vec<u8>,
+                limits: Limits,
+            ) -> Result<()> {
+                out.clear();
+                let result = wire::encode_iter::<R, { Layout::$name as u8 }>(rows, out, limits);
+                if result.is_err() {
+                    out.clear();
+                }
+                result
+            }
+        }
+    };
+}
+projected_rows!(General);
+#[cfg(feature = "fixed")]
+projected_rows!(Fixed);
+#[cfg(feature = "compact")]
+projected_rows!(Compact);

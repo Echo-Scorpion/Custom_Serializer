@@ -56,6 +56,26 @@ impl<'de, const N: usize> Wire<'de> for BoundedText<N> {
         assert!(N > 0 && N <= u16::MAX as usize, "invalid inline text width");
         N as u32
     };
+    // Only the constructor can create this immutable buffer. Its prefix
+    // was already validated as UTF-8. Writing the bytes needs no second scan.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn write_cell<const L: u8>(
+        &self,
+        field: crate::Field,
+        writer: &mut crate::RowWriter<'_, L>,
+    ) -> Result<()> {
+        if field.kind != Kind::Text {
+            return Err(Error::SchemaMismatch);
+        }
+        let bytes = &self.bytes[..usize::from(self.len)];
+        #[cfg(feature = "compact")]
+        if L == crate::layout::COMPACT {
+            field.check_value(bytes.len(), writer.limits)?;
+            return writer.variable(field, u64::from(self.len), bytes);
+        }
+        writer.payload(field, 2, bytes)
+    }
+
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Text(self.as_str()))
     }

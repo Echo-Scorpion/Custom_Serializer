@@ -1,4 +1,27 @@
-use crate::{Error, General, Limits, Record, Result};
+use crate::{Error, Limits, Record, Result};
+
+pub(crate) const GENERAL: u8 = Layout::General as u8;
+pub(crate) const FIXED: u8 = Layout::Fixed as u8;
+pub(crate) const COLUMNAR: u8 = Layout::Columnar as u8;
+pub(crate) const COMPACT: u8 = Layout::Compact as u8;
+
+// Keep the feature gates for all runtime operations together. A statically
+// selected codec still instantiates only the requested implementation.
+macro_rules! dispatch {
+    ($layout:expr, $method:ident, $ty:ty, $($arg:expr),+) => {
+        match $layout {
+            Layout::General => crate::General::$method::<$ty>($($arg),+),
+            #[cfg(feature = "fixed")]
+            Layout::Fixed => crate::Fixed::$method::<$ty>($($arg),+),
+            #[cfg(feature = "columnar")]
+            Layout::Columnar => crate::Columnar::$method::<$ty>($($arg),+),
+            #[cfg(feature = "compact")]
+            Layout::Compact => crate::Compact::$method::<$ty>($($arg),+),
+            #[cfg(not(all(feature = "fixed", feature = "columnar", feature = "compact")))]
+            other => Err(Error::UnsupportedLayout(other as u8)),
+        }
+    }
+}
 
 /// Layout IDs in the wire protocol. A build can recognize a disabled layout.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -43,10 +66,10 @@ impl Layout {
             return Err(Error::Magic);
         }
         match data[4] {
-            1 => Ok(Self::General),
-            2 => Ok(Self::Fixed),
-            3 => Ok(Self::Columnar),
-            4 => Ok(Self::Compact),
+            GENERAL => Ok(Self::General),
+            FIXED => Ok(Self::Fixed),
+            COLUMNAR => Ok(Self::Columnar),
+            COMPACT => Ok(Self::Compact),
             id => Err(Error::UnsupportedLayout(id)),
         }
     }
@@ -54,7 +77,7 @@ impl Layout {
     /// Choose a mutually supported layout for R. After a preference, try
     /// General, then the remaining peer choices in the given order.
     pub fn select<'a, R: Record<'a>>(goal: Goal, peer: &[Self]) -> Result<Self> {
-        R::SCHEMA.validate()?;
+        R::VALIDATION?;
         let preferred = match goal {
             Goal::Default => R::PREFERRED,
             Goal::Scan => Self::Columnar,
@@ -88,20 +111,9 @@ impl Layout {
         out: &mut Vec<u8>,
         limits: Limits,
     ) -> Result<()> {
-        match self {
-            Self::General => General::encode_into_with_limits(rows, out, limits),
-            #[cfg(feature = "fixed")]
-            Self::Fixed => crate::Fixed::encode_into_with_limits(rows, out, limits),
-            #[cfg(feature = "columnar")]
-            Self::Columnar => crate::Columnar::encode_into_with_limits(rows, out, limits),
-            #[cfg(feature = "compact")]
-            Self::Compact => crate::Compact::encode_into_with_limits(rows, out, limits),
-            #[cfg(not(all(feature = "fixed", feature = "columnar", feature = "compact")))]
-            other => {
-                out.clear();
-                Err(Error::UnsupportedLayout(other as u8))
-            }
-        }
+        // This also clears stale data when the selected codec is disabled.
+        out.clear();
+        dispatch!(self, encode_into_with_limits, R, rows, out, limits)
     }
 }
 
@@ -112,17 +124,26 @@ pub fn decode<'a, R: Record<'a>>(data: &'a [u8]) -> Result<Vec<R>> {
 
 /// Automatically decode a frame using explicit resource limits.
 pub fn decode_with_limits<'a, R: Record<'a>>(data: &'a [u8], limits: Limits) -> Result<Vec<R>> {
-    match Layout::peek(data)? {
-        Layout::General => General::decode_with_limits(data, limits),
-        #[cfg(feature = "fixed")]
-        Layout::Fixed => crate::Fixed::decode_with_limits(data, limits),
-        #[cfg(feature = "columnar")]
-        Layout::Columnar => crate::Columnar::decode_with_limits(data, limits),
-        #[cfg(feature = "compact")]
-        Layout::Compact => crate::Compact::decode_with_limits(data, limits),
-        #[cfg(not(all(feature = "fixed", feature = "columnar", feature = "compact")))]
-        other => Err(Error::UnsupportedLayout(other as u8)),
+    dispatch!(Layout::peek(data)?, decode_with_limits, R, data, limits)
+}
+
+/// Refresh an existing batch after inspecting the layout ID. An error clears the destination.
+pub fn decode_into<'a, R: Record<'a>>(data: &'a [u8], rows: &mut Vec<R>) -> Result<()> {
+    decode_into_with_limits(data, rows, Limits::default())
+}
+
+/// Refresh from a negotiated layout under explicit limits.
+pub fn decode_into_with_limits<'a, R: Record<'a>>(
+    data: &'a [u8],
+    rows: &mut Vec<R>,
+    limits: Limits,
+) -> Result<()> {
+    let result = Layout::peek(data)
+        .and_then(|layout| dispatch!(layout, decode_into_with_limits, R, data, rows, limits));
+    if result.is_err() {
+        rows.clear()
     }
+    result
 }
 
 /// Accept an earlier version only when it is an exact descriptor prefix and
@@ -156,15 +177,5 @@ pub fn decode_compatible_with_limits<'a, R: Record<'a>>(
     }
     source.fields = &source.fields[..count];
     source.version = version;
-    match layout {
-        Layout::General => crate::wire::decode_as::<R, 1>(data, limits, source),
-        #[cfg(feature = "fixed")]
-        Layout::Fixed => crate::wire::decode_as::<R, 2>(data, limits, source),
-        #[cfg(feature = "columnar")]
-        Layout::Columnar => crate::wire::decode_as::<R, 3>(data, limits, source),
-        #[cfg(feature = "compact")]
-        Layout::Compact => crate::wire::decode_as::<R, 4>(data, limits, source),
-        #[cfg(not(all(feature = "fixed", feature = "columnar", feature = "compact")))]
-        other => Err(Error::UnsupportedLayout(other as u8)),
-    }
+    dispatch!(layout, decode_as, R, data, limits, source)
 }

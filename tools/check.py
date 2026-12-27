@@ -9,6 +9,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = [
     "derive",
+    "serde",
+    "derive,serde",
     "derive,fixed",
     "derive,columnar",
     "derive,compact",
@@ -19,6 +21,11 @@ FEATURES = [
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--offline", action="store_true")
+    p.add_argument(
+        "--matrix-only",
+        action="store_true",
+        help="Check optional dependencies and minimal builds only",
+    )
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument(
         "--quick", action="store_true", help="Formatting, Rust tests and examples only"
@@ -38,6 +45,8 @@ def main():
     opt = p.parse_args()
     if opt.jobs < 1:
         p.error("positive job count required")
+    if opt.matrix_only and (opt.quick or opt.typecheck or opt.package):
+        p.error("--matrix-only runs the feature matrix as a standalone check")
     if opt.quick and (opt.typecheck or opt.package):
         p.error("choose a quick or full check")
     offline = ["--offline"] if opt.offline else []
@@ -55,6 +64,35 @@ def main():
     def cargo(task, *args):
         run("cargo", task, "--locked", *offline, *args)
 
+    def matrix():
+        cargo(
+            "test", "-p", "custom-serializer", "--no-default-features", "--test", "core"
+        )
+        for features in FEATURES:
+            cargo(
+                "check",
+                "-p",
+                "custom-serializer",
+                "--tests",
+                "--no-default-features",
+                "--features",
+                features,
+            )
+        for feature in ("fixed", "columnar", "compact", "delta"):
+            cargo(
+                "check",
+                "-p",
+                "custom-serializer",
+                "--lib",
+                "--no-default-features",
+                "--features",
+                feature,
+            )
+
+    if opt.matrix_only:
+        matrix()
+        return
+
     run("cargo", "fmt", "--all", "--check")
     cargo("test", "--workspace", "--all-features")
     cargo("run", "--example", "parts", "--quiet")
@@ -71,9 +109,7 @@ def main():
         "warnings",
     )
     cargo("clippy", "--lib", "--no-default-features", "--", "-D", "warnings")
-    cargo("test", "-p", "custom-serializer", "--no-default-features", "--test", "core")
-    for features in FEATURES:
-        cargo("check", "--tests", "--no-default-features", "--features", features)
+    matrix()
     cargo("doc", "--workspace", "--no-deps", "--all-features")
     run(
         sys.executable,

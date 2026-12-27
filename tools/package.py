@@ -8,6 +8,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -35,6 +36,7 @@ FILES = {
     "SECURITY.md",
     "GLOSSARY.md",
     "NOTICE.md",
+    "docs/adoption.md",
     "docs/api.md",
     "docs/format.md",
     "docs/performance.md",
@@ -52,16 +54,21 @@ FILES = {
     "benchmarks/Cargo.toml",
     "crates/derive/Cargo.toml",
 }
-SOURCES = ("src/", "tests/", "examples/", "benchmarks/src/", "crates/derive/src/")
+SOURCES = (
+    "src/**/*.rs",
+    "tests/**/*.rs",
+    "examples/**/*.rs",
+    "benchmarks/src/**/*.rs",
+    "crates/derive/src/**/*.rs",
+    "tools/*.py",
+    "docs/adr/*.md",
+)
 
 
 def source_list():
     yield from sorted(FILES)
-    for root in SOURCES:
-        for file in sorted((ROOT / root).rglob("*.rs")):
-            yield file.relative_to(ROOT).as_posix()
-    for path in ("tools/*.py", "docs/adr/*.md"):
-        for file in sorted(ROOT.glob(path)):
+    for pattern in SOURCES:
+        for file in sorted(ROOT.glob(pattern)):
             yield file.relative_to(ROOT).as_posix()
 
 
@@ -77,8 +84,11 @@ def require_clean_source():
         raise ValueError(
             "commit all package inputs or use --allow-dirty for a rehearsal"
         )
+    # A deleted tracked file is absent from the filesystem walk. Ask Git
+    # about the original path patterns as well, including staged deletions.
+    patterns = [":(glob)" + pattern for pattern in SOURCES]
     changes = subprocess.check_output(
-        ["git", "status", "--porcelain=v1", "--", *sources], cwd=ROOT
+        ["git", "status", "--porcelain=v1", "--", *sorted(FILES), *patterns], cwd=ROOT
     )
     if changes:
         raise ValueError("package inputs differ from HEAD")
@@ -196,7 +206,16 @@ def build(temp, offline, dirty):
                 *cfg,
                 cwd=extracted,
             )
+    for command in ("bench", "check", "interop", "package"):
+        subprocess.run(
+            [sys.executable, "-B", f"tools/{command}.py", "--help"],
+            cwd=source,
+            env=env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
     cargo("run", "--quiet", "--locked", "--example", "parts", cwd=source)
+    cargo("run", "--quiet", "--locked", "--example", "workflow", cwd=source)
     sums = checksums(stage)
     (stage / "SHA256SUMS").write_bytes(sums.encode("ascii"))
     print(sums, flush=True)

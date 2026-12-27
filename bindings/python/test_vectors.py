@@ -1,6 +1,7 @@
 """Cross-check each field independently of the Rust implementation."""
 
 import math
+import sys
 from pathlib import Path
 
 from custom_serializer import Field, Schema, apply_delta, decode, encode
@@ -120,6 +121,14 @@ def main():
         reject(encode, SCHEMA, [{**ROWS[0], 1: "💡" * 5}], layout)
         reject(encode, SCHEMA, [{**ROWS[0], 999: "extra"}], layout)
         reject(encode, SCHEMA, [{**ROWS[0], 4: float("nan")}], layout)
+    short = bytearray(vectors["Fixed"][:-1])
+    short[20:24] = (len(short) - 24 - 12 * len(SCHEMA.fields)).to_bytes(4, "little")
+    try:
+        decode(SCHEMA, bytes(short))
+    except ValueError as exc:
+        assert str(exc) == "fixed payload length"
+    else:
+        raise AssertionError("undersized fixed frame")
     delta = vectors["Delta"]
     revision, next_rows = apply_delta(SCHEMA, 915, 17, ROWS, delta)
     assert revision == 19 and next_rows == [ROWS[0], {**ROWS[1], 6: "Revised"}, ROWS[2]]
@@ -130,5 +139,26 @@ def main():
     print("Python verified four layouts, delta, limits and all truncations")
 
 
+def check_corpus():
+    stream = sys.stdin.buffer
+    verdicts = []
+    while prefix := stream.read(4):
+        n = int.from_bytes(prefix, "little")
+        assert len(prefix) == 4 and n <= 8192 and len(verdicts) < 100_000
+        data = stream.read(n)
+        assert len(data) == n
+        try:
+            result = decode(SCHEMA, data)
+        except ValueError:
+            verdicts.append("0")
+        else:
+            assert encode(SCHEMA, result, data[4]) == data
+            verdicts.append("1")
+    print("".join(verdicts))
+
+
 if __name__ == "__main__":
-    main()
+    if "--corpus" in sys.argv:
+        check_corpus()
+    else:
+        main()

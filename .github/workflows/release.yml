@@ -43,6 +43,10 @@ jobs:
       - run: ruff check tools bindings/python
       - run: ruff format --check tools bindings/python
       - run: python tools/check.py --jobs 2 --typecheck
+      - name: Exercise the optimized benchmark without a timing gate
+        run: |
+          python tools/bench.py --quick --runs 1 --output target/smoke
+          python tools/bench.py --verify target/smoke
       - name: Validate version and test the extracted archives
         run: |
           python tools/package.py --tag "$GITHUB_REF_NAME" --output target/candidate

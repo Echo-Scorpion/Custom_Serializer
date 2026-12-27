@@ -1,17 +1,32 @@
 //! Unsigned LEB128, ZigZag signed integers and canonical byte lengths.
 use crate::{wire::take, Error, Field, Kind, Limits, Mode, Result, RowWriter, Value};
 
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn number(input: &mut &[u8]) -> Result<u64> {
-    let mut value = 0;
-    for shift in (0..=63).step_by(7) {
+    let first = take(input, 1)?[0];
+    if first < 128 {
+        return Ok(u64::from(first));
+    }
+    let second = take(input, 1)?[0];
+    if second == 0 {
+        return Err(Error::Invalid("overlong varint"));
+    }
+    let low = u64::from(first & 127) | (u64::from(second & 127) << 7);
+    if second < 128 {
+        return Ok(low);
+    }
+    read_long(input, low)
+}
+
+fn read_long(input: &mut &[u8], mut value: u64) -> Result<u64> {
+    for shift in (14..=63).step_by(7) {
         let b = take(input, 1)?[0];
         if shift == 63 && b > 1 {
             return Err(Error::Invalid("varint overflow"));
         }
         value |= ((b & 127) as u64) << shift;
         if b < 128 {
-            if shift > 0 && b == 0 {
+            if b == 0 {
                 return Err(Error::Invalid("overlong varint"));
             }
             return Ok(value);
@@ -29,7 +44,7 @@ fn unzig(v: u64) -> i64 {
 }
 
 impl<const L: u8> RowWriter<'_, L> {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn compact(&mut self, field: Field, v: Value<'_>) -> Result<bool> {
         let (n, bytes) = match (field.kind, v) {
             (Kind::U8, Value::U8(x)) => (u64::from(x), &[][..]),
@@ -44,8 +59,20 @@ impl<const L: u8> RowWriter<'_, L> {
             (Kind::Bytes, Value::Bytes(b)) => (length(self.limits, field, b.len())?, b),
             _ => return Ok(false),
         };
+        self.variable(field, n, bytes)?;
+        Ok(true)
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn variable(&mut self, field: Field, n: u64, bytes: &[u8]) -> Result<()> {
         let mode = usize::from(field.mode != Mode::Required);
-        let size = ((64 - n.leading_zeros()).max(1).div_ceil(7)) as usize;
+        let size = if n < 128 {
+            1
+        } else if n < 16384 {
+            2
+        } else {
+            (64 - n.leading_zeros()).div_ceil(7) as usize
+        };
         let slot = self.window(
             (mode + size)
                 .checked_add(bytes.len())
@@ -64,7 +91,7 @@ impl<const L: u8> RowWriter<'_, L> {
             _ => long_varint(value, n),
         }
         tail.copy_from_slice(bytes);
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -84,7 +111,7 @@ fn long_varint(out: &mut [u8], mut n: u64) {
     *last = n as u8;
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn get<'a>(input: &mut &'a [u8], f: Field, limits: Limits) -> Result<Option<Value<'a>>> {
     let invalid = |_| Error::Invalid("integer range");
     Ok(Some(match f.kind {

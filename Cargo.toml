@@ -26,7 +26,7 @@ readme = "README.md"
 include = [
     "src/**", "tests/**", "examples/**", "README.md", "Cargo.toml",
     "NOTICE.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "GLOSSARY.md",
-    "docs/api.md", "docs/format.md", "docs/development.md", "docs/performance.md", "docs/verification.md",
+    "docs/adoption.md", "docs/api.md", "docs/format.md", "docs/development.md", "docs/performance.md", "docs/verification.md",
     "bindings/README.md",
 ]
 
@@ -49,8 +49,10 @@ fixed = []
 columnar = []
 compact = []
 delta = []
+serde = ["dep:serde_core"]
 
 [dependencies]
+serde_core = { version = "1.0.228", optional = true }
 custom-serializer-derive = { version = "=0.1.0", path = "crates/derive", optional = true }
 
 [lints]

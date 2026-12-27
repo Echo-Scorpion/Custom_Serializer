@@ -122,6 +122,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         return Err(Error::new_spanned(name, "record must have a field"));
     }
     let mut descriptors = Vec::new();
+    let mut cached = Vec::new();
     let mut access = Vec::new();
     let mut build = Vec::new();
     let mut writes = Vec::new();
@@ -132,16 +133,26 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
             None => quote!(<#ty as ::custom_serializer::Wire<#lt>>),
             Some(path) => quote!(<#path as ::custom_serializer::Adapter<#lt,#ty>>),
         };
-        let max_len = width.map_or_else(|| quote!(#adapter::MAX_LEN), |n| quote!(#n));
+        let max_len = width.map_or_else(
+            || quote!(#adapter::MAX_LEN),
+            |n| quote!({
+                let capacity = #adapter::MAX_LEN;
+                assert!(matches!(#adapter::KIND, ::custom_serializer::Kind::Text | ::custom_serializer::Kind::Bytes),
+                    "max_len requires a text or byte field");
+                assert!(capacity == 0 || #n <= capacity, "max_len exceeds the field type's capacity");
+                #n
+            }),
+        );
         let tag = tag.map_or_else(|| quote!(#adapter::TAG), |n| quote!(#n));
         let field = quote!(<Self as ::custom_serializer::Record<#lt>>::SCHEMA.fields[#i]);
+        cached.push(quote!(#field.descriptor()));
         descriptors.push(quote!(::custom_serializer::Field {
             id: #fid, kind: #adapter::KIND, mode: #adapter::MODE, max_len: #max_len, tag: #tag
         }));
-        writes.push(quote!(writer.cell(#field, #adapter::as_value(&self.#key)?)?;));
+        writes.push(quote!(#adapter::write_cell(&self.#key, #field, writer)?;));
         cols.push(quote!(#i => {
             for row in rows {
-                writer.cell(#field, #adapter::as_value(&row.#key)?)?;
+                #adapter::write_cell(&row.#key, #field, writer)?;
             }
         }));
         access.push(quote!(#i => #adapter::as_value(&self.#key)));
@@ -160,6 +171,8 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 id: #id, version: #version, fields: &[#(#descriptors),*]
             };
 
+            const FIELD_BYTES: &'static [[u8; 12]] = &[#(#cached),*];
+
             #[inline]
             fn field(&self, index: usize) -> ::custom_serializer::Result<::custom_serializer::Value<'_>> {
                 match index {
@@ -168,7 +181,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 }
             }
 
-            #[inline(always)]
+            #[cfg_attr(not(debug_assertions), inline(always))]
             fn visit<const __L: u8>(
                 &self,
                 writer: &mut ::custom_serializer::RowWriter<'_, __L>,
@@ -177,7 +190,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 ::core::result::Result::Ok(())
             }
 
-            #[inline(always)]
+            #[cfg_attr(not(debug_assertions), inline(always))]
             fn visit_column<const __L: u8>(
                 rows: &[Self], index: usize,
                 writer: &mut ::custom_serializer::RowWriter<'_, __L>,
@@ -189,7 +202,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 ::core::result::Result::Ok(())
             }
 
-            #[inline(always)]
+            #[cfg_attr(not(debug_assertions), inline(always))]
             fn read_into<const __L: u8>(
                 &mut self, reader: &mut ::custom_serializer::RowReader<'_, #lt, __L>,
             ) -> ::custom_serializer::Result<()> {
@@ -197,7 +210,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 ::core::result::Result::Ok(())
             }
 
-            #[inline(always)]
+            #[cfg_attr(not(debug_assertions), inline(always))]
             fn read<const __L: u8>(
                 reader: &mut ::custom_serializer::RowReader<'_, #lt, __L>,
             ) -> ::custom_serializer::Result<Self> {

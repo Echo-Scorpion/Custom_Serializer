@@ -66,6 +66,11 @@ class Field:
     max_len: int = 0
     tag: int = 0
 
+    def minimum(self, layout):
+        if self.mode or (layout == Layout.COMPACT and self.kind not in (9, 10)):
+            return 1
+        return 4 if self.kind >= 12 else self.size
+
     @property
     def size(self):
         if self.kind <= 11:
@@ -130,6 +135,8 @@ class Schema:
             _require(
                 count * width + 24 + 12 * len(self.fields) <= _LIMIT, "fixed byte limit"
             )
+            return count * width
+        return None
 
 
 class _Reader:
@@ -205,15 +212,25 @@ def decode(schema: Schema, data: bytes) -> list[dict]:
         (sid, version, fields) == (schema.id, schema.version, len(schema.fields)),
         "schema",
     )
-    schema.check(n, layout)
+    fixed_size = schema.check(n, layout)
+    if fixed_size is not None:
+        _require(size == fixed_size, "fixed payload length")
     _require(src.take(12 * fields) == schema.descriptors(), "descriptors")
     body = _Reader(src.take(size))
     src.end()
-    _require(size >= n * fields, "truncated cells")
+    _require(
+        size >= n * sum(f.minimum(layout) for f in schema.fields), "truncated cells"
+    )
     if layout == 3:
         offsets = [body.word() for _ in range(fields + 1)]
         _require(offsets[0] == 0 and offsets[-1] == size - body.pos, "column directory")
-        cols = [_Reader(body.take(hi - lo)) for lo, hi in pairwise(offsets)]
+        cols = []
+        for field, (lo, hi) in zip(schema.fields, pairwise(offsets), strict=True):
+            minimum = n * field.minimum(layout)
+            _require(hi - lo >= minimum, "short column")
+            if not field.mode and field.kind <= 11:
+                _require(hi - lo == minimum, "column length")
+            cols.append(_Reader(body.take(hi - lo)))
         body.end()
     else:
         cols = [body] * fields

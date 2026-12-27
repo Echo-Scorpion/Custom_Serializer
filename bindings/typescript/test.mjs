@@ -121,6 +121,13 @@ for (const [i, name] of ["General", "Fixed", "Columnar", "Compact"].entries()) {
     assert.throws(() => encode(schema, [{ ...rows[0], ...invalid }], i + 1));
   }
 }
+const short = frames.Fixed.slice(0, -1);
+new DataView(short.buffer).setUint32(
+  20,
+  short.length - 24 - 12 * schema.fields.length,
+  true,
+);
+assert.throws(() => decode(schema, short), /fixed payload length/);
 const delta = frames.Delta;
 const snapshot = { stream: 915n, revision: 17n, rows };
 const next = applyDelta(schema, snapshot, delta);
@@ -133,6 +140,38 @@ assert.equal(rows[1][6], null);
 assert.throws(() => applyDelta(schema, next, delta));
 for (let n = 0; n < delta.length; n++)
   assert.throws(() => applyDelta(schema, snapshot, delta.subarray(0, n)));
-console.log(
-  "TypeScript verified four layouts, delta, limits and all truncations",
-);
+if (process.argv.includes("--corpus")) {
+  const wire = readFileSync(0);
+  let verdicts = "";
+  for (let pos = 0; pos < wire.byteLength; ) {
+    const n = wire.readUInt32LE(pos);
+    pos += 4;
+    assert.ok(
+      n <= 8192 && pos + n <= wire.byteLength && verdicts.length < 100000,
+    );
+    const data = Uint8Array.from(wire.subarray(pos, pos + n));
+    pos += n;
+    let result;
+    try {
+      result = decode(schema, data);
+    } catch (error) {
+      if (
+        !(
+          error instanceof RangeError ||
+          (error instanceof TypeError &&
+            error.code === "ERR_ENCODING_INVALID_ENCODED_DATA")
+        )
+      )
+        throw error;
+      verdicts += "0";
+      continue;
+    }
+    assert.deepEqual(encode(schema, result, data[4]), data);
+    verdicts += "1";
+  }
+  console.log(verdicts);
+} else {
+  console.log(
+    "TypeScript verified four layouts, delta, limits and all truncations",
+  );
+}

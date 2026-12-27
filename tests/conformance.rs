@@ -114,3 +114,87 @@ fn every_limit_applies_before_returning_records() {
         }
     }
 }
+
+#[test]
+fn impossible_payload_sizes_fail_before_reserving_a_row_vector() {
+    use custom_serializer::decode_with_limits;
+    #[derive(Record, Debug)]
+    #[record(id = 103, version = 1)]
+    struct Numbers {
+        #[field(id = 1)]
+        value: f64,
+    }
+    let limits = Limits {
+        max_row_storage: 0,
+        ..Limits::default()
+    };
+    for layout in layouts() {
+        let mut b = layout.encode(&[Numbers { value: 1.0 }]).unwrap();
+        b.truncate(b.len() - 7);
+        let body = (b.len() - 36) as u32;
+        b[20..24].copy_from_slice(&body.to_le_bytes());
+        if layout == Layout::Columnar {
+            b[40..44].copy_from_slice(&1u32.to_le_bytes());
+        }
+        assert!(
+            matches!(
+                decode_with_limits::<Numbers>(&b, limits),
+                Err(Error::Invalid(_) | Error::Truncated)
+            ),
+            "{layout:?} should reject impossible sizes before the storage check"
+        );
+    }
+    #[derive(Record, Debug)]
+    #[record(id = 104, version = 1)]
+    struct Text<'a> {
+        #[field(id = 1)]
+        value: &'a str,
+    }
+    let mut b = Layout::General.encode(&[Text { value: "" }]).unwrap();
+    b[16..20].copy_from_slice(&4u32.to_le_bytes());
+    assert!(matches!(
+        decode_with_limits::<Text>(&b, limits),
+        Err(Error::Truncated)
+    ));
+}
+
+#[test]
+fn inline_writes_still_enforce_a_narrower_field_bound_and_runtime_limit() {
+    use custom_serializer::{BoundedText, General};
+    #[derive(Record, Debug, PartialEq)]
+    #[record(id = 305, version = 3)]
+    struct Name {
+        #[field(id = 1, max_len = 128)]
+        label: BoundedText<256>,
+    }
+    #[derive(Record, Debug, PartialEq)]
+    #[record(id = 305, version = 3)]
+    struct Borrowed<'a> {
+        #[field(id = 1, max_len = 128)]
+        label: &'a str,
+    }
+    let text = "Ø".repeat(64);
+    let good = [Name {
+        label: text.as_str().try_into().unwrap(),
+    }];
+    let too_long = [Name {
+        label: format!("{text}!").as_str().try_into().unwrap(),
+    }];
+    let limits = Limits {
+        max_value_bytes: 127,
+        ..Limits::default()
+    };
+    for layout in layouts() {
+        let expected = layout.encode(&[Borrowed { label: &text }]).unwrap();
+        let mut out = layout.encode(&good).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(decode::<Name>(&out).unwrap(), good);
+        assert!(layout.encode(&too_long).is_err());
+        assert!(layout.encode_into(&good, &mut out, limits).is_err());
+        assert!(out.is_empty());
+    }
+    assert_eq!(
+        General::encode_iter(good.into_iter()).unwrap(),
+        General::encode(&[Borrowed { label: &text }]).unwrap()
+    );
+}

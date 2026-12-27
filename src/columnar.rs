@@ -1,3 +1,4 @@
+use crate::layout::COLUMNAR;
 use crate::wire::{get, len32, parse, take, word};
 use crate::{Columnar, Error, Field, Limits, Record, Result, Schema, Value};
 
@@ -27,7 +28,7 @@ impl<'a> Column<'a> {
         (0..self.rows).map(move |_| {
             // A Column cannot be constructed externally. Validation uses the same reader
             // and the input slice cannot be mutated during its lifetime.
-            get::<3>(&mut cursor, field, limits).expect("validated column")
+            get::<COLUMNAR>(&mut cursor, field, limits).expect("validated column")
         })
     }
 }
@@ -77,8 +78,8 @@ impl Columnar {
     ) -> Result<Columns<'a>> {
         limits.frame(data.len())?;
         let schema = R::SCHEMA;
-        schema.validate()?;
-        let rows = parse::<3>(&mut data, schema, limits)?;
+        R::VALIDATION?;
+        let rows = parse::<COLUMNAR>(&mut data, schema, R::FIELD_BYTES, limits)?;
         let columns = split(data, schema, rows)?;
         for (f, &col) in schema.fields.iter().zip(&columns) {
             validate_column(*f, col, rows, limits)?;
@@ -118,13 +119,22 @@ fn split(mut data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u8]>> {
     }
     let mut out = Vec::with_capacity(fields.len());
     let mut start = 0;
-    for _ in fields {
+    for field in fields {
         let end = word(&mut dir)? as usize;
         let col = data
             .get(start..end)
             .ok_or(Error::Invalid("column offset"))?;
-        if col.len() < count {
+        let minimum = crate::wire::minimum_cell::<COLUMNAR>(*field)
+            .checked_mul(count)
+            .ok_or(Error::Capacity)?;
+        if col.len() < minimum {
             return Err(Error::Truncated);
+        }
+        if field.mode == crate::Mode::Required
+            && field.kind.width().is_some()
+            && col.len() != minimum
+        {
+            return Err(Error::Invalid("column length"));
         }
         out.push(col);
         start = end;
@@ -144,7 +154,7 @@ pub(crate) fn decode<'a, R: Record<'a>, const REUSE: bool>(
 ) -> Result<()> {
     let mut cols = split(data, source, count)?;
     let mut unused = &[][..];
-    let mut reader = crate::RowReader::<3> {
+    let mut reader = crate::RowReader::<COLUMNAR> {
         row: &mut unused,
         columns: &mut cols,
         present: source.fields.len(),
@@ -165,9 +175,7 @@ fn validate_column(f: Field, bytes: &[u8], rows: usize, limits: Limits) -> Resul
     use crate::{Kind, Mode};
     if f.mode == Mode::Required {
         if let Some(width) = f.kind.width() {
-            if width.checked_mul(rows) != Some(bytes.len()) {
-                return Err(Error::Invalid("column length"));
-            }
+            debug_assert_eq!(width.checked_mul(rows), Some(bytes.len()));
             let valid = match f.kind {
                 Kind::Bool => bytes.iter().all(|&v| v <= 1),
                 Kind::F32 => bytes
@@ -187,7 +195,7 @@ fn validate_column(f: Field, bytes: &[u8], rows: usize, limits: Limits) -> Resul
     }
     let mut cursor = bytes;
     for _ in 0..rows {
-        get::<3>(&mut cursor, f, limits)?;
+        get::<COLUMNAR>(&mut cursor, f, limits)?;
     }
     if !cursor.is_empty() {
         return Err(Error::Invalid("column length"));

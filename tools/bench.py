@@ -16,6 +16,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def expected_cases(sizes):
+    codecs = ("json", "postcard", "general", "compact", "columnar", "fixed")
+    for rows in sizes:
+        for codec in codecs:
+            for ownership in ("borrow", "owned", "inline"):
+                for operation in ("write", "reuse", "read", "refresh"):
+                    yield ownership, rows, operation, codec
+            yield "borrow", rows, "convert_write", codec
+            if codec != "columnar":
+                yield "borrow", rows, "stream_write", codec
+        yield "scan", rows, "quantity", "json"
+        yield "scan", rows, "quantity", "columnar"
+
+
 def load_samples(path):
     data = defaultdict(lambda: defaultdict(list))
     sizes = {}
@@ -27,11 +41,24 @@ def load_samples(path):
             batch = int(row["batch"])
             if ns <= 0 or batch <= 0 or len(data[key][trial]) != int(row["iteration"]):
                 raise ValueError("invalid sample or duplicate iteration")
+            expected_batch = {"1": 96, "16": 8}.get(key[1], 1)
+            if batch != expected_batch or int(row["bytes"]) <= 0:
+                raise ValueError("bad batch or byte count")
             if sizes.setdefault(key, int(row["bytes"])) != int(row["bytes"]):
                 raise ValueError("payload size changed")
             data[key][trial].append(ns / batch)
     if not data:
         raise ValueError("empty data")
+    counts = {key[1] for key in data}
+    quick = counts == {"200"}
+    if (not quick and counts != {"1", "16", "200", "4096"}) or set(data) != set(
+        expected_cases(counts)
+    ):
+        raise ValueError("missing or unexpected case")
+    for key, trials in data.items():
+        expected = 11 if quick else (51 if key[1] == "4096" else 101)
+        if any(len(s) != expected for s in trials.values()):
+            raise ValueError("incomplete sample series")
     return data, sizes
 
 
@@ -53,6 +80,12 @@ def summarize(path):
             raise ValueError("unbalanced samples")
         gains = [median(control[t]) / median(series[t]) for t in trials]
         tails = [p95(control[t]) / p95(series[t]) for t in trials]
+        post = data.get((*key[:3], "postcard"))
+        post_gain = (
+            median(median(post[t]) / median(series[t]) for t in trials)
+            if post
+            else None
+        )
         yield {
             "ownership": key[0],
             "rows": key[1],
@@ -63,6 +96,7 @@ def summarize(path):
             "median_ns": round(median(median(s) for s in series.values()), 2),
             "p95_ns": round(median(p95(s) for s in series.values()), 2),
             "speedup": round(median(gains), 4),
+            "postcard_x": round(post_gain, 4) if post_gain is not None else "",
             "min_x": round(min(gains), 4),
             "p95_x": round(median(tails), 4),
             "runs_ge10": sum(x >= 10 for x in gains),
@@ -74,7 +108,9 @@ def run(folder, runs, quick, offline):
     cargo = ["cargo", "build", "--release", "--locked", "-p", "serializer-bench"]
     if offline:
         cargo.append("--offline")
-    subprocess.run(cargo, cwd=ROOT, check=True)
+    env = os.environ.copy()
+    env.setdefault("CARGO_BUILD_JOBS", "1")
+    subprocess.run(cargo, cwd=ROOT, env=env, check=True)
     meta = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=ROOT,
@@ -86,7 +122,11 @@ def run(folder, runs, quick, offline):
         / ("serializer-bench.exe" if os.name == "nt" else "serializer-bench")
     )
     samples = folder / "samples.csv.gz"
-    with gzip.open(samples, "wt", encoding="ascii", newline="") as archive:
+    with (
+        samples.open("xb") as compressed,
+        gzip.GzipFile(filename="", mode="wb", fileobj=compressed, mtime=0) as raw,
+        io.TextIOWrapper(raw, encoding="ascii", newline="") as archive,
+    ):
         for run_id in range(1, runs + 1):
             command = [binary, "--raw"] + (["--quick"] if quick else [])
             text = subprocess.check_output(

@@ -59,6 +59,14 @@ function size(f: Field): number {
   check(f.maxLen, "unbounded fixed field");
   return 4 + f.maxLen;
 }
+function minimum(f: Field, layout: number) {
+  if (
+    f.mode ||
+    (layout === Layout.Compact && f.kind !== Kind.F32 && f.kind !== Kind.F64)
+  )
+    return 1;
+  return f.kind >= Kind.Text ? 4 : size(f);
+}
 function limits(s: Schema, n: number, layout: number) {
   uint(layout, 4, 1);
   uint(s.id, 0xffffffff, 1);
@@ -78,6 +86,7 @@ function limits(s: Schema, n: number, layout: number) {
     prev = f.id;
   }
   check(n * width + 24 + s.fields.length * 12 <= maxBytes, "fixed byte limit");
+  return n * width;
 }
 function view(b: Uint8Array) {
   return new DataView(b.buffer, b.byteOffset, b.length);
@@ -233,7 +242,8 @@ export function decode(s: Schema, input: Uint8Array): Row[] {
   );
   const n = r.word(),
     len = r.word();
-  limits(s, n, layout);
+  const fixedSize = limits(s, n, layout);
+  if (layout === Layout.Fixed) check(len === fixedSize, "fixed payload length");
   for (const f of s.fields) {
     check(
       r.short() === f.id &&
@@ -244,7 +254,10 @@ export function decode(s: Schema, input: Uint8Array): Row[] {
       "descriptor",
     );
   }
-  check(len >= n * s.fields.length, "cell count");
+  check(
+    len >= n * s.fields.reduce((sum, f) => sum + minimum(f, layout), 0),
+    "cell count",
+  );
   const body = new Reader(r.take(len));
   r.end();
   const cols: Reader[] = [];
@@ -256,9 +269,14 @@ export function decode(s: Schema, input: Uint8Array): Row[] {
       offsets[0] === 0 && offsets.at(-1) === len - body.at,
       "column offsets",
     );
-    s.fields.forEach((_, i) =>
-      cols.push(new Reader(body.take(offsets[i + 1] - offsets[i]))),
-    );
+    s.fields.forEach((f, i) => {
+      const span = offsets[i + 1] - offsets[i];
+      const required = n * minimum(f, layout);
+      check(span >= required, "short column");
+      if (!f.mode && f.kind <= Kind.Bool)
+        check(span === required, "column length");
+      cols.push(new Reader(body.take(span)));
+    });
     body.end();
   }
   const rows: Row[] = [];

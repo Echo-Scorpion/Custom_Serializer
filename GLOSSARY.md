@@ -39,3 +39,11 @@ A particular revision of an ordered **Batch** within one stream.
 **Delta**
 
 The changes from one **Snapshot** to a later revision of the same stream.
+
+**Schema template**
+
+A zero-row General **Frame** distributed as a trusted description of a **Schema**.
+
+**Stream**
+
+An ordered selection with a stable identity and authorization scope. A change to the selection, order or scope starts a new stream.

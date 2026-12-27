@@ -5,6 +5,9 @@
 - Define versioned records with field IDs, adapters, explicit byte limits and semantic tags.
 - Encode and decode General, Fixed, Compact and Columnar frames.
 - Read text and bytes directly from a frame, reuse output capacity and inspect validated columns.
+- Write mapped records in one pass with General, Compact and Fixed.
+- Refresh owned rows in place, index fixed slots and export a shared schema template.
+- Use optional Serde support for bounded text and missing, null or supplied values.
 - Select a layout from peer capabilities and upgrade older append-only schemas explicitly.
 - Compare snapshots or supply a sorted list of replacements for atomic delta application.
 - Check independent Python and TypeScript implementations against shared Rust frames.

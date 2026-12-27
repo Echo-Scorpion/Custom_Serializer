@@ -1,0 +1,28 @@
+name: Report an encoding or compatibility problem
+description: Show a reproducible mismatch, rejection or incorrect result.
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic data and a minimal schema. Report sensitive issues privately as described in SECURITY.md.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions and platform
+      description: Include the commit, toolchain, operating system and any peer versions.
+    validations:
+      required: true
+  - type: textarea
+    id: case
+    attributes:
+      label: Smallest example that reproduces the problem
+      description: Include layout, field IDs, relevant limits, enabled features and the command you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and observed results
+      description: Include the actual error or differing value, including presence and numeric precision where relevant.
+    validations:
+      required: true

@@ -3,10 +3,10 @@
 use crate::{Error, Field, Kind, Mode, Result, RowWriter, Value};
 
 impl<const L: u8> RowWriter<'_, L> {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn store(&mut self, field: Field, v: Value<'_>) -> Result<()> {
         #[cfg(feature = "compact")]
-        if L == 4 && self.compact(field, v)? {
+        if L == crate::layout::COMPACT && self.compact(field, v)? {
             return Ok(());
         }
         match (field.kind, v) {
@@ -31,14 +31,14 @@ impl<const L: u8> RowWriter<'_, L> {
             _ => Err(Error::SchemaMismatch),
         }
     }
-    #[inline(always)]
-    fn payload(&mut self, field: Field, tag: u8, bytes: &[u8]) -> Result<()> {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn payload(&mut self, field: Field, tag: u8, bytes: &[u8]) -> Result<()> {
         let mode = usize::from(field.mode != Mode::Required);
         let var = matches!(field.kind, Kind::Text | Kind::Bytes) && tag == 2;
         if var {
             field.check_value(bytes.len(), self.limits)?;
         }
-        let width = if L == 2 {
+        let width = if L == crate::layout::FIXED {
             field.slot()?
         } else {
             bytes.len() + if var { 4 } else { 0 }
@@ -55,12 +55,12 @@ impl<const L: u8> RowWriter<'_, L> {
         }
         Ok(())
     }
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn window(&mut self, width: usize) -> Result<&mut [u8]> {
         let start = self.cursor;
         let end = start.checked_add(width).ok_or(Error::Capacity)?;
         if end > self.out.len() {
-            if L == 2 {
+            if L == crate::layout::FIXED {
                 return Err(Error::SchemaMismatch);
             }
             grow(self.out, end, self.limits)?;

@@ -63,3 +63,32 @@ fn decode_into_reuses_owned_fields_and_clears_any_partial_batch_on_error() {
     assert!(General::decode_into_with_limits(&frame, &mut dest, limits).is_err());
     assert!(dest.is_empty());
 }
+
+#[test]
+fn refresh_dispatches_once_for_each_layout_and_discards_stale_results_on_bad_headers() {
+    use custom_serializer::{decode_into, decode_into_with_limits, Layout};
+    let mut dest = vec![part(9), part(10)];
+    let rows = vec![part(1), part(2), part(3)];
+    for format in [
+        Layout::General,
+        Layout::Compact,
+        Layout::Columnar,
+        Layout::Fixed,
+    ]
+    .into_iter()
+    .filter(|l| l.enabled())
+    {
+        let bytes = format.encode(&rows).unwrap();
+        decode_into(&bytes, &mut dest).unwrap();
+        assert_eq!(dest, rows);
+        let limits = Limits {
+            max_rows: 1,
+            ..Limits::default()
+        };
+        assert!(decode_into_with_limits(&bytes, &mut dest, limits).is_err());
+        assert!(dest.is_empty());
+        decode_into(&bytes, &mut dest).unwrap();
+        assert!(decode_into(b"???", &mut dest).is_err());
+        assert!(dest.is_empty());
+    }
+}

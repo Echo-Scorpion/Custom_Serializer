@@ -1,6 +1,6 @@
 # Portable reference codecs
 
-These implementations have no runtime package dependencies. The Python client requires Python 3.11 or later. The TypeScript module uses standard browser primitives, including `bigint`, `TextEncoder` and a strict `TextDecoder`. Node 24 or later runs the TypeScript tests directly. The Rust library remains the performance target.
+These implementations have no runtime package dependencies. The Python client requires Python 3.11 or later. The TypeScript module uses standard browser primitives, including `bigint`, `TextEncoder` and a strict `TextDecoder`. Node 24 or later runs the TypeScript tests directly. Both readers and writers are supported as reference implementations during this preview. The Rust library remains the performance target.
 
 Use field IDs as dictionary or object keys. A missing key represents an omitted field. `None` or `null` represents a cleared field. Every field uses its declared type. Python floats must be `float`, opaque data must be `bytes` and 64-bit integers are ordinary Python integers. JavaScript uses `bigint` for both 64-bit integer kinds and revisions, `Uint8Array` for opaque bytes and `number` for other numeric kinds.
 

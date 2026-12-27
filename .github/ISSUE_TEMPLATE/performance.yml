@@ -1,0 +1,27 @@
+name: Report a performance result
+description: Compare equivalent operations on the same inputs.
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic records and remove private data, paths and tokens from any logs.
+  - type: input
+    id: system
+    attributes:
+      label: CPU, operating system, toolchain, commit and build profile
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload and baseline
+      description: Describe the schema, row count, ownership, layout, conversion, validation and reuse rules for both implementations.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction and measurements
+      description: Supply exact commands, frame sizes, median, p95 and run count. Include reviewed samples when possible.
+    validations:
+      required: true

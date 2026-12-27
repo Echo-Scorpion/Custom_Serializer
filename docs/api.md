@@ -77,3 +77,18 @@ fn dangling() -> Vec<Name<'static>> {
     General::decode(&bytes).unwrap()
 }
 ```
+
+An explicit field bound may narrow a type's capacity. Widening it would let a peer
+produce a value the Rust reader cannot accept.
+
+```compile_fail
+use custom_serializer::{BoundedText, Record, Schema};
+#[derive(Record)]
+#[record(id = 90, version = 1)]
+struct TooWide {
+    #[field(id = 1, max_len = 8)]
+    code: BoundedText<4>,
+}
+const TEMPLATE: Schema = TooWide::SCHEMA;
+fn main() { println!("{TEMPLATE:?}"); }
+```

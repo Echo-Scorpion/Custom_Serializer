@@ -1,3 +1,4 @@
+use crate::layout::{COLUMNAR, COMPACT, FIXED};
 use crate::{Error, Field, Kind, Limits, Mode, Record, Result, Schema, Value};
 
 pub(crate) const HEADER: usize = 24;
@@ -9,44 +10,82 @@ pub struct RowWriter<'out, const L: u8> {
     pub(crate) limits: Limits,
 }
 impl<const L: u8> RowWriter<'_, L> {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn cell(&mut self, field: Field, value: Value<'_>) -> Result<()> {
         self.store(field, value)
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn len32(len: usize) -> Result<[u8; 4]> {
     Ok(u32::try_from(len)
         .map_err(|_| Error::Capacity)?
         .to_le_bytes())
 }
 
-fn descriptor(f: Field) -> [u8; 12] {
-    let mut bytes = [0u8; 12];
-    bytes[..2].copy_from_slice(&f.id.to_le_bytes());
-    bytes[2] = f.kind as u8;
-    bytes[3] = f.mode as u8;
-    bytes[4..8].copy_from_slice(&f.max_len.to_le_bytes());
-    bytes[8..].copy_from_slice(&f.tag.to_le_bytes());
-    bytes
-}
-
-pub(crate) fn header<const L: u8>(schema: Schema, count: usize, out: &mut Vec<u8>) -> Result<()> {
-    out.extend_from_slice(b"CSF1");
-    out.extend_from_slice(&[L, 0]);
-    out.extend_from_slice(
+pub(crate) fn header<'a, R: Record<'a>, const L: u8>(
+    count: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let schema = R::SCHEMA;
+    let mut prefix = [0u8; HEADER];
+    prefix[..4].copy_from_slice(b"CSF1");
+    prefix[4] = L;
+    prefix[6..8].copy_from_slice(
         &u16::try_from(schema.fields.len())
             .map_err(|_| Error::Capacity)?
             .to_le_bytes(),
     );
-    out.extend_from_slice(&schema.id.to_le_bytes());
-    out.extend_from_slice(&schema.version.to_le_bytes());
-    out.extend_from_slice(&len32(count)?);
-    out.extend_from_slice(&[0; 4]);
-    for f in schema.fields {
-        out.extend_from_slice(&descriptor(*f))
+    prefix[8..12].copy_from_slice(&schema.id.to_le_bytes());
+    prefix[12..16].copy_from_slice(&schema.version.to_le_bytes());
+    prefix[16..20].copy_from_slice(&len32(count)?);
+    out.extend_from_slice(&prefix);
+    if R::FIELD_BYTES.len() == schema.fields.len() {
+        out.extend_from_slice(R::FIELD_BYTES.as_flattened());
+    } else {
+        for field in schema.fields {
+            out.extend_from_slice(&field.descriptor())
+        }
     }
+    Ok(())
+}
+
+fn begin<'a, R: Record<'a>, const L: u8>(
+    count: usize,
+    out: &mut Vec<u8>,
+    limits: Limits,
+) -> Result<RowWriter<'_, L>> {
+    R::VALIDATION?;
+    let fields = R::SCHEMA.fields;
+    limits.check(count, fields.len())?;
+    let start = HEADER + 12 * fields.len();
+    limits.frame(start)?;
+    let estimate = if L == FIXED {
+        let total = R::SCHEMA
+            .fixed_width()?
+            .checked_mul(count)
+            .and_then(|n| start.checked_add(n))
+            .ok_or(Error::Capacity)?;
+        limits.frame(total)?;
+        total
+    } else {
+        start.saturating_add(count.saturating_mul(fields.len()).saturating_mul(8))
+    };
+    out.try_reserve(estimate.min(limits.max_frame_bytes))?;
+    header::<R, L>(count, out)?;
+    out.resize(estimate.min(limits.max_frame_bytes), 0);
+    Ok(RowWriter {
+        out,
+        limits,
+        cursor: start,
+    })
+}
+
+fn finish<const L: u8>(writer: RowWriter<'_, L>, start: usize) -> Result<()> {
+    let out = writer.out;
+    out.truncate(writer.cursor);
+    let len = len32(out.len() - start)?;
+    out[20..HEADER].copy_from_slice(&len);
     Ok(())
 }
 
@@ -55,52 +94,45 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8>(
     out: &mut Vec<u8>,
     limits: Limits,
 ) -> Result<()> {
-    R::SCHEMA.validate()?;
-    let fields = R::SCHEMA.fields;
-    limits.check(rows.len(), fields.len())?;
-    let start = HEADER + 12 * fields.len();
-    limits.frame(start)?;
-    let estimate = if L == 2 {
-        let total = R::SCHEMA
-            .fixed_width()?
-            .checked_mul(rows.len())
-            .and_then(|n| start.checked_add(n))
-            .ok_or(Error::Capacity)?;
-        limits.frame(total)?;
-        total
-    } else {
-        start.saturating_add(rows.len().saturating_mul(fields.len()).saturating_mul(8))
-    };
-    out.try_reserve(estimate.min(limits.max_frame_bytes))?;
-    header::<L>(R::SCHEMA, rows.len(), out)?;
-    out.resize(estimate.min(limits.max_frame_bytes), 0);
-    let mut writer = RowWriter::<L> {
-        out,
-        limits,
-        cursor: start,
-    };
+    let mut writer = begin::<R, L>(rows.len(), out, limits)?;
+    let start = writer.cursor;
     #[cfg(feature = "columnar")]
-    if L == 3 {
+    if L == COLUMNAR {
         crate::columnar::encode(rows, &mut writer)?;
     }
-    if L != 3 {
+    if L != COLUMNAR {
         for row in rows {
             row.visit(&mut writer)?;
         }
     }
-    writer.out.truncate(writer.cursor);
-    let len = len32(out.len() - start)?;
-    out[20..HEADER].copy_from_slice(&len);
-    Ok(())
+    finish(writer, start)
 }
 
-#[inline(always)]
+pub(crate) fn encode_iter<'a, R: Record<'a>, const L: u8>(
+    mut rows: impl ExactSizeIterator<Item = R>,
+    out: &mut Vec<u8>,
+    limits: Limits,
+) -> Result<()> {
+    let count = rows.len();
+    let mut writer = begin::<R, L>(count, out, limits)?;
+    let start = writer.cursor;
+    for _ in 0..count {
+        let row = rows.next().ok_or(Error::Invalid("iterator length"))?;
+        row.visit(&mut writer)?;
+    }
+    if rows.next().is_some() {
+        return Err(Error::Invalid("iterator length"));
+    }
+    finish(writer, start)
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
     let (v, tail) = data.split_at_checked(len).ok_or(Error::Truncated)?;
     *data = tail;
     Ok(v)
 }
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn word(data: &mut &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
 }
@@ -111,13 +143,13 @@ fn zero_padding(bytes: &[u8]) -> bool {
     bytes.chunks(64).all(|s| s == &ZERO[..s.len()])
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn get<'a, const L: u8>(
     data: &mut &'a [u8],
     f: Field,
     limits: Limits,
 ) -> Result<Value<'a>> {
-    if L == 2 {
+    if L == FIXED {
         let len = f
             .slot()?
             .checked_add(usize::from(f.mode != Mode::Required))
@@ -131,7 +163,7 @@ pub(crate) fn get<'a, const L: u8>(
     }
     get_plain::<L>(data, f, limits)
 }
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn get_plain<'a, const L: u8>(data: &mut &'a [u8], f: Field, limits: Limits) -> Result<Value<'a>> {
     if f.mode != Mode::Required {
         match take(data, 1)?[0] {
@@ -142,7 +174,7 @@ fn get_plain<'a, const L: u8>(data: &mut &'a [u8], f: Field, limits: Limits) -> 
         }
     }
     #[cfg(feature = "compact")]
-    if L == 4 {
+    if L == COMPACT {
         if let Some(v) = crate::compact::get(data, f, limits)? {
             return Ok(v);
         }
@@ -191,6 +223,7 @@ fn get_plain<'a, const L: u8>(data: &mut &'a [u8], f: Field, limits: Limits) -> 
 pub(crate) fn parse<const L: u8>(
     data: &mut &[u8],
     schema: Schema,
+    cached: &[[u8; 12]],
     limits: Limits,
 ) -> Result<usize> {
     if take(data, 4)? != b"CSF1" {
@@ -206,9 +239,15 @@ pub(crate) fn parse<const L: u8>(
     let count = word(data)? as usize;
     limits.check(count, fields)?;
     let len = word(data)? as usize;
-    for f in schema.fields {
-        if take(data, 12)? != descriptor(*f) {
+    if let Some(prefix) = cached.get(..fields) {
+        if take(data, 12 * fields)? != prefix.as_flattened() {
             return Err(Error::SchemaMismatch);
+        }
+    } else {
+        for field in schema.fields {
+            if take(data, 12)? != field.descriptor() {
+                return Err(Error::SchemaMismatch);
+            }
         }
     }
     if data.len() != len {
@@ -241,19 +280,21 @@ pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
     rows: &mut Vec<R>,
 ) -> Result<()> {
     limits.frame(data.len())?;
-    R::SCHEMA.validate()?;
-    let count = parse::<L>(&mut data, source, limits)?;
+    R::VALIDATION?;
+    let count = parse::<L>(&mut data, source, R::FIELD_BYTES, limits)?;
     limits.check(count, R::SCHEMA.fields.len())?;
-    if L == 2 && source.fixed_width()?.checked_mul(count) != Some(data.len()) {
+    if L == FIXED && source.fixed_width()?.checked_mul(count) != Some(data.len()) {
         return Err(Error::Invalid("fixed payload length"));
     }
-    limits.storage::<R>(count)?;
     #[cfg(feature = "columnar")]
-    if L == 3 {
+    if L == COLUMNAR {
         return crate::columnar::decode::<R, REUSE>(data, count, limits, source, rows);
     }
-    if data.len() < count * source.fields.len() {
-        return Err(Error::Truncated);
+    if L != FIXED {
+        let minimum: usize = source.fields.iter().map(|f| minimum_cell::<L>(*f)).sum();
+        if data.len() < minimum.checked_mul(count).ok_or(Error::Capacity)? {
+            return Err(Error::Truncated);
+        }
     }
     let mut reader = RowReader::<L> {
         row: &mut data,
@@ -269,6 +310,18 @@ pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
     Ok(())
 }
 
+/// Smallest legal encoding, including a null or omission tag when allowed.
+/// Fixed uses an exact payload length instead.
+pub(crate) fn minimum_cell<const L: u8>(field: Field) -> usize {
+    if field.mode != Mode::Required {
+        return 1;
+    }
+    if L == COMPACT && !matches!(field.kind, Kind::F32 | Kind::F64) {
+        return 1;
+    }
+    field.kind.width().unwrap_or(4)
+}
+
 /// Cursor used by generated record implementations. Only the library creates
 /// readers, after checking layout, descriptors and compatibility.
 #[doc(hidden)]
@@ -280,14 +333,14 @@ pub struct RowReader<'r, 'a, const L: u8> {
     pub(crate) index: usize,
 }
 impl<'a, const L: u8> RowReader<'_, 'a, L> {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn cell(&mut self, field: Field) -> Result<Value<'a>> {
         let i = self.index;
         self.index += 1;
         if i >= self.present {
             return Ok(Value::Missing);
         }
-        if L == 3 {
+        if L == COLUMNAR {
             let col = self.columns.get_mut(i).ok_or(Error::SchemaMismatch)?;
             get::<L>(col, field, self.limits)
         } else {
@@ -295,16 +348,21 @@ impl<'a, const L: u8> RowReader<'_, 'a, L> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn fill<R: Record<'a>, const REUSE: bool>(
         &mut self,
         rows: &mut Vec<R>,
         count: usize,
     ) -> Result<()> {
+        self.limits.storage::<R>(count)?;
         if REUSE {
             rows.truncate(count);
         }
-        rows.try_reserve_exact(count - rows.len())?;
+        // An inline record can be much larger than its smallest legal wire
+        // representation. Grow large records as validation makes progress.
+        let large = std::mem::size_of::<R>() > 1024;
+        let additional = count - rows.len();
+        rows.try_reserve_exact(if large { additional.min(8) } else { additional })?;
         if REUSE {
             for row in rows.iter_mut() {
                 self.index = 0;
@@ -316,12 +374,15 @@ impl<'a, const L: u8> RowReader<'_, 'a, L> {
             self.index = 0;
             let row = R::read(self)?;
             self.check_count::<R>()?;
+            if large && rows.len() == rows.capacity() {
+                rows.try_reserve_exact(rows.len().min(count - rows.len()))?;
+            }
             rows.push(row);
         }
         Ok(())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn check_count<R: Record<'a>>(&self) -> Result<()> {
         if self.index != R::SCHEMA.fields.len() {
             return Err(Error::SchemaMismatch);

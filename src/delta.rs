@@ -1,5 +1,6 @@
 //! Contiguous revisions of a stable, ordered selection. A stream ID represents
 //! one selection and authority scope. It is not a credential.
+use crate::layout::GENERAL;
 use crate::wire::{header, len32, take, word};
 use crate::{Error, General, Limits, Record, Result, Value};
 
@@ -148,7 +149,7 @@ impl Delta {
         if base.rows.len() != rows.len() || revision <= base.revision {
             return Err(Error::SnapshotMismatch);
         }
-        R::SCHEMA.validate()?;
+        R::VALIDATION?;
         let fields = R::SCHEMA.fields;
         limits.check(rows.len(), fields.len())?;
         let mut found = Vec::new();
@@ -186,8 +187,8 @@ impl Delta {
         for &index in indices {
             out.extend_from_slice(&len32(index)?)
         }
-        header::<1>(R::SCHEMA, indices.len(), &mut out)?;
-        let mut writer = crate::RowWriter::<1> {
+        header::<R, GENERAL>(indices.len(), &mut out)?;
+        let mut writer = crate::RowWriter::<GENERAL> {
             out: &mut out,
             limits,
             cursor: start,

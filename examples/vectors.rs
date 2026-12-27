@@ -42,7 +42,43 @@ fn emit(name: &str, buf: &[u8]) {
     println!()
 }
 
+// The test driver prefixes each case with its length. Keep allocation bounded
+// and use the same checked public decoder and encoder as a caller.
+fn check_corpus() -> custom_serializer::Result<()> {
+    use std::io::{self, Read};
+    let mut input = io::stdin().lock();
+    let mut verdicts = String::new();
+    let mut size = [0; 4];
+    loop {
+        if input.read(&mut size[..1]).expect("read sample count") == 0 {
+            break;
+        }
+        input
+            .read_exact(&mut size[1..])
+            .expect("read sample prefix");
+        let len = u32::from_le_bytes(size) as usize;
+        assert!(
+            len <= 8192 && verdicts.len() < 100_000,
+            "invalid test corpus size"
+        );
+        let mut data = vec![0; len];
+        input.read_exact(&mut data).expect("read sample");
+        match custom_serializer::decode::<Entry>(&data) {
+            Ok(rows) => {
+                assert_eq!(Layout::peek(&data)?.encode(&rows)?, data);
+                verdicts.push('1');
+            }
+            Err(_) => verdicts.push('0'),
+        }
+    }
+    println!("{verdicts}");
+    Ok(())
+}
+
 fn main() -> custom_serializer::Result<()> {
+    if std::env::args().any(|a| a == "--corpus") {
+        return check_corpus();
+    }
     let mut rows = vec![
         Entry {
             code: "0001-Ø",

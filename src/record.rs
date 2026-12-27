@@ -67,6 +67,15 @@ pub trait Adapter<'de, T> {
     const TAG: u32;
     fn as_value(input: &T) -> Result<Value<'_>>;
     fn from_value(value: Value<'de>) -> Result<T>;
+    #[doc(hidden)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn write_cell<const L: u8>(
+        value: &T,
+        field: Field,
+        writer: &mut crate::RowWriter<'_, L>,
+    ) -> Result<()> {
+        writer.cell(field, Self::as_value(value)?)
+    }
     /// Replace a value during a refresh. Adapters may reuse owned storage.
     fn update(target: &mut T, value: Value<'de>) -> Result<()> {
         *target = Self::from_value(value)?;
@@ -82,6 +91,15 @@ pub trait Wire<'de>: Sized {
     const TAG: u32 = 0;
     fn as_value(&self) -> Result<Value<'_>>;
     fn from_value(value: Value<'de>) -> Result<Self>;
+    #[doc(hidden)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn write_cell<const L: u8>(
+        &self,
+        field: Field,
+        writer: &mut crate::RowWriter<'_, L>,
+    ) -> Result<()> {
+        writer.cell(field, self.as_value()?)
+    }
     /// Replace a value during a refresh. Owned containers can keep their storage.
     #[inline]
     fn update(&mut self, value: Value<'de>) -> Result<()> {
@@ -97,11 +115,11 @@ impl<'de> Wire<'de> for String {
         <&str>::from_value(value)?.clone_into(self);
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Text(self))
     }
-    #[inline(always)]
+    #[inline]
     fn from_value(value: Value<'de>) -> Result<Self> {
         if let Value::Text(s) = value {
             Ok(s.to_owned())
@@ -119,6 +137,13 @@ pub enum Presence<T> {
     Value(T),
 }
 
+impl<T> Presence<T> {
+    /// True only for an omitted field. Suitable for Serde's skip_serializing_if.
+    pub const fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
 /// The null and omission rules in a field descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -132,11 +157,11 @@ macro_rules! primitive {
     ($ty:ty, $k:ident) => {
         impl<'de> Wire<'de> for $ty {
             const KIND: Kind = Kind::$k;
-            #[inline(always)]
+            #[inline]
             fn as_value(&self) -> Result<Value<'_>> {
                 Ok(Value::$k(*self))
             }
-            #[inline(always)]
+            #[inline]
             fn from_value(value: Value<'de>) -> Result<Self> {
                 if let Value::$k(x) = value {
                     Ok(x)
@@ -161,11 +186,11 @@ primitive!(bool, Bool);
 
 impl<'de> Wire<'de> for &'de str {
     const KIND: Kind = Kind::Text;
-    #[inline(always)]
+    #[inline]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Text(self))
     }
-    #[inline(always)]
+    #[inline]
     fn from_value(value: Value<'de>) -> Result<Self> {
         if let Value::Text(s) = value {
             Ok(s)
@@ -176,11 +201,11 @@ impl<'de> Wire<'de> for &'de str {
 }
 impl<'de> Wire<'de> for &'de [u8] {
     const KIND: Kind = Kind::Bytes;
-    #[inline(always)]
+    #[inline]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Bytes(self))
     }
-    #[inline(always)]
+    #[inline]
     fn from_value(value: Value<'de>) -> Result<Self> {
         if let Value::Bytes(v) = value {
             Ok(v)
@@ -196,11 +221,11 @@ impl<'de> Wire<'de> for Vec<u8> {
         Ok(())
     }
     const KIND: Kind = Kind::Bytes;
-    #[inline(always)]
+    #[inline]
     fn as_value(&self) -> Result<Value<'_>> {
         Ok(Value::Bytes(self))
     }
-    #[inline(always)]
+    #[inline]
     fn from_value(value: Value<'de>) -> Result<Self> {
         <&[u8] as Wire>::from_value(value).map(<[u8]>::to_vec)
     }
@@ -222,14 +247,14 @@ impl<'de, T: Wire<'de>> Wire<'de> for Option<T> {
         assert!(matches!(T::MODE, Mode::Required), "nested optional field");
         Mode::Nullable
     };
-    #[inline(always)]
+    #[inline]
     fn as_value(&self) -> Result<Value<'_>> {
         match self {
             Some(t) => t.as_value(),
             None => Ok(Value::Null),
         }
     }
-    #[inline(always)]
+    #[inline]
     fn from_value(v: Value<'de>) -> Result<Self> {
         if v == Value::Null {
             Ok(None)
@@ -256,7 +281,7 @@ impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
         assert!(matches!(T::MODE, Mode::Required), "nested optional field");
         Mode::Optional
     };
-    #[inline(always)]
+    #[inline]
     fn as_value(&self) -> Result<Value<'_>> {
         match self {
             Self::Missing => Ok(Value::Missing),
@@ -264,7 +289,7 @@ impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
             Self::Value(t) => t.as_value(),
         }
     }
-    #[inline(always)]
+    #[inline]
     fn from_value(v: Value<'de>) -> Result<Self> {
         match v {
             Value::Missing => Ok(Self::Missing),
@@ -277,6 +302,13 @@ impl<'de, T: Wire<'de>> Wire<'de> for Presence<T> {
 /// A row that can be accessed and constructed in increasing field-ID order.
 pub trait Record<'de>: Sized {
     const SCHEMA: Schema;
+    /// Precomputed descriptors from the derive macro. Manual implementations
+    /// can use the generated-on-demand default.
+    #[doc(hidden)]
+    const FIELD_BYTES: &'static [[u8; 12]] = &[];
+    #[doc(hidden)]
+    const VALIDATION: Result<()> = Self::SCHEMA.validate();
+
     /// Layout preference used for automatic selection.
     const PREFERRED: crate::Layout = crate::Layout::General;
     fn field(&self, index: usize) -> Result<Value<'_>>;
@@ -312,7 +344,7 @@ pub trait Record<'de>: Sized {
 }
 impl Kind {
     /// Byte width of a scalar in the uncompressed layouts.
-    pub fn width(self) -> Option<usize> {
+    pub const fn width(self) -> Option<usize> {
         match self {
             Self::Text | Self::Bytes => None,
             Self::U8 | Self::I8 | Self::Bool => Some(1),
@@ -324,6 +356,27 @@ impl Kind {
 }
 
 impl Field {
+    /// Canonical twelve-byte descriptor used by the version-one format.
+    pub const fn descriptor(self) -> [u8; 12] {
+        let id = self.id.to_le_bytes();
+        let length = self.max_len.to_le_bytes();
+        let tag = self.tag.to_le_bytes();
+        [
+            id[0],
+            id[1],
+            self.kind as u8,
+            self.mode as u8,
+            length[0],
+            length[1],
+            length[2],
+            length[3],
+            tag[0],
+            tag[1],
+            tag[2],
+            tag[3],
+        ]
+    }
+
     pub(crate) fn check_value(self, n: usize, limits: crate::Limits) -> Result<()> {
         limits.value(n)?;
         if self.max_len > 0 && n > self.max_len as usize {
@@ -346,7 +399,8 @@ impl Field {
 }
 
 impl Schema {
-    pub(crate) fn validate(self) -> Result<()> {
+    /// Validate stable IDs, field ordering and scalar bounds.
+    pub const fn validate(self) -> Result<()> {
         if self.id == 0
             || self.version == 0
             || self.fields.is_empty()
@@ -355,7 +409,10 @@ impl Schema {
             return Err(Error::Invalid("schema"));
         }
         let mut last = 0;
-        for field in self.fields {
+        let mut i = 0;
+        while i < self.fields.len() {
+            let field = self.fields[i];
+            i += 1;
             if field.id <= last || (field.max_len > 0 && field.kind.width().is_some()) {
                 return Err(Error::Invalid("field descriptor"));
             }
