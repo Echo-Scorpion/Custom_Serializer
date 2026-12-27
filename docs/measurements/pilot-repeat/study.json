@@ -14,10 +14,10 @@
   "rustc": "rustc 1.93.0 (254b59607 2026-01-19)",
   "profile": "release",
   "packages": true,
-  "clients": "e7d5cae5f4df5813a4e98daa3466986af7c12a396c119c0a017f7d26fc5f6be5",
+  "clients": "8d160ba473d1f3c592df3e9e0da31f0478f8926bbe71c4fb9d8c84a2a9895a29",
   "extra": {
     "orjson": "3.13.0",
     "msgspec": "0.23.0"
   },
-  "sample_sha256": "cac9c971330b64adb15c7cc78ce914cfdd0b2b90f09156aeb708893950f48ad9"
+  "sample_sha256": "28eb8b966aaf377ab34d40499f48d9ca23c591cc53b261b1874811db8a9fa7bc"
 }
