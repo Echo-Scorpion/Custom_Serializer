@@ -114,7 +114,19 @@ The tool checks Cargo's two package archives with a temporary local dependency o
 
 The source ZIP uses a stable entry order, timestamp and file mode. It normalizes UTF-8 text to LF and preserves the compressed samples byte for byte. Entries use the ZIP store method so different Deflate implementations can reproduce the same ZIP from identical inputs. This adds some space for source text and avoids compressing files again. Compare source ZIP checksums separately from the two Cargo archives, which also contain Cargo-generated metadata.
 
-The [CI workflow](../.github/workflows/ci.yml) checks supported Rust versions, portable vectors and project quality. The [delivery workflow](../.github/workflows/release.yml) verifies a versioned, private release candidate. Pushing an existing reviewed commit under a version tag such as `v0.2.0` in this private repository builds and checks the archives. The workflow retains a candidate artifact for seven days. Only a manual run against the exact version tag with `create_draft` enabled grants a separate job write access and creates a [draft release](https://cli.github.com/manual/gh_release_create). GitHub [requires the workflow on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) to dispatch it manually. No step publishes a release or writes to a public registry. Before a public release choose a license, confirm package names, review all included files, audit dependencies and establish a stability policy. Use an exact reviewed commit and retain the verification logs.
+## Verify the release across platforms
+
+The [CI workflow](../.github/workflows/ci.yml) checks supported Rust versions, portable vectors and project quality. The [delivery workflow](../.github/workflows/release.yml) runs on private version tags such as `v0.2.0`. It builds native packages on x64 Windows for CPython 3.13 and 3.14 and on x86-64 Linux for CPython 3.13. Each job installs and tests its own clients, checks the browser demo and rebuilds its native wheel from source.
+
+The assembly job downloads [each artifact into its own directory](https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/README.md#download-all-artifacts). It checks the outer checksum, embedded manifest and native platform of each candidate. Every shared file, including both Rust crates, must match byte for byte across all three builds. The assembly then creates a portable ZIP using only those shared files. It preserves the three original native archives and writes one SHA256SUMS for the four downloads. The resulting private candidate is retained for seven days.
+
+To rehearse assembly locally, put the three candidate directories from the same reviewed commit under separate names. Run the following from the checkout used to build them.
+
+```sh
+python tools/candidate.py --combine target/linux313/candidate target/windows313/candidate target/windows314/candidate --output target/downloads
+```
+
+Only a manual run against the exact version tag with `create_draft` enabled grants a separate job write access and creates a [draft release](https://cli.github.com/manual/gh_release_create). GitHub [requires the workflow on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) to dispatch it manually. No step publishes a release or writes to a public registry. Before a public release choose a license, confirm package names, review all included files, audit dependencies and establish a stability policy. Use an exact reviewed commit and retain the verification logs.
 
 Keep [Cargo include patterns](https://doc.rust-lang.org/cargo/reference/manifest.html#the-exclude-and-include-fields) anchored to each crate root. A bare filename can also pick up files with the same name inside local dependencies. Inspect both file lists with `cargo package --list --locked -p custom-serializer` and `cargo package --list --locked -p custom-serializer-derive`. The package verifier also checks extracted paths against the distribution list.
 

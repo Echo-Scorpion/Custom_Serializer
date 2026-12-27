@@ -20,7 +20,24 @@ concurrency:
 jobs:
   verify:
     if: github.event.repository.private && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: ubuntu-latest
+    name: Verify ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux313
+            os: ubuntu-latest
+            python: '3.13'
+            browser: chrome
+          - target: windows313
+            os: windows-latest
+            python: '3.13'
+            browser: msedge
+          - target: windows314
+            os: windows-latest
+            python: '3.14'
+            browser: msedge
     timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: '1.93.0'
@@ -32,7 +49,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.13'
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: tools/build-requirements.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -48,26 +67,58 @@ jobs:
         env:
           PYO3_PYTHON: python
       - run: python tools/check.py --jobs 2 --typecheck --stress
+        if: matrix.target != 'windows314'
       - name: Exercise the optimized benchmark without a timing gate
+        if: matrix.target == 'linux313'
         run: |
           python tools/bench.py --quick --runs 1 --output target/smoke
           python tools/bench.py --verify target/smoke
           python tools/bench.py --index --runs 1 --output target/index-smoke
           python tools/bench.py --verify target/index-smoke
       - name: Build verified source, installed clients and offline replay
+        shell: bash
         run: |
-          python tools/build.py --tag "$GITHUB_REF_NAME" --output target/distribution --native --fast-json --stress --browser chrome
+          python tools/build.py --tag "$GITHUB_REF_NAME" --output target/distribution --native --fast-json --stress --browser ${{ matrix.browser }}
           python tools/candidate.py --verify target/distribution/candidate/*.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: private-candidate
+          name: native-${{ matrix.target }}
           path: target/distribution/candidate/
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  assemble:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: target/inputs
+          merge-multiple: false
+      - name: Require identical shared files and produce portable and native downloads
+        run: |
+          python tools/candidate.py --combine target/inputs/native-linux313 target/inputs/native-windows313 target/inputs/native-windows314 --output target/downloads
+          cd target/downloads
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: private-candidate
+          path: target/downloads/
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
 
   draft:
-    needs: verify
+    needs: assemble
     if: github.event_name == 'workflow_dispatch' && inputs.create_draft && github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 5

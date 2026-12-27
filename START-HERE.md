@@ -4,6 +4,8 @@ Open `inventory.html` in a current browser to try the read-only inventory demo. 
 
 ## Use the project
 
+The portable download works on every supported platform. The other downloads add one CPython accelerator. Choose `cp313` for Python 3.13 or `cp314` for Python 3.14 on Windows x64. On x86-64 Linux, choose `cp313` with a compatible manylinux tag. If pip rejects the native wheel, use the portable wheel and the same schema.
+
 - Extract `custom-serializer-0.2.0-source.zip` and start with `README.md`. Run `cargo test --workspace --all-features --locked` there. Use a path dependency on the source tree for Rust projects. The two separate Cargo archives are private packaging checks.
 - Use the Python wheel ending in `py3-none-any.whl` with Python 3.11 or newer. A native wheel, if present, accelerates General on the platform and CPython ABI indicated by its filename. The portable client works alone. See `bindings/README.md` inside the source archive.
 - The npm tarball contains ESM and TypeScript declarations. Install with `npm install --ignore-scripts ./custom-serializer-reference-0.2.0.tgz`. Use Node 24 for the development tools.

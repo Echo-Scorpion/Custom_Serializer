@@ -17,6 +17,88 @@ from tools import bench, candidate, client_packages, interop, package, pilot_res
 
 
 class PrivateCandidate(unittest.TestCase):
+    def make_variant(self, root, target, overrides=None):
+        folder = root / target
+        folder.mkdir()
+        tag = candidate.VERSION
+        name = f"custom-serializer-{tag}-{target}.zip"
+        files = {path: path.encode() for path in candidate.FIXED}
+        files[f"custom_serializer_native-{tag}-{target}.whl"] = target.encode()
+        files.update(overrides or {})
+        path = folder / name
+        candidate.save(path, files)
+        (folder / candidate.MANIFEST).write_bytes(
+            candidate.digest(path.read_bytes(), name).encode("ascii")
+        )
+        return folder
+
+    def test_delivery_has_a_single_portable_copy_and_all_native_builds(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            folders = [
+                self.make_variant(root, target)
+                for target in (
+                    "cp313-cp313-win_amd64",
+                    "cp314-cp314-win_amd64",
+                    "cp313-cp313-manylinux_2_34_x86_64",
+                )
+            ]
+            output = root / "delivery"
+            candidate.combine(folders, output)
+            files = sorted(output.glob("*.zip"))
+            self.assertEqual(len(files), 4)
+            for file in files:
+                candidate.verify(file)
+            with zipfile.ZipFile(next(output.glob("*-portable.zip"))) as z:
+                self.assertEqual(
+                    set(z.namelist()), candidate.FIXED | {candidate.MANIFEST}
+                )
+                for name in candidate.FIXED:
+                    self.assertEqual(z.read(name), name.encode())
+            for folder in folders:
+                file = next(folder.glob("*.zip"))
+                self.assertEqual((output / file.name).read_bytes(), file.read_bytes())
+            expected = "".join(candidate.digest(f.read_bytes(), f.name) for f in files)
+            self.assertEqual(
+                (output / candidate.MANIFEST).read_bytes(), expected.encode("ascii")
+            )
+            with self.assertRaisesRegex(ValueError, "new"):
+                candidate.combine(folders, output)
+
+    def test_delivery_rejects_mixed_sources_duplicates_and_stale_manifests(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            a = self.make_variant(root, "cp313-cp313-win_amd64")
+            b = self.make_variant(root, "cp314-cp314-win_amd64")
+            c = self.make_variant(
+                root,
+                "cp313-cp313-manylinux_2_34_x86_64",
+                {"inventory.html": b"changed"},
+            )
+            bad = self.make_variant(root, "cp310-cp310-win_amd64")
+            output = root / "must-not-exist"
+            for folders in ([a, b, c], [a, b, a], [a, b], [a, b, bad]):
+                with self.subTest(folders=folders), self.assertRaises(ValueError):
+                    candidate.combine(folders, output)
+                self.assertFalse(output.exists())
+            ok = self.make_variant(root, "cp313-cp313-manylinux_2_28_x86_64")
+            (ok / candidate.MANIFEST).write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                candidate.combine([a, b, ok], output)
+            self.assertFalse(output.exists())
+
+    def test_variant_filename_must_match_the_native_wheel(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = self.make_variant(Path(work), "cp313-cp313-win_amd64")
+            original = next(folder.glob("*.zip"))
+            wrong = original.with_name(original.name.replace("cp313", "cp314"))
+            original.rename(wrong)
+            (folder / candidate.MANIFEST).write_bytes(
+                candidate.digest(wrong.read_bytes(), wrong.name).encode("ascii")
+            )
+            with self.assertRaisesRegex(ValueError, "native wheel"):
+                candidate.read_variant(folder)
+
     def test_candidate_can_be_checked_offline_and_excludes_unrelated_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

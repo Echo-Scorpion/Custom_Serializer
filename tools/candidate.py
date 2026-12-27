@@ -2,6 +2,8 @@
 
 import argparse
 import hashlib
+import io
+import re
 import shutil
 import tempfile
 import zipfile
@@ -20,6 +22,11 @@ SOURCE = {f"{name}-{VERSION}.crate" for name in package.NAMES} | {
 }
 FIXED = {*SOURCE, clients.WHEEL, clients.NPM, "inventory.html", "START-HERE.md"}
 MANIFEST = "SHA256SUMS"
+RELEASE_TARGETS = (
+    r"cp313-cp313-manylinux_2_\d+_x86_64",
+    "cp313-cp313-win_amd64",
+    "cp314-cp314-win_amd64",
+)
 
 
 def catalog(native, entries):
@@ -64,9 +71,72 @@ def verify(path):
             for entry in z.infolist()
         ):
             raise ValueError("unexpected candidate entry")
-        sums = "".join(digest(z.read(name), name) for name in sorted(names))
+        files = {name: z.read(name) for name in sorted(names)}
+        sums = "".join(digest(data, name) for name, data in files.items())
         if sums.encode("ascii") != z.read(MANIFEST):
             raise ValueError("candidate content changed")
+        return files
+
+
+def read_variant(folder):
+    members = list(folder.iterdir())
+    archives = [p for p in members if p.suffix == ".zip"]
+    if (
+        len(archives) != 1
+        or set(members) != {archives[0], folder / MANIFEST}
+        or any(p.is_symlink() or not p.is_file() for p in members)
+    ):
+        raise ValueError("expected a single candidate ZIP and checksum")
+    path = archives[0]
+    data = path.read_bytes()
+    expected = digest(data, path.name).encode("ascii")
+    if (folder / MANIFEST).read_bytes() != expected:
+        raise ValueError("native archive checksum mismatch")
+    files = verify(io.BytesIO(data))
+    wheels = set(files) - FIXED
+    if len(wheels) != 1:
+        raise ValueError("native candidate required")
+    wheel = wheels.pop()
+    platform = wheel.removeprefix(f"custom_serializer_native-{VERSION}-").removesuffix(
+        ".whl"
+    )
+    if path.name != f"custom-serializer-{VERSION}-{platform}.zip":
+        raise ValueError("archive does not match its native wheel")
+    del files[wheel]
+    return platform, path.name, data, files
+
+
+def combine(folders, dest):
+    """Require identical shared bytes from every platform before collecting a release."""
+    if dest.exists():
+        raise ValueError("choose a new release destination")
+    remaining = set(RELEASE_TARGETS)
+    shared = None
+    with tempfile.TemporaryDirectory(prefix="serializer-delivery-") as work:
+        stage = Path(work)
+        for folder in folders:
+            platform, name, data, files = read_variant(folder)
+            target = next((p for p in remaining if re.fullmatch(p, platform)), None)
+            if target is None:
+                raise ValueError(f"unexpected or duplicate platform {platform}")
+            remaining.remove(target)
+            if shared is None:
+                shared = files
+            elif files != shared:
+                changed = sorted(n for n in FIXED if files[n] != shared[n])
+                raise ValueError(f"shared files differ on {platform}: {changed}")
+            (stage / name).write_bytes(data)
+        if remaining:
+            raise ValueError("missing release platforms")
+        portable = stage / f"custom-serializer-{VERSION}-portable.zip"
+        save(portable, shared)
+        verify(portable)
+        checks = "".join(
+            digest(p.read_bytes(), p.name) for p in sorted(stage.glob("*.zip"))
+        )
+        (stage / MANIFEST).write_bytes(checks.encode("ascii"))
+        shutil.copytree(stage, dest)
+    print("Verified all native and portable downloads")
 
 
 def assemble(source, packages, demo, dest, native):
@@ -124,18 +194,31 @@ def main():
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument(
+        "--combine",
+        type=Path,
+        nargs=len(RELEASE_TARGETS),
+        help="Combine the verified Linux and Windows candidate folders and derive one portable ZIP",
+    )
+    parser.add_argument(
         "--verify",
         type=Path,
         help="Verify the contents of a candidate ZIP without extracting or installing anything",
     )
     opt = parser.parse_args()
-    if opt.verify:
+    assembly = (opt.source, opt.clients, opt.demo)
+    if opt.combine:
+        if not opt.output or any(assembly) or opt.verify or opt.native:
+            parser.error("use --combine with only --output")
+        combine(opt.combine, opt.output)
+    elif opt.verify:
         verify(opt.verify)
         print("Verified all embedded files")
-    elif all((opt.source, opt.clients, opt.demo, opt.output)):
+    elif all(assembly) and opt.output:
         assemble(opt.source, opt.clients, opt.demo, opt.output, opt.native)
     else:
-        parser.error("supply --source --clients --demo --output or --verify")
+        parser.error(
+            "supply --source --clients --demo --output, --combine with --output, or --verify"
+        )
 
 
 if __name__ == "__main__":
