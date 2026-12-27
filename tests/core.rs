@@ -131,3 +131,33 @@ fn disabled_layouts_are_recognized_but_never_silently_substituted() {
         assert!(output.is_empty());
     }
 }
+
+#[test]
+fn decoding_one_requires_exactly_one_complete_record() {
+    let one = General::encode(&[Count(43)]).unwrap();
+    assert_eq!(General::decode_one::<Count>(&one).unwrap(), Count(43));
+    for invalid in [
+        General::encode::<Count>(&[]).unwrap(),
+        General::encode(&[Count(43), Count(44)]).unwrap(),
+    ] {
+        assert_eq!(
+            General::decode_one::<Count>(&invalid),
+            Err(Error::Invalid("expected one record")),
+        );
+    }
+    let limits = Limits {
+        max_row_storage: 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        General::decode_one_with_limits::<Count>(&one, limits),
+        Err(Error::Limit("row storage"))
+    );
+    let mut extra = one;
+    extra[20..24].copy_from_slice(&3_u32.to_le_bytes());
+    extra.push(0);
+    assert_eq!(
+        General::decode_one::<Count>(&extra),
+        Err(Error::Invalid("trailing bytes"))
+    );
+}

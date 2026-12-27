@@ -111,19 +111,63 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8>(
     Ok(())
 }
 
-fn split(mut data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u8]>> {
-    let fields = schema.fields;
-    let mut dir = take(&mut data, 4 * (fields.len() + 1))?;
-    if word(&mut dir)? != 0 {
-        return Err(Error::Invalid("column start"));
+// Walk directory entries in order for a batch. The reader keeps the
+// resulting slices so each row can resume reading each column.
+pub(crate) struct Directory<'a> {
+    offsets: &'a [u8],
+    data: &'a [u8],
+    start: usize,
+}
+
+impl<'a> Directory<'a> {
+    #[inline]
+    pub(crate) fn new(mut data: &'a [u8], fields: usize) -> Result<Self> {
+        let mut offsets = take(&mut data, 4 * (fields + 1))?;
+        if word(&mut offsets)? != 0 {
+            return Err(Error::Invalid("column start"));
+        }
+        let end = offsets.last_chunk::<4>().ok_or(Error::Truncated)?;
+        if u32::from_le_bytes(*end) as usize != data.len() {
+            return Err(Error::Invalid("column end"));
+        }
+        Ok(Self {
+            offsets,
+            data,
+            start: 0,
+        })
     }
-    let mut out = Vec::with_capacity(fields.len());
-    let mut start = 0;
-    for field in fields {
-        let end = word(&mut dir)? as usize;
-        let col = data
-            .get(start..end)
+
+    #[inline]
+    fn next(&mut self) -> Result<&'a [u8]> {
+        let end = word(&mut self.offsets)? as usize;
+        let col = self
+            .data
+            .get(self.start..end)
             .ok_or(Error::Invalid("column offset"))?;
+        self.start = end;
+        Ok(col)
+    }
+}
+
+// The outer bounds were checked when the reader was constructed.
+// Each pair is checked independently so the offsets never index unchecked data.
+#[inline]
+pub(crate) fn single_cell(mut data: &[u8], fields: usize, index: usize) -> Result<&[u8]> {
+    let offsets = take(&mut data, 4 * (fields + 1))?;
+    let mut pair = offsets
+        .get(4 * index..)
+        .ok_or(Error::Invalid("column offset"))?;
+    let start = word(&mut pair)? as usize;
+    let end = word(&mut pair)? as usize;
+    data.get(start..end).ok_or(Error::Invalid("column offset"))
+}
+
+fn split(data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u8]>> {
+    let fields = schema.fields;
+    let mut directory = Directory::new(data, fields.len())?;
+    let mut out = Vec::with_capacity(fields.len());
+    for field in fields {
+        let col = directory.next()?;
         let minimum = crate::wire::minimum_cell::<COLUMNAR>(*field)
             .checked_mul(count)
             .ok_or(Error::Capacity)?;
@@ -137,10 +181,6 @@ fn split(mut data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u8]>> {
             return Err(Error::Invalid("column length"));
         }
         out.push(col);
-        start = end;
-    }
-    if start != data.len() {
-        return Err(Error::Invalid("column end"));
     }
     Ok(out)
 }

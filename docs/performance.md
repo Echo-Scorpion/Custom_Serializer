@@ -4,24 +4,40 @@ The target is at least 10× for each operation against a named baseline. Track e
 
 ## Results on the development laptop
 
-**The across-the-board 10× goal remains open.** On the synthetic 200-row page, General wrote fresh frames **11.17× / 11.26×** as fast as Serde JSON and decoded borrowed rows **13.80× / 13.99×** as fast. Decoding into fresh strings reached 4.16× / 4.07×. Refreshing existing strings reached 11.31× / 11.74×. The two figures in each pair are from the **primary / repeat** studies.
+**The across-the-board 10× goal remains open.** On the synthetic 200-row page, General wrote fresh frames **10.68× / 10.61×** as fast as Serde JSON and decoded borrowed rows **12.95× / 13.17×** as fast. Decoding into fresh strings reached 4.23× / 4.24×. Refreshing existing strings reached 11.76× / 11.44×. The two figures in each pair are from the **primary / repeat** studies.
 
 [Primary table](measurements/primary/summary.csv) · [Repeat table](measurements/repeat/summary.csv) · [Primary samples](measurements/primary/samples.csv.gz) · [Repeat samples](measurements/repeat/samples.csv.gz)
 
 ### How often did we meet 10×?
 
-Each row counts comparisons against the equivalent JSON operation. The first threshold column counts cases whose typical result cleared 10× in both studies. The next counts those that did so in **every** individual process. The last column applies the same test to the 95th percentile. The count excludes Postcard, the JSON baseline and the two copy controls.
+Each row counts comparisons against JSON. Codec cases use the equivalent JSON operation. Update cases compare sending and applying changes with refreshing the entire page. The first threshold column counts cases whose typical result cleared 10× in both studies. The next counts those that did so in **every** individual process. The last column applies the same test to the 95th percentile. The count excludes Postcard, the JSON baseline and the two copy controls.
 
 | Comparisons | Total | Both study medians ≥10× | All ten run medians ≥10× | All ten p95s ≥10× |
 | --- | ---: | ---: | ---: | ---: |
-| 1 row | 56 | 3 | 1 | 0 |
-| 16 rows | 56 | 40 | 35 | 23 |
-| 200 rows | 56 | 43 | 32 | 16 |
-| 4,096 rows | 56 | 39 | 28 | 8 |
-| All codec operations | 224 | 125 | 96 | 47 |
-| Page updates, separate study group | 66 | 42 | 41 | 37 |
+| 1 row | 56 | 1 | 1 | 1 |
+| 16 rows | 56 | 33 | 25 | 19 |
+| 200 rows | 56 | 29 | 23 | 18 |
+| 4,096 rows | 56 | 34 | 24 | 10 |
+| All codec operations | 224 | 97 | 73 | 48 |
+| Page updates, separate study group | 66 | 42 | 40 | 34 |
 
-These operations share code, input data and one machine. The counts cannot predict the percentage of real requests that will meet the target. The separate [change-budget sweep](#choosing-a-change-budget) varies the location and number of updates on a single page size. Its results are excluded from these totals.
+These operations share code, input data and one machine. The [single-record study](#when-the-response-must-contain-exactly-one-record) and the [change-budget sweep](#choosing-a-change-budget) appear separately and are excluded from these totals. The counts cannot predict the percentage of real requests that will meet the target.
+
+### What do specialized layouts add?
+
+Each size has 14 tasks that General can perform. Twelve combine three ownership models with writing, writing into a reusable buffer, reading and refreshing. Two more include conversion. The column scan, single-record study and updates are separate. A task counts once, regardless of how many layouts meet the target.
+
+For each task, choose the layout with the highest unrounded median gain over JSON in the primary study. Break exact ties in order of General, Fixed, Compact and Columnar. Columnar cannot stream the conversion. Keep that choice for the repeat study. Every count below requires at least 10× against the equivalent JSON operation in both studies. The last column shows the best possible coverage with hindsight, using one layout per task.
+
+| Rows | Tasks | General alone | Chosen on first study | Any one layout |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 14 | 1 | 1 | 1 |
+| 16 | 14 | 10 | 11 | 11 |
+| 200 | 14 | 10 | 11 | 11 |
+| 4,096 | 14 | 11 | 11 | 11 |
+| All sizes | 56 | 32 | 34 | 34 |
+
+The primary study selected Fixed for 31 tasks, General for 24 and Compact for one. General alone covered 32 tasks. Fixed added two more by converting and writing 16 and 200 records directly from an iterator. All 32 tasks that reached 10× with General still reached it with the chosen layout. On the repeat alone, 36 choices reached 10× compared with 34 for General. This is a check on the same inputs and laptop. It cannot predict a new schema or client. The selection considers CPU time only. A payload limit, indexed lookup or column scan can justify a different choice.
 
 ### General with borrowed strings
 
@@ -29,10 +45,10 @@ These use a fresh output vector in both directions. Small frames pay for their h
 
 | Rows | General bytes | JSON bytes | Write vs JSON | Read vs JSON |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 293 | 234 | 4.25× / 4.31× | 7.12× / 7.15× |
-| 16 | 1,894 | 3,918 | 14.70× / 15.04× | 15.82× / 15.22× |
-| 200 | 21,363 | 49,681 | 11.17× / 11.26× | 13.80× / 13.99× |
-| 4,096 | 433,666 | 1,029,941 | 13.40× / 13.70× | 15.83× / 15.58× |
+| 1 | 293 | 234 | 4.05× / 4.06× | 6.29× / 6.29× |
+| 16 | 1,894 | 3,918 | 12.33× / 12.31× | 13.68× / 13.37× |
+| 200 | 21,363 | 49,681 | 10.68× / 10.61× | 12.95× / 13.17× |
+| 4,096 | 433,666 | 1,029,941 | 12.37× / 12.37× | 13.72× / 14.20× |
 
 ### All four layouts with borrowed strings at 200 rows
 
@@ -40,10 +56,16 @@ The JSON page is 49,681 bytes. Postcard uses 15,777 bytes. Gains against Postcar
 
 | Layout | Bytes | Write vs JSON | Read vs JSON | Write vs Postcard | Read vs Postcard |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| General | 21,363 | 11.17× / 11.26× | 13.80× / 13.99× | 2.11× / 2.09× | 2.03× / 1.97× |
-| Fixed | 33,804 | 12.76× / 13.16× | 11.90× / 11.83× | 2.42× / 2.39× | 1.73× / 1.69× |
-| Compact | 15,979 | 10.45× / 10.60× | 12.10× / 12.12× | 1.97× / 1.99× | 1.78× / 1.60× |
-| Columnar | 21,427 | 10.02× / 10.39× | 10.83× / 11.21× | 1.91× / 1.93× | 1.60× / 1.35× |
+| General | 21,363 | 10.68× / 10.61× | 12.95× / 13.17× | 1.86× / 1.99× | 1.63× / 1.64× |
+| Fixed | 33,804 | 12.54× / 12.31× | 9.89× / 10.06× | 2.18× / 2.30× | 1.24× / 1.23× |
+| Compact | 15,979 | 9.98× / 9.71× | 10.65× / 11.18× | 1.73× / 1.83× | 1.37× / 1.35× |
+| Columnar | 21,427 | 9.88× / 9.65× | 9.78× / 10.05× | 1.73× / 1.79× | 1.28× / 1.24× |
+
+### How does this compare with another binary format?
+
+Of the 224 batch comparisons, 220 have a Postcard baseline. The four quantity scans use only JSON as a control. Across both studies, Custom Serializer won 189 of those 220 comparisons on median elapsed time and Postcard won 23. The other eight had a tie or a different winner on the repeat. **None reached 10× against Postcard in both studies.** Ranking each comparison by the lower of its two gains, the best result came from writing 16 inline records with Fixed at 4.48× / 4.67×. Postcard uses a schema known to both peers and omits the field descriptors.
+
+The difference also depends on the operation. For fresh writes all 48 comparisons favored Custom Serializer in both studies. For fresh reads 36 of 48 did. A client that already uses a binary format should measure that path directly.
 
 ### Ownership, conversion and variability at 200 rows
 
@@ -51,17 +73,36 @@ The two time columns show the median elapsed time per page in microseconds. The 
 
 | Operation | Time in µs | JSON in µs | Median gain | Lowest run | p95 gain |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| General write | 9.70 / 9.70 | 107.20 / 111.20 | 11.17× / 11.26× | 10.94× | 11.06× / 11.88× |
-| General read | 12.80 / 14.00 | 179.40 / 195.00 | 13.80× / 13.99× | 12.88× | 12.45× / 12.58× |
-| General read into fresh strings | 70.00 / 63.70 | 291.10 / 261.70 | 4.16× / 4.07× | 3.75× | 4.20× / 4.02× |
-| General refresh existing strings | 17.40 / 14.40 | 181.40 / 160.90 | 11.31× / 11.74× | 10.43× | 10.59× / 11.87× |
-| General read into inline text | 19.30 / 17.90 | 202.40 / 195.60 | 10.85× / 10.88× | 10.02× | 9.68× / 9.61× |
-| Fixed read into inline text | 20.30 / 19.70 | 202.40 / 195.60 | 9.87× / 9.93× | 8.20× | 8.59× / 9.39× |
-| General convert and write | 15.10 / 14.80 | 141.30 / 151.60 | 9.86× / 10.19× | 9.11× | 9.45× / 9.90× |
-| General stream and write | 10.30 / 10.40 | 109.50 / 108.80 | 10.55× / 10.16× | 9.88× | 9.61× / 10.27× |
-| Columnar quantity scan | 10.30 / 9.90 | 134.40 / 121.80 | 12.04× / 12.10× | 10.46× | 11.34× / 11.55× |
+| General write | 14.10 / 14.00 | 149.70 / 146.50 | 10.68× / 10.61× | 10.34× | 10.97× / 9.34× |
+| General read | 19.90 / 19.80 | 272.00 / 255.50 | 12.95× / 13.17× | 12.60× | 12.53× / 13.23× |
+| General read into fresh strings | 93.00 / 95.10 | 393.40 / 400.00 | 4.23× / 4.24× | 3.88× | 4.11× / 4.15× |
+| General refresh existing strings | 22.80 / 22.10 | 269.20 / 261.90 | 11.76× / 11.44× | 10.79× | 11.26× / 10.71× |
+| General read into inline text | 30.40 / 28.40 | 295.30 / 279.40 | 9.67× / 9.87× | 9.47× | 9.96× / 9.53× |
+| Fixed read into inline text | 35.40 / 34.40 | 295.30 / 279.40 | 8.31× / 8.12× | 7.97× | 8.03× / 8.59× |
+| General convert and write | 16.40 / 16.80 | 157.90 / 173.70 | 9.40× / 10.34× | 8.79× | 9.25× / 7.08× |
+| General stream and write | 15.60 / 15.50 | 147.30 / 149.10 | 9.68× / 9.66× | 8.84× | 9.90× / 10.20× |
+| Columnar quantity scan | 18.50 / 18.00 | 200.90 / 184.10 | 10.53× / 10.55× | 9.97× | 11.15× / 11.62× |
 
-Cloning 200 prebuilt owned records took **49.30 / 46.40 µs**. Decoding a General frame into fresh owned records took 70.00 / 63.70 µs. Each result creates 800 new strings. Reusing those strings reduced the General refresh to 17.40 / 14.40 µs. For one record, copying an already encoded General frame into a fresh buffer took 0.057 / 0.056 µs, compared with 0.109 / 0.109 µs to encode it and 0.468 / 0.471 µs for JSON.
+Cloning 200 prebuilt owned records took **74.80 / 76.40 µs**. Decoding a General frame into fresh owned records took 93.00 / 95.10 µs. Each result creates 800 new strings. Based on the displayed JSON medians, the time budget for a 10× gain over the fresh JSON read was 39.34 / 40.00 µs per page. The clone control alone exceeded this budget. It illustrates the cost of this ownership choice on this machine, without establishing a theoretical limit. Reusing those strings reduced the General refresh to 22.80 / 22.10 µs. For one record, copying an already encoded General frame into a fresh buffer took 0.091 / 0.102 µs, compared with 0.181 / 0.194 µs to encode it and 0.745 / 0.796 µs for JSON.
+
+### When the response must contain exactly one record
+
+[First study](measurements/single-primary/summary.csv) · [Repeat study](measurements/single-repeat/summary.csv) · [First samples](measurements/single-primary/samples.csv.gz) · [Repeat samples](measurements/single-repeat/samples.csv.gz)
+
+A caller expecting exactly one record can use `decode_one`. On the first borrowed General record, this took **112.50 / 113.54 ns**. Decoding a fresh vector, checking its length and removing the record took **210.42 / 204.17 ns**. Reading a JSON array directly into a one-element array took **1159.38 / 1268.75 ns**.
+
+The table gives the range across three different records and two study medians per record. The first four comparisons use the corresponding direct readers. The last column divides the time for a fresh one-element vector by the direct time for the same binary layout. Each reader produces the same single record.
+
+| Layout | Borrowed vs JSON | Inline vs JSON | Owned vs JSON | Borrowed vs Postcard | Borrowed vs vector |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| General | 9.73×–11.17× | 7.97×–8.79× | 3.89×–4.09× | 1.18×–1.24× | 1.80×–2.01× |
+| Fixed | 7.47×–8.29× | 6.57×–7.29× | 3.60×–3.82× | 0.87×–0.97× | 1.60×–1.86× |
+| Compact | 8.46×–9.59× | 7.34×–7.73× | 3.67×–3.87× | 1.03×–1.09× | 1.70×–1.86× |
+| Columnar | 8.18×–9.47× | 6.81×–7.50× | 3.62×–3.78× | 1.02×–1.06× | 3.02×–3.41× |
+
+Direct binary readers achieved 10× against direct JSON in **1 of 36** paired cases. None met the goal in all ten process medians. One met it in all ten p95s. For extraction from a vector, none of the 36 paired comparisons reached 10× against vector-based JSON. The direct reader beat vector extraction for **12 of 12** borrowed cases in both studies. The Columnar direct reader checks adjacent offsets and the exact size of each cell without a vector of column cursors. Direct reads still allocate each nonempty owned string. The main batch table above retains its original vector result requirement.
+
+The [single-record workload](../benchmarks/src/single.rs) uses records 0, 1 and 191 from the same synthetic page, each encoded in a one-element sequence. These cover a null order quantity, a Unicode label and a larger numeric example. The direct JSON reader requests a Rust array of length one. Postcard checks its sequence length, reads one record and rejects trailing bytes. Each binary layout checks the complete one-record frame. All vector readers verify the count before extracting the record. Each study uses five processes, 54,540 timed samples across 108 cases and 96 calls per sample. Consecutive processes alternate which mode runs first.
 
 ### Repeated requests for an owned 200-row page
 
@@ -69,14 +110,14 @@ These measurements include the sender and receiver. The JSON control replaces th
 
 | Response strategy | No changes, µs | One change, µs | All changed, µs | One change vs JSON | All changed vs JSON |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Full JSON | 288.60 / 289.70 | 342.90 / 292.50 | 344.50 / 306.50 | 1.00× / 1.00× | 1.00× / 1.00× |
-| Full Postcard | 41.90 / 40.40 | 46.70 / 42.00 | 49.10 / 46.90 | 7.29× / 7.02× | 7.02× / 6.88× |
-| Full General | 25.60 / 24.40 | 28.50 / 25.40 | 30.80 / 26.30 | 11.69× / 11.57× | 11.35× / 11.71× |
-| Find changes | 3.70 / 3.30 | 5.50 / 4.30 | 99.50 / 85.30 | 62.35× / 69.42× | 3.53× / 3.62× |
-| Find changes and reuse storage | 3.30 / 3.20 | 4.70 / 3.50 | 45.20 / 36.50 | 72.96× / 83.57× | 7.99× / 8.36× |
-| Known positions | 0.300 / 0.300 | 0.900 / 0.700 | 91.80 / 78.30 | 378.75× / 417.86× | 3.72× / 3.91× |
-| Known positions and reuse storage | 0.300 / 0.300 | 0.600 / 0.500 | 38.10 / 31.80 | 599.71× / 597.00× | 9.05× / 9.64× |
-| Limit of 25 changes | 4.50 / 3.50 | 6.00 / 4.90 | 31.40 / 26.20 | 61.70× / 59.70× | 10.97× / 11.59× |
+| Full JSON | 427.90 / 418.70 | 407.10 / 420.40 | 418.10 / 431.50 | 1.00× / 1.00× | 1.00× / 1.00× |
+| Full Postcard | 55.50 / 55.30 | 54.00 / 54.90 | 56.20 / 55.90 | 7.54× / 7.49× | 7.16× / 7.76× |
+| Full General | 37.30 / 36.70 | 36.40 / 36.60 | 35.90 / 36.10 | 11.18× / 11.33× | 11.18× / 11.90× |
+| Find changes | 6.20 / 5.80 | 7.10 / 7.10 | 116.40 / 122.60 | 58.98× / 60.03× | 3.46× / 3.49× |
+| Find changes and reuse storage | 5.80 / 5.20 | 6.30 / 6.10 | 51.20 / 51.70 | 66.26× / 67.54× | 7.86× / 8.27× |
+| Known positions | 0.400 / 0.400 | 1.10 / 1.10 | 109.00 / 115.50 | 370.09× / 383.45× | 3.78× / 3.74× |
+| Known positions and reuse storage | 0.400 / 0.400 | 0.700 / 0.700 | 43.70 / 44.00 | 581.57× / 600.57× | 9.21× / 9.65× |
+| Limit of 25 changes | 6.20 / 6.20 | 7.10 / 7.20 | 37.60 / 37.60 | 57.34× / 60.03× | 10.92× / 11.24× |
 
 A known change list is valuable only if the application already has one. It must be complete and apply to the same selection, revision and access scope. Use a full response after a selection change. When discovering changes, measure the cutoff on representative pages. See the [adoption guide](adoption.md).
 
@@ -84,33 +125,31 @@ A known change list is valuable only if the application already has one. It must
 
 [First sweep](measurements/sweep-primary/summary.csv) · [Repeat sweep](measurements/sweep-repeat/summary.csv) · [First samples](measurements/sweep-primary/samples.csv.gz) · [Repeat samples](measurements/sweep-repeat/samples.csv.gz)
 
-A separate test changes a single numeric field on a 200-row page. Each run measures 59 patterns. Rows change at the start, evenly across the page, or at the end. Empty and completely changed pages appear once. The table shows the time in microseconds for both sender and receiver. The patch size assumes a delta is always sent. The capped strategy sends a full 21,363-byte page once the sender finds a 26th change.
+A separate test changes a single numeric field on a 200-row page. Each run measures 59 patterns. Rows change at the start, evenly across the page, or at the end. The unchanged and completely changed cases appear once each. The table shows the time in microseconds for both sender and receiver. The patch size assumes a delta is always sent. The capped strategy sends a full 21,363-byte page once the sender finds a 26th change.
 
 | Changes, placement | Patch bytes | Full General | Find changes | Find and reuse | Cap at 25 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0, spread | 240 | 24.30 / 26.10 | 3.60 / 3.90 | 3.30 / 3.30 | 4.30 / 4.80 |
-| 1, spread | 342 | 25.60 / 26.10 | 5.00 / 5.20 | 3.70 / 3.80 | 5.10 / 6.00 |
-| 8, spread | 1,119 | 26.00 / 24.70 | 8.10 / 7.70 | 5.20 / 5.20 | 9.60 / 8.50 |
-| 16, spread | 1,998 | 25.00 / 25.80 | 11.20 / 11.30 | 6.60 / 6.90 | 12.00 / 13.50 |
-| 25, spread | 2,778 | 28.30 / 26.30 | 16.60 / 15.70 | 8.20 / 7.90 | 17.50 / 16.40 |
-| 26, first | 3,088 | 27.40 / 29.20 | 17.00 / 18.60 | 8.50 / 10.20 | 29.80 / 34.50 |
-| 26, spread | 3,109 | 27.00 / 25.30 | 16.50 / 16.10 | 8.90 / 8.70 | 33.50 / 29.70 |
-| 26, last | 3,100 | 24.60 / 32.40 | 16.70 / 17.70 | 8.20 / 10.90 | 29.30 / 36.30 |
-| 32, spread | 3,748 | 27.20 / 24.40 | 21.10 / 17.70 | 10.60 / 9.40 | 30.90 / 28.20 |
-| 48, spread | 5,508 | 29.70 / 29.60 | 30.00 / 31.10 | 15.40 / 16.10 | 33.40 / 33.60 |
-| 64, spread | 7,268 | 25.20 / 28.90 | 31.10 / 33.70 | 15.00 / 16.30 | 27.50 / 28.80 |
-| 80, spread | 9,041 | 26.20 / 32.30 | 39.30 / 49.00 | 18.80 / 25.10 | 28.40 / 30.80 |
-| 100, spread | 11,449 | 25.80 / 25.70 | 44.80 / 44.50 | 21.10 / 21.60 | 27.50 / 28.40 |
-| 150, spread | 16,573 | 25.80 / 24.90 | 64.20 / 61.50 | 29.80 / 28.00 | 27.50 / 27.00 |
-| 200, spread | 22,199 | 27.20 / 28.90 | 88.70 / 92.00 | 37.50 / 43.70 | 29.10 / 29.50 |
+| 0, spread | 240 | 36.70 / 37.70 | 5.80 / 6.40 | 5.60 / 5.80 | 6.00 / 6.40 |
+| 1, spread | 342 | 37.10 / 37.60 | 7.00 / 7.30 | 6.00 / 6.10 | 6.90 / 7.10 |
+| 8, spread | 1,119 | 36.60 / 36.30 | 12.00 / 12.00 | 8.40 / 8.80 | 11.90 / 12.10 |
+| 16, spread | 1,998 | 37.30 / 36.90 | 16.70 / 16.10 | 10.70 / 10.90 | 16.90 / 16.40 |
+| 25, spread | 2,778 | 36.50 / 37.40 | 20.80 / 22.50 | 12.00 / 12.70 | 21.10 / 22.20 |
+| 26, first | 3,088 | 35.90 / 36.30 | 23.00 / 23.30 | 12.60 / 12.90 | 37.60 / 37.90 |
+| 26, spread | 3,109 | 36.60 / 36.40 | 22.60 / 23.60 | 13.60 / 13.10 | 42.50 / 42.50 |
+| 26, last | 3,100 | 35.60 / 35.80 | 22.30 / 22.80 | 12.20 / 12.80 | 41.90 / 42.40 |
+| 32, spread | 3,748 | 35.90 / 36.30 | 26.60 / 27.60 | 14.50 / 15.30 | 41.10 / 42.00 |
+| 48, spread | 5,508 | 35.90 / 36.70 | 36.20 / 36.80 | 18.40 / 19.60 | 39.30 / 40.50 |
+| 64, spread | 7,268 | 36.10 / 36.30 | 44.00 / 43.10 | 21.10 / 21.70 | 38.90 / 39.70 |
+| 80, spread | 9,041 | 35.70 / 37.20 | 54.30 / 55.70 | 25.40 / 26.60 | 38.70 / 39.90 |
+| 100, spread | 11,449 | 36.30 / 36.40 | 65.50 / 67.00 | 30.00 / 30.90 | 39.00 / 39.10 |
+| 150, spread | 16,573 | 36.20 / 37.40 | 91.90 / 94.10 | 40.80 / 42.00 | 38.40 / 39.70 |
+| 200, spread | 22,199 | 36.70 / 37.30 | 118.50 / 125.30 | 52.10 / 52.10 | 37.60 / 39.00 |
 
-With change discovery, the median time for a patch beat a full General replacement in **42 of 59** patterns in both studies. With reusable replacement storage this increased to **55 of 59**. At 100 evenly spaced changes, reusing storage still saved time on this machine. At 150, a full replacement was faster. These counts weight every synthetic pattern equally.
-
-The distribution of changes matters. With a cap of 25 the sender can stop early when changes occur near the beginning. Finding the last change near the end can add almost a full scan to the cost of sending a whole page. A smaller message can still cost more CPU time. Choose a budget after measuring the expected update pattern and the cost of transport.
+A patch including change discovery beat a full General replacement on both study medians for **41 of 59** patterns. Reusing replacement storage raised this to **55 of 59**. Given a complete list of changed positions, the corresponding counts were **46** and **58**. The strategy capped at 25 changes beat sending a full frame immediately in **25 of 59** patterns. These counts weight every synthetic pattern equally. The distribution of changes matters. With a cap of 25 the sender can stop early when changes occur near the beginning. Finding the last change near the end can add almost a full scan to the cost of sending a whole page. A smaller message can still cost more CPU time. Choose a budget after measuring the expected update pattern and the cost of transport.
 
 ### Scope and repeatability
 
-The [benchmark code](../benchmarks/src/main.rs) used Rust 1.93.0 on Windows x64, an AMD Ryzen 7 7840HS, the workspace release profile with thin LTO and one code generation unit, Serde 1.0.228, serde_json 1.0.149 and Postcard 1.1.3. Each primary or repeat study used five processes and 192,430 timed samples across 436 cases. Each separate sweep used five processes and 238,360 samples across 472 cases. This was a shared laptop with background activity and intermittent memory pressure. Scheduling, allocation and timer resolution affect individual measurements. Production latency, transport, database time and rendering require separate application measurements.
+The [batch executable](../benchmarks/src/main.rs) and [single-record executable](../benchmarks/src/single.rs) use [the same records and timing loop](../benchmarks/src/shared.rs). These studies used Rust 1.93.0 on Windows x64, an AMD Ryzen 7 7840HS, the workspace release profile with thin LTO and one code generation unit, Serde 1.0.228, serde_json 1.0.149 and Postcard 1.1.3. Each primary or repeat study used five processes and 192,430 timed samples across 436 cases. Each separate sweep used five processes and 238,360 samples across 472 cases. This was a shared laptop with background activity and intermittent memory pressure. Scheduling, allocation and timer resolution affect individual measurements. Production latency, transport, database time and rendering require separate application measurements.
 
 The row writer starts with an estimate of eight bytes per cell for variable-size layouts and delta replacements. It caps the estimate at the frame limit, initializes that space and grows if needed. This can use more temporary storage on narrow records. Reusing replacement rows retains their old allocations. Inlining the comparisons can increase the size of generated code. Measure the final consumer with its own compiler, target and release profile.
 
@@ -120,6 +159,8 @@ The row writer starts with an estimate of eight bytes per cell for variable-size
 python tools/bench.py --runs 5 --output target/study
 python tools/bench.py --verify target/study
 python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat
+python tools/bench.py --single --runs 5 --output target/single
+python tools/bench.py --compare docs/measurements/single-primary docs/measurements/single-repeat
 python tools/bench.py --sweep --runs 5 --output target/update-sweep
 python tools/bench.py --compare docs/measurements/sweep-primary docs/measurements/sweep-repeat
 ```
@@ -144,4 +185,4 @@ The test creates and verifies frames before timing. Each process rotates the cas
 
 The additional binary control is [Postcard 1.1.3](https://docs.rs/postcard/1.1.3/postcard/). It uses a fresh vector or a reusable slice for writes. Both reading paths check for a trailing remainder. It uses the already agreed Rust types without carrying the CSF1 field descriptors. `postcard_x` compares the Postcard median to the row's median within each process. A value below one means Postcard was faster. The column scan omits that control. For updates, `postcard_x` compares against a complete replacement sent with Postcard. For the copy controls it is diagnostic only.
 
-The summary reports the median of the per-process medians. `p95_ns` is the median of per-process nearest-rank p95s. Ratios divide the JSON statistic by the corresponding binary statistic within each process before combining the ratios. The minimum and count of runs at or above 10× expose variability. All byte counts include headers and descriptors.
+The summary reports the median of the per-process medians. `p95_ns` is the median of per-process nearest-rank p95s. Ratios divide the JSON statistic by the corresponding binary statistic within each process before taking the median of those ratios. The result can differ from dividing the two displayed times. The minimum and count of runs at or above 10× expose variability. All byte counts include headers and descriptors.

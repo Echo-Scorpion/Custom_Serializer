@@ -198,3 +198,31 @@ fn inline_writes_still_enforce_a_narrower_field_bound_and_runtime_limit() {
         General::encode(&[Borrowed { label: &text }]).unwrap()
     );
 }
+
+#[test]
+fn direct_and_batch_readers_agree_on_single_record_mutations() {
+    for format in layouts() {
+        for row in sample() {
+            let mut frame = format.encode(std::slice::from_ref(&row)).unwrap();
+            for i in 0..frame.len() {
+                for bit in 0..8 {
+                    frame[i] ^= 1 << bit;
+                    let result = custom_serializer::decode_one::<Example>(&frame);
+                    let batch = decode::<Example>(&frame);
+                    match batch.as_deref() {
+                        Ok([only]) => {
+                            let value = result.unwrap();
+                            assert!(value.wire_eq(only).unwrap());
+                            assert_eq!(
+                                Layout::peek(&frame).unwrap().encode(&[value]).unwrap(),
+                                frame
+                            );
+                        }
+                        _ => assert!(result.is_err(), "{format:?} byte {i} bit {bit}"),
+                    }
+                    frame[i] ^= 1 << bit;
+                }
+            }
+        }
+    }
+}

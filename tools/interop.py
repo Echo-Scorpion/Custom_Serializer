@@ -5,12 +5,13 @@ import os
 import shutil
 import subprocess
 import sys
+from itertools import islice
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def corpus(expected):
+def corpus(expected, *, all_bits=False):
     # Deterministic single-bit changes, cuts and surplus bytes. Derive the
     # verdict independently in each implementation, including re-encoding.
     for line in expected:
@@ -18,19 +19,30 @@ def corpus(expected):
         if name == "Delta":
             continue
         original = bytes.fromhex(data)
-        yield name, original
-        yield f"{name} trailing", original + b"\0"
+        if not all_bits:
+            yield name, original, True
+            yield f"{name} trailing", original + b"\0", False
         for pos in range(len(original)):
-            yield f"{name} cut {pos}", original[:pos]
-            for bit in (1, 128):
+            if not all_bits:
+                yield f"{name} cut {pos}", original[:pos], False
+            for bit in range(8) if all_bits else (0, 7):
                 changed = bytearray(original)
-                changed[pos] ^= bit
-                yield f"{name} byte {pos} xor {bit}", bytes(changed)
+                changed[pos] ^= 1 << bit
+                yield f"{name} byte {pos} bit {bit}", bytes(changed), False
 
 
-def cross_check(expected, rust_command, env):
-    cases = list(corpus(expected))
-    wire = b"".join(len(b).to_bytes(4, "little") + b for _, b in cases)
+def supplemental(expected, batches=3000):
+    sys.path.insert(0, str(ROOT / "bindings/python"))
+    try:
+        from stress_vectors import generated
+    finally:
+        sys.path.pop(0)
+    yield from corpus(expected, all_bits=True)
+    yield from generated(batches)
+
+
+def compare_cases(cases, rust_command, env):
+    wire = b"".join(len(b).to_bytes(4, "little") + b for _, b, _ in cases)
 
     def run(*cmd):
         result = subprocess.check_output(cmd, cwd=ROOT, input=wire, env=env).strip()
@@ -41,16 +53,26 @@ def cross_check(expected, rust_command, env):
     rust = run(*rust_command, "--", "--corpus")
     python = run(sys.executable, "-B", "bindings/python/test_vectors.py", "--corpus")
     ts = run("node", "bindings/typescript/test.mjs", "--corpus")
-    for (label, _), r, p, t in zip(cases, rust, python, ts, strict=True):
+    for (label, _, must_accept), r, p, t in zip(cases, rust, python, ts, strict=True):
         if not r == p == t:
             raise ValueError(
                 f"wire disagreement on {label}, Rust {chr(r)}, Python {chr(p)}, TypeScript {chr(t)}"
             )
-    accepted = rust.count(b"1")
-    if not 0 < accepted < len(cases):
+        if must_accept and r != ord("1"):
+            raise ValueError(f"all readers rejected the original {label}")
+    return rust.count(b"1")
+
+
+def cross_check(inputs, rust_command, env):
+    total = accepted = 0
+    # Bound input size even when adding tens of thousands of mutations.
+    while batch := list(islice(inputs, 9500)):
+        accepted += compare_cases(batch, rust_command, env)
+        total += len(batch)
+    if not 0 < accepted < total:
         raise ValueError("expected a mix of valid and invalid inputs")
     print(
-        f"All three readers agree on {len(cases)} cases ({accepted} canonical)",
+        f"All three readers agree on {total} cases ({accepted} canonical)",
         flush=True,
     )
 
@@ -62,6 +84,11 @@ def main():
         "--typecheck",
         action="store_true",
         help="Requires npm ci in bindings/typescript",
+    )
+    p.add_argument(
+        "--stress",
+        action="store_true",
+        help="Check every bit of the frozen frames and generated records with mutations",
     )
     args = p.parse_args()
     if not __debug__:
@@ -86,7 +113,9 @@ def main():
     )
     ts = ROOT / "bindings/typescript"
     subprocess.run(["node", "test.mjs"], cwd=ts, check=True)
-    cross_check(expected, cmd, env)
+    cross_check(corpus(expected), cmd, env)
+    if args.stress:
+        cross_check(supplemental(expected), cmd, env)
     if args.typecheck:
         npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
         if not npm:

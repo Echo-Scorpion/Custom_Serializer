@@ -49,4 +49,6 @@ Both clients support all four binary layouts and can apply Rust-produced deltas 
 
 Run `python tools/interop.py` at the project root. It checks the current Rust emitter against [frozen vectors](../vectors/v1.txt), then exercises both clients with separate expected values. No network access is needed once Cargo dependencies are cached. Run `npm ci --ignore-scripts --prefix bindings/typescript` and add `--typecheck` to check TypeScript and formatting.
 
+For a larger cross-language test, `python tools/interop.py --stress` also tries every bit position of the frozen frames and deterministic generated records. The [verification guide](../docs/verification.md) describes which inputs must be accepted and how readers are compared.
+
 The frame is a data interchange format. It carries no identity proof, access decision or application-level validation. Bind each stream to the correct authorized session outside these codecs.

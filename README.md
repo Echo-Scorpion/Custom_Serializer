@@ -47,7 +47,9 @@ Choose directly with `General::encode`, set a default with `#[record(id = 17, ve
 
 When records come from another model, `General::encode_iter(source.iter().map(convert))` writes records one by one without collecting a page. If conversion can fail, use [`try_encode_iter`](docs/api.md#fallible-projection) to preserve the error. Fixed and Compact provide the same interface. The iterator must have an exact length.
 
-For a single row, `Fixed::index::<Part>(&bytes)?.get(i)?` checks frame structure and reads just that slot. Invalid contents in other rows are detected only when those rows are read. Use `Fixed::decode` to validate everything eagerly.
+For a response that must contain exactly one record, `General::decode_one::<Part>(&bytes)?` returns it directly and rejects empty or larger batches. All layouts support this operation. Use `custom_serializer::decode_one` to dispatch by layout. Borrowed records need no result vector or per-string copies.
+
+For a lookup inside a larger batch, `Fixed::index::<Part>(&bytes)?.get(i)?` checks frame structure and reads just that slot. Invalid contents in other rows are detected only when those rows are read. Use `Fixed::decode` to validate everything eagerly.
 
 All layouts support `encode_into`. It replaces a vector's contents while retaining usable capacity. A failed write clears the destination. For page refreshes, `custom_serializer::decode_into(&bytes, &mut rows)` or `General::decode_into(&bytes, &mut rows)` can reuse existing `String` and `Vec<u8>` storage. Errors clear the entire destination. To preserve a previous page, decode separately and swap on success. Call `custom_serializer::decode::<Part>(&frame)` to dispatch from a checked layout ID. Use a layout-specific reader to reject other formats.
 
@@ -70,7 +72,9 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | --- | --- |
 | Fast local verification | `python tools/check.py --quick` |
 | Full Rust and cross-language verification | `python tools/check.py` |
+| Include generated frames and extensive mutations | `python tools/check.py --stress` |
 | Reproduce timings and retain samples | `python tools/bench.py` |
+| Compare direct and vector reads of one record | `python tools/bench.py --single` |
 | Compare 59 patterns of changed rows | `python tools/bench.py --sweep` |
 | Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
 | Create a private release candidate | `python tools/package.py` |

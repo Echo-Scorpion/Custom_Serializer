@@ -24,6 +24,7 @@ NAMES = ("custom-serializer-derive", "custom-serializer")
 COMPARISONS = (
     ("docs/measurements/primary", "docs/measurements/repeat"),
     ("docs/measurements/sweep-primary", "docs/measurements/sweep-repeat"),
+    ("docs/measurements/single-primary", "docs/measurements/single-repeat"),
 )
 STUDIES = tuple(study for pair in COMPARISONS for study in pair)
 TIMINGS = {study + "/samples.csv.gz" for study in STUDIES}
@@ -62,6 +63,7 @@ FILES = (
         "bindings/typescript/test.mjs",
         "bindings/python/custom_serializer.py",
         "bindings/python/test_vectors.py",
+        "bindings/python/stress_vectors.py",
         "benchmarks/Cargo.toml",
         "crates/derive/Cargo.toml",
     }

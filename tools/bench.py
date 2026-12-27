@@ -11,9 +11,13 @@ import statistics
 import subprocess
 import tempfile
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CALLS_PER_SAMPLE = {"1": 96, "16": 8}
+CODECS = ("json", "postcard", "general", "compact", "columnar", "fixed")
+OWNERS = ("borrow", "owned", "inline")
 TRANSFERS = (
     "json",
     "postcard",
@@ -56,11 +60,18 @@ def sweep_cases():
                 yield "update", "200", f"{placement}_{n}", codec
 
 
+def single_cases():
+    for index in (0, 1, 191):
+        for ownership in OWNERS:
+            for mode in ("direct", "vector"):
+                for codec in CODECS:
+                    yield ownership, "1", f"{mode}_{index}", codec
+
+
 def expected_cases(sizes):
-    codecs = ("json", "postcard", "general", "compact", "columnar", "fixed")
     for rows in sizes:
-        for codec in codecs:
-            for ownership in ("borrow", "owned", "inline"):
+        for codec in CODECS:
+            for ownership in OWNERS:
                 for operation in ("write", "reuse", "read", "refresh"):
                     yield ownership, rows, operation, codec
             yield "borrow", rows, "convert_write", codec
@@ -88,7 +99,7 @@ def load_samples(path):
             batch = int(row["batch"])
             if ns <= 0 or batch <= 0 or len(data[key][trial]) != int(row["iteration"]):
                 raise ValueError("invalid sample or duplicate iteration")
-            expected_batch = {"1": 96, "16": 8}.get(key[1], 1)
+            expected_batch = CALLS_PER_SAMPLE.get(key[1], 1)
             length = int(row["bytes"])
             if batch != expected_batch or (
                 length != 0 if key[3] == "clone_rows" else length <= 0
@@ -96,17 +107,27 @@ def load_samples(path):
                 raise ValueError("bad batch or byte count")
             if sizes.setdefault(key, int(row["bytes"])) != int(row["bytes"]):
                 raise ValueError("payload size changed")
-            data[key][trial].append(ns / batch)
+            data[key][trial].append(ns)
     if not data:
         raise ValueError("empty data")
     counts = {key[1] for key in data}
     sweep = all(key[0] == "update" for key in data)
     quick = counts == {"200"} and not sweep
-    if counts not in ({"200"}, {"1", "16", "200", "4096"}):
+    if counts == {"1"}:
+        cases = single_cases()
+    elif sweep:
+        cases = sweep_cases()
+    elif quick or counts == {"1", "16", "200", "4096"}:
+        cases = expected_cases(counts)
+    else:
         raise ValueError("unexpected page sizes")
-    if set(data) != set(sweep_cases() if sweep else expected_cases(counts)):
+    if set(data) != set(cases):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
+        if key[2].startswith("direct_"):
+            vector = (*key[:2], key[2].replace("direct_", "vector_"), key[3])
+            if sizes[key] != sizes[vector]:
+                raise ValueError("single-record reads use different frame sizes")
         if key[3] == "copy_frame" and sizes[key] != sizes[(*key[:3], "general")]:
             raise ValueError("copy control does not match frame size")
         if key[3] in ("known_delta", "delta_reuse", "known_delta_reuse"):
@@ -135,24 +156,30 @@ def summarize(path):
     if trials != set(range(1, len(trials) + 1)):
         raise ValueError("missing run")
 
-    def p95(seq):
-        return sorted(seq)[math.ceil(len(seq) * 0.95) - 1]
-
+    # Each process uses odd sample counts, so the median and nearest-rank
+    # p95 are measured integer durations. Keep the common batch factor out
+    # of ratios and round only for display. Cache the JSON and Postcard
+    # statistics so each control is sorted only once.
     median = statistics.median
+    medians = {}
+    highs = {}
     for key, series in data.items():
-        control = data.get((*key[:3], "json"))
-        if not control or set(control) != trials or set(series) != trials:
+        if set(series) != trials:
             raise ValueError("unpaired series")
-        if any(len(series[t]) != len(control[t]) for t in trials):
-            raise ValueError("unbalanced samples")
-        gains = [median(control[t]) / median(series[t]) for t in trials]
-        tails = [p95(control[t]) / p95(series[t]) for t in trials]
-        post = data.get((*key[:3], "postcard"))
-        post_gain = (
-            median(median(post[t]) / median(series[t]) for t in trials)
-            if post
-            else None
-        )
+        medians[key] = {}
+        highs[key] = {}
+        for trial, samples in series.items():
+            values = sorted(samples)
+            medians[key][trial] = values[len(values) // 2]
+            highs[key][trial] = values[math.ceil(len(values) * 0.95) - 1]
+
+    for key in data:
+        batch = CALLS_PER_SAMPLE.get(key[1], 1)
+        control = (*key[:3], "json")
+        gains = [Fraction(medians[control][t], medians[key][t]) for t in trials]
+        tails = [Fraction(highs[control][t], highs[key][t]) for t in trials]
+        post = medians.get((*key[:3], "postcard"))
+        post_gain = median(post[t] / medians[key][t] for t in trials) if post else None
         yield {
             "ownership": key[0],
             "rows": key[1],
@@ -160,19 +187,29 @@ def summarize(path):
             "codec": key[3],
             "bytes": sizes[key],
             "runs": len(trials),
-            "median_ns": round(median(median(s) for s in series.values()), 2),
-            "p95_ns": round(median(p95(s) for s in series.values()), 2),
+            "median_ns": round(median(medians[key].values()) / batch, 2),
+            "p95_ns": round(median(highs[key].values()) / batch, 2),
             "speedup": median(gains),
             "postcard_x": round(post_gain, 4) if post_gain is not None else "",
-            "min_x": round(min(gains), 4),
-            "p95_x": round(median(tails), 4),
+            "min_x": round(float(min(gains)), 4),
+            "p95_x": round(float(median(tails)), 4),
             "runs_ge10": sum(x >= 10 for x in gains),
             "p95_ge10": sum(x >= 10 for x in tails),
         }
 
 
-def run(folder, runs, quick, offline, sweep=False):
-    cargo = ["cargo", "build", "--release", "--locked", "-p", "serializer-bench"]
+def run(folder, runs, workload, offline):
+    name = "serializer-single" if workload == "--single" else "serializer-bench"
+    cargo = [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "serializer-bench",
+        "--bin",
+        name,
+    ]
     if offline:
         cargo.append("--offline")
     env = os.environ.copy()
@@ -183,11 +220,7 @@ def run(folder, runs, quick, offline, sweep=False):
         cwd=ROOT,
     )
     target = Path(json.loads(meta)["target_directory"])
-    binary = (
-        target
-        / "release"
-        / ("serializer-bench.exe" if os.name == "nt" else "serializer-bench")
-    )
+    binary = target / "release" / (name + (".exe" if os.name == "nt" else ""))
     samples = folder / "samples.csv.gz"
     with (
         samples.open("xb") as compressed,
@@ -196,10 +229,8 @@ def run(folder, runs, quick, offline, sweep=False):
     ):
         for run_id in range(1, runs + 1):
             command = [binary, "--raw"]
-            if quick:
-                command.append("--quick")
-            if sweep:
-                command.append("--sweep")
+            if workload and workload != "--single":
+                command.append(workload)
             text = subprocess.check_output(
                 command,
                 env={**os.environ, "SERIALIZER_TRIAL": str(run_id)},
@@ -218,7 +249,7 @@ def csv_text(rows):
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
     writer.writeheader()
-    writer.writerows({**r, "speedup": round(r["speedup"], 4)} for r in rows)
+    writer.writerows({**r, "speedup": round(float(r["speedup"]), 4)} for r in rows)
     return out.getvalue()
 
 
@@ -243,12 +274,14 @@ def compare(first, second):
     totals = defaultdict(lambda: [0, 0, 0, 0])
     for key, left in a.items():
         right = b[key]
-        model, size, _, codec = key
+        model, size, operation, codec = key
         if left["bytes"] != right["bytes"]:
             raise ValueError("different payload sizes in the two studies")
         if codec in ("json", "postcard", "copy_frame", "clone_rows"):
             continue
         group = "update" if model == "update" else "codec"
+        if operation.startswith(("direct_", "vector_")):
+            group = operation.split("_")[0]
         pair = (left, right)
         for bucket in (size, "all"):
             line = totals[group, bucket]
@@ -262,7 +295,7 @@ def compare(first, second):
 def print_comparison(first, second):
     counts = compare(verified(first), verified(second))
     print("group,rows,cases,both_medians_ge10,all_run_medians_ge10,all_run_p95_ge10")
-    for group in ("codec", "update"):
+    for group in ("codec", "update", "direct", "vector"):
         for size in ("1", "16", "200", "4096", "all"):
             if (group, size) in counts:
                 print(group, size, *counts[group, size], sep=",")
@@ -272,10 +305,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
-    workload.add_argument("--quick", action="store_true")
+    workload.add_argument(
+        "--quick", dest="workload", action="store_const", const="--quick"
+    )
+    workload.add_argument(
+        "--single",
+        dest="workload",
+        action="store_const",
+        const="--single",
+        help="Compare direct single-record decoding with extracting one row from a vector",
+    )
     workload.add_argument(
         "--sweep",
-        action="store_true",
+        dest="workload",
+        action="store_const",
+        const="--sweep",
         help="Compare 59 patterns of changed rows on a 200-row page",
     )
     parser.add_argument("--offline", action="store_true")
@@ -307,7 +351,7 @@ def main():
         root.mkdir(exist_ok=True)
         folder = Path(tempfile.mkdtemp(dir=root, prefix="timing-"))
     print(folder, flush=True)
-    path = run(folder, args.runs, args.quick, args.offline, args.sweep)
+    path = run(folder, args.runs, args.workload, args.offline)
     (folder / "summary.csv").write_bytes(
         csv_text(list(summarize(path))).encode("ascii")
     )

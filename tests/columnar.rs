@@ -47,3 +47,34 @@ fn scans_columns_without_materializing_other_fields() {
     let empty = Columnar::encode::<Sale>(&[]).unwrap();
     assert!(Columnar::view::<Sale>(&empty).unwrap().is_empty());
 }
+
+#[test]
+fn a_single_row_must_still_respect_every_column_boundary() {
+    let sales = [Sale {
+        label: "Part Ø",
+        sold: i32::MIN,
+        cancelled: Some(false),
+    }];
+    let frame = Columnar::encode(&sales).unwrap();
+    assert_eq!(Columnar::decode_one::<Sale>(&frame).unwrap(), sales[0]);
+    // The four offsets start after three field descriptors. Moving a boundary
+    // alone leaves a perfectly readable row if a reader ignores the directory.
+    let directory = 24 + 3 * 12;
+    for byte in directory..directory + 4 * 4 {
+        for bit in 0..8 {
+            let mut damaged = frame.clone();
+            damaged[byte] ^= 1 << bit;
+            assert!(Columnar::decode_one::<Sale>(&damaged).is_err());
+            assert!(Columnar::decode::<Sale>(&damaged).is_err());
+        }
+    }
+
+    // Extra bytes in the last column remain invalid even when both the
+    // total payload length and the directory's final offset are adjusted.
+    let mut padded = frame;
+    padded.push(0);
+    let payload = padded.len() - directory;
+    padded[20..24].copy_from_slice(&(payload as u32).to_le_bytes());
+    padded[directory + 12..directory + 16].copy_from_slice(&((payload - 16) as u32).to_le_bytes());
+    assert!(Columnar::decode_one::<Sale>(&padded).is_err());
+}

@@ -10,13 +10,31 @@ cargo run --locked --example parts
 python tools/check.py --quick
 npm ci --ignore-scripts --prefix bindings/typescript
 python tools/check.py --typecheck
+python tools/check.py --typecheck --stress
 python tools/bench.py --runs 5
 python tools/bench.py --sweep --runs 5
+python tools/bench.py --single --runs 5
 ```
 
-The quick check covers formatting, workspace tests and both usage examples. For the benchmark preflight alone, `cargo test --locked -p serializer-bench` exercises all codecs on a small batch. `python tools/check.py --matrix-only` runs just the optional feature combinations and the minimal-build tests. The full check adds Clippy, a build without optional dependencies, the feature matrix, documentation, tests of the benchmark and distribution tools and portable vectors. Use `--offline` after fetching all Cargo dependencies. Type-checking uses the existing TypeScript installation. CI also checks Python formatting and lint with Ruff 0.17.8 using the repository's `ruff.toml`. The Rust build and ordinary tests do not require npm.
+## Choose a check
+
+| Goal | Command | Coverage |
+| --- | --- | --- |
+| Check an edit | `python tools/check.py --quick` | Formatting, workspace tests and both usage examples |
+| Check optional features | `python tools/check.py --matrix-only` | Minimal build tests and the feature matrix |
+| Check benchmark inputs | `cargo test --locked -p serializer-bench` | Both benchmark executables and their setup assertions in a development build |
+| Try a timed run | `python tools/bench.py --quick --runs 1` | One optimized run on a 200-row page with fewer samples |
+| Rehearse the release checks | `python tools/check.py --typecheck --stress` | Workspace tests, Clippy, build matrix, docs, tooling tests and portable codecs including generated and mutated inputs |
+
+Use `--offline` after fetching Cargo dependencies. Type-checking uses the TypeScript installation from the npm step. CI also checks Python formatting and lint with Ruff 0.17.8 using the repository's `ruff.toml`. The Rust build and ordinary tests do not require npm. To run the portable tests alone, use `python tools/interop.py --stress`.
+
+## Optimized builds
 
 Use `cargo build --locked --release` for an optimized library. The workspace requests thin link-time optimization and one code generation unit in release builds. Consumers control their own release profiles. Measure their actual compiler and target before changing their settings.
+
+The benchmarks live in a separate workspace package. The Python driver builds only the requested executable. The batch and update studies use `serializer-bench`. The `--single` study uses `serializer-single`. Both use the same [records, sample order and timer](../benchmarks/src/shared.rs).
+
+On a memory-constrained computer, start with the development tests. A short timed run still builds an optimized executable on first use. To compile before taking measurements, build each target separately with `cargo build --release --locked -j 1 -p serializer-bench --bin serializer-bench` and then `cargo build --release --locked -j 1 -p serializer-bench --bin serializer-single`. Let other builds finish before timing. Keep the same profile and target across comparisons. The [performance guide](performance.md) describes the full studies.
 
 ## Consumer features
 
@@ -27,7 +45,7 @@ custom-serializer = { path = "../Custom_Serializer", default-features = false, f
 
 General, primitive field types, bounds, limits, explicit selection and compatibility reads are always available. `derive` adds the procedural macro. `fixed`, `compact`, `columnar` and `delta` enable independent capabilities. The delta implementation requires only General. The derive macro expects the crate name `custom_serializer`. A consumer that renames the dependency can provide that name with a crate alias.
 
-The Rust library never launches an interpreter or accesses a service. The benchmark is a separate workspace package. To build only the library with its core implementation, use `cargo build --locked -p custom-serializer --no-default-features`.
+The Rust library never launches an interpreter or accesses a service. To build only the library with its core implementation, use `cargo build --locked -p custom-serializer --no-default-features`.
 
 ## JSON interoperability
 
@@ -59,7 +77,7 @@ python tools/package.py --verify
 
 A normal package build requires every distribution input to match HEAD. Files outside the distribution list such as local research are excluded. For a private rehearsal during development pass `--allow-dirty`. Choose a new output path with `--output PATH` to preserve past builds.
 
-The tool checks Cargo's two package archives with a temporary local dependency override and runs the examples from a clean source ZIP. It recreates all four timing summaries from the compressed synthetic samples in that ZIP, comparing each study with its repeat. It emits both crates, the ZIP and SHA256SUMS. The complete source ZIP is the simplest private distribution because it keeps the path dependency intact. A single crate file cannot resolve the unpublished derive dependency on crates.io.
+The tool checks Cargo's two package archives with a temporary local dependency override and runs the examples from a clean source ZIP. It recreates the six timing summaries from the compressed synthetic samples in that ZIP, comparing each study with its repeat. It emits both crates, the ZIP and SHA256SUMS. The complete source ZIP is the simplest private distribution because it keeps the path dependency intact. A single crate file cannot resolve the unpublished derive dependency on crates.io.
 
 The [CI workflow](../.github/workflows/ci.yml) checks supported Rust versions, portable vectors and project quality. The [delivery workflow](../.github/workflows/release.yml) verifies a versioned, private release candidate. Pushing an existing reviewed commit under a version tag such as `v0.1.0` in this private repository builds and checks the archives. The workflow retains a candidate artifact for seven days. Only a manual run against the exact version tag with `create_draft` enabled grants a separate job write access and creates a [draft release](https://cli.github.com/manual/gh_release_create). GitHub [requires the workflow on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) to dispatch it manually. No step publishes a release or writes to a public registry. Before a public release choose a license, confirm package names, review all included files, audit dependencies and establish a stability policy. Use an exact reviewed commit and retain the verification logs.
 

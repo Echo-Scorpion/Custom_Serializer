@@ -306,12 +306,14 @@ pub(crate) fn decode_as<'a, R: Record<'a>, const L: u8>(
     Ok(rows)
 }
 
-pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
+// All strict and compatible decoders check the same frame envelope and
+// dimensions before constructing any record.
+#[inline]
+fn payload<'a, R: Record<'a>, const L: u8>(
     mut data: &'a [u8],
     limits: Limits,
     source: Schema,
-    rows: &mut Vec<R>,
-) -> Result<()> {
+) -> Result<(usize, &'a [u8])> {
     limits.frame(data.len())?;
     R::VALIDATION?;
     let count = parse::<L>(&mut data, source, R::FIELD_BYTES, limits)?;
@@ -329,11 +331,7 @@ pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
             return Err(Error::Invalid("fixed payload length"));
         }
     }
-    #[cfg(feature = "columnar")]
-    if L == COLUMNAR {
-        return crate::columnar::decode::<R, REUSE>(data, count, limits, source, rows);
-    }
-    if L != FIXED {
+    if L != FIXED && L != COLUMNAR {
         let minimum = if full {
             const { minimum_row::<L>(R::SCHEMA) }
         } else {
@@ -343,8 +341,63 @@ pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
             return Err(Error::Truncated);
         }
     }
+    Ok((count, data))
+}
+
+pub(crate) fn decode_one<'a, R: Record<'a>, const L: u8>(
+    data: &'a [u8],
+    limits: Limits,
+) -> Result<R> {
+    let (count, data) = payload::<R, L>(data, limits, R::SCHEMA)?;
+    if count != 1 {
+        return Err(Error::Invalid("expected one record"));
+    }
+    read_one::<R, L>(data, limits)
+}
+
+// The caller checked either the complete frame or the fixed-width slot.
+#[inline]
+pub(crate) fn read_one<'a, R: Record<'a>, const L: u8>(
+    mut data: &'a [u8],
+    limits: Limits,
+) -> Result<R> {
+    limits.storage::<R>(1)?;
+    let present = R::SCHEMA.fields.len();
+    #[cfg(feature = "columnar")]
+    if L == COLUMNAR {
+        // Check the outer bounds before reading the first field.
+        crate::columnar::Directory::new(data, present)?;
+    }
+    let mut reader = RowReader::<L> {
+        #[cfg(feature = "columnar")]
+        columns: &mut [],
+        row: &mut data,
+        present,
+        limits,
+        index: 0,
+    };
+    let row = R::read(&mut reader)?;
+    reader.check_count::<R>()?;
+    if L != COLUMNAR && !data.is_empty() {
+        return Err(Error::Invalid("trailing bytes"));
+    }
+    Ok(row)
+}
+
+pub(crate) fn read_batch<'a, R: Record<'a>, const L: u8, const REUSE: bool>(
+    data: &'a [u8],
+    limits: Limits,
+    source: Schema,
+    rows: &mut Vec<R>,
+) -> Result<()> {
+    let (count, mut data) = payload::<R, L>(data, limits, source)?;
+    #[cfg(feature = "columnar")]
+    if L == COLUMNAR {
+        return crate::columnar::decode::<R, REUSE>(data, count, limits, source, rows);
+    }
     let mut reader = RowReader::<L> {
         row: &mut data,
+        #[cfg(feature = "columnar")]
         columns: &mut [],
         present: source.fields.len(),
         limits,
@@ -389,6 +442,7 @@ pub(crate) const fn minimum_cell<const L: u8>(field: Field) -> usize {
 #[doc(hidden)]
 pub struct RowReader<'r, 'a, const L: u8> {
     pub(crate) row: &'r mut &'a [u8],
+    #[cfg(feature = "columnar")]
     pub(crate) columns: &'r mut [&'a [u8]],
     pub(crate) present: usize,
     pub(crate) limits: Limits,
@@ -402,12 +456,25 @@ impl<'a, const L: u8> RowReader<'_, 'a, L> {
         if i >= self.present {
             return Ok(Value::Missing);
         }
+        #[cfg(feature = "columnar")]
         if L == COLUMNAR {
-            let col = self.columns.get_mut(i).ok_or(Error::SchemaMismatch)?;
-            get::<L>(col, field, self.limits)
-        } else {
-            get::<L>(self.row, field, self.limits)
+            let direct = self.columns.is_empty();
+            let mut one;
+            // Batches retain per-column cursors. An exact one-record frame
+            // uses adjacent directory offsets to bound each cell directly.
+            let cursor = if direct {
+                one = crate::columnar::single_cell(self.row, self.present, i)?;
+                &mut one
+            } else {
+                self.columns.get_mut(i).ok_or(Error::SchemaMismatch)?
+            };
+            let value = get::<COLUMNAR>(cursor, field, self.limits)?;
+            if direct && !cursor.is_empty() {
+                return Err(Error::Invalid("column length"));
+            }
+            return Ok(value);
         }
+        get::<L>(self.row, field, self.limits)
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]

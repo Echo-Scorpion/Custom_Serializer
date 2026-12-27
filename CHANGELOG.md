@@ -5,6 +5,7 @@
 - Define versioned records with field IDs, adapters, explicit byte limits and semantic tags.
 - Encode and decode General, Fixed, Compact and Columnar frames.
 - Read text and bytes directly from a frame, reuse output capacity and inspect validated columns.
+- Decode an exact one-record response without allocating a result vector in any layout.
 - Write mapped records in one pass with General, Compact and Fixed, including fallible conversions.
 - Compute fixed record widths at compile time and compare derived fields directly for delta discovery.
 - Let applications limit the number of changes and choose a full response when discovery exceeds the budget.
@@ -14,6 +15,7 @@
 - Compare snapshots or supply a sorted list of replacements for atomic delta application.
 - Reuse the owned fields of displaced rows when applying successive deltas.
 - Check independent Python and TypeScript implementations against shared Rust frames.
+- Reproduce the optional cross-language stress suite with a fixed seed.
 - Build, benchmark and verify private source archives with Cargo and the project tools.
 
 The draft format has no stability commitment until a version is released.

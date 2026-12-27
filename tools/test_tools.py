@@ -12,7 +12,20 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import bench, package
+from tools import bench, interop, package
+
+
+class Conformance(unittest.TestCase):
+    def test_supplemental_inputs_repeat_and_include_valid_frames_in_every_layout(self):
+        fixtures = ["General 00", "Delta 01"]
+        first = list(interop.supplemental(fixtures, batches=2))
+        self.assertEqual(first, list(interop.supplemental(fixtures, batches=2)))
+        self.assertEqual(len(first), 8 + 2 * 4 * 7)
+        self.assertEqual(
+            [case[1] for case in first[:8]], [bytes([1 << i]) for i in range(8)]
+        )
+        originals = [frame for _, frame, must_accept in first if must_accept]
+        self.assertEqual([frame[4] for frame in originals], [1, 2, 3, 4] * 2)
 
 
 class Evidence(unittest.TestCase):
@@ -91,6 +104,43 @@ class Evidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "delta size"):
                 self.report(records)
 
+    def test_exactly_one_record_uses_the_same_frames_for_direct_and_vector_reads(self):
+        cases = list(bench.single_cases())
+        self.assertEqual(len(set(cases)), 3 * 3 * 2 * 6)
+        self.assertIn(("borrow", "1", "direct_1", "json"), cases)
+        self.assertIn(("owned", "1", "vector_191", "postcard"), cases)
+
+        def records(mismatch):
+            for model, size, action, codec in cases:
+                width = 500
+                if mismatch and action == "direct_0" and codec == "compact":
+                    width += 1
+                for i in range(101):
+                    yield [1, model, size, action, codec, width, 96, i, 100]
+
+        self.assertEqual(len(self.report(records(False))), 108)
+        with self.assertRaisesRegex(ValueError, "single-record"):
+            self.report(records(True))
+
+    def test_batched_threshold_is_checked_before_per_call_rounding(self):
+        # Dividing both numbers by 96 first would give 9.999999999999998.
+        def records():
+            for model, size, action, codec in bench.single_cases():
+                ns = {"json": 11_000, "fixed": 1_101}.get(codec, 1_100)
+                for i in range(101):
+                    yield [1, model, size, action, codec, 500, 96, i, ns]
+
+        rows = self.report(records())
+        for row in rows:
+            matches = row["codec"] not in ("json", "fixed")
+            self.assertEqual(row["runs_ge10"], int(matches))
+            self.assertEqual(row["p95_ge10"], int(matches))
+            if matches:
+                self.assertEqual(row["speedup"], 10)
+                self.assertEqual(row["median_ns"], 11.46)
+                self.assertEqual(row["p95_ns"], 11.46)
+        self.assertEqual(bench.compare(rows, rows)["direct", "all"], (36, 27, 27, 27))
+
     def test_update_sweep_covers_the_cutoff_and_all_placements(self):
         cases = list(bench.sweep_cases())
         self.assertEqual(len(set(cases)), 59 * 8)
@@ -125,9 +175,17 @@ class Evidence(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
-    def test_both_comparisons_ship_table_and_raw_samples(self):
+    def test_all_comparisons_ship_table_and_raw_samples(self):
         included = set(package.source_list())
-        for study in ("primary", "repeat", "sweep-primary", "sweep-repeat"):
+        self.assertIn("bindings/python/stress_vectors.py", included)
+        for study in (
+            "primary",
+            "repeat",
+            "sweep-primary",
+            "sweep-repeat",
+            "single-primary",
+            "single-repeat",
+        ):
             for name in ("summary.csv", "samples.csv.gz"):
                 self.assertIn(f"docs/measurements/{study}/{name}", included)
 

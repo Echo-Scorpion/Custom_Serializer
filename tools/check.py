@@ -42,12 +42,17 @@ def main():
     )
     p.add_argument("--package-output", type=Path)
     p.add_argument("--allow-dirty", action="store_true")
+    p.add_argument(
+        "--stress",
+        action="store_true",
+        help="Include generated records and expanded cross-language mutation tests",
+    )
     opt = p.parse_args()
     if opt.jobs < 1:
         p.error("positive job count required")
-    if opt.matrix_only and (opt.quick or opt.typecheck or opt.package):
+    if opt.matrix_only and (opt.quick or opt.typecheck or opt.stress or opt.package):
         p.error("--matrix-only runs the feature matrix as a standalone check")
-    if opt.quick and (opt.typecheck or opt.package):
+    if opt.quick and (opt.typecheck or opt.stress or opt.package):
         p.error("choose a quick or full check")
     offline = ["--offline"] if opt.offline else []
     env = {
@@ -118,6 +123,7 @@ def main():
         "tools/interop.py",
         *offline,
         *(["--typecheck"] if opt.typecheck else []),
+        *(["--stress"] if opt.stress else []),
     )
     if opt.package:
         output = ["--output", opt.package_output] if opt.package_output else []

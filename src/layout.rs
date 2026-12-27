@@ -127,6 +127,16 @@ pub fn decode_with_limits<'a, R: Record<'a>>(data: &'a [u8], limits: Limits) -> 
     dispatch!(Layout::peek(data)?, decode_with_limits, R, data, limits)
 }
 
+/// Decode exactly one record after identifying the frame's layout.
+pub fn decode_one<'a, R: Record<'a>>(data: &'a [u8]) -> Result<R> {
+    decode_one_with_limits(data, Limits::default())
+}
+
+/// Decode exactly one record under explicit limits, rejecting empty or larger batches.
+pub fn decode_one_with_limits<'a, R: Record<'a>>(data: &'a [u8], limits: Limits) -> Result<R> {
+    dispatch!(Layout::peek(data)?, decode_one_with_limits, R, data, limits)
+}
+
 /// Refresh an existing batch after inspecting the layout ID. An error clears the destination.
 pub fn decode_into<'a, R: Record<'a>>(data: &'a [u8], rows: &mut Vec<R>) -> Result<()> {
     decode_into_with_limits(data, rows, Limits::default())

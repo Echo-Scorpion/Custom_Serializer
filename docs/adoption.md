@@ -19,6 +19,7 @@ If there is no shared supported schema or layout, choose a previously agreed fal
 | Caller need | Starting API | Lifetime |
 | --- | --- | --- |
 | Read while holding a received buffer | `decode::<Part>(&bytes)` with `&str` fields | Keep bytes unchanged while borrowing |
+| Require a single complete record | `decode_one::<Part>(&bytes)` | Returns one record directly. Zero or multiple records are errors. |
 | Replace the data on a refresh | `decode_into(&bytes, &mut rows)` with owned fields | A failed refresh empties the destination |
 | Preserve the old page on any failure | Decode into a second vector and swap after validation | Keep previous values until success |
 | Keep small strings without per-string allocation | `BoundedText<N>` | Store up to N UTF-8 bytes in each record |

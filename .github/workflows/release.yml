@@ -42,7 +42,7 @@ jobs:
       - run: 'python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps ruff==0.17.8'
       - run: ruff check tools bindings/python
       - run: ruff format --check tools bindings/python
-      - run: python tools/check.py --jobs 2 --typecheck
+      - run: python tools/check.py --jobs 2 --typecheck --stress
       - name: Exercise the optimized benchmark without a timing gate
         run: |
           python tools/bench.py --quick --runs 1 --output target/smoke

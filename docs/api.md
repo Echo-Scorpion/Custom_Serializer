@@ -19,12 +19,21 @@ let mut output = Vec::new();
 General::encode_into(&items, &mut output)?;
 let decoded = General::decode::<Item>(&output)?;
 assert_eq!(items.as_slice(), decoded);
+let only = General::decode_one::<Item>(&output)?;
+assert_eq!(only, items[0]);
 # Ok::<(), custom_serializer::Error>(())
 ```
 
 [`General`] is always available. [`Layout::select`] chooses among compiled implementations and
 the layouts understood by a peer. [`decode`] dispatches once per frame. For untrusted
 input, specify [`Limits`] and validate authority and application rules separately.
+
+Use [`decode_one`] when the caller requires exactly one record. It accepts a normal
+one-row frame and rejects both empty and larger batches. It checks the complete
+frame, including all column offsets, without allocating a result vector.
+Borrowed strings and bytes point into the frame. Owned fields and custom adapters
+may still allocate. Use [`decode_one_with_limits`] to enforce application bounds.
+Each layout also exposes both functions for callers that require a specific layout.
 
 ## Fallible projection
 

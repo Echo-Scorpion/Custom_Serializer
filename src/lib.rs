@@ -11,7 +11,7 @@ pub use delta::{Delta, Snapshot};
 mod layout;
 pub use layout::{
     decode, decode_compatible, decode_compatible_with_limits, decode_into, decode_into_with_limits,
-    decode_with_limits, Goal, Layout,
+    decode_one, decode_one_with_limits, decode_with_limits, Goal, Layout,
 };
 mod record;
 #[cfg(feature = "serde")]
@@ -57,6 +57,19 @@ macro_rules! codec {
                     out.clear();
                 }
                 result
+            }
+
+            /// Decode a frame containing exactly one record without building
+            /// a result vector. Borrowed fields point into the input.
+            pub fn decode_one<'a, R: Record<'a>>(data: &'a [u8]) -> Result<R> {
+                Self::decode_one_with_limits(data, Limits::default())
+            }
+
+            /// Decode exactly one record under explicit resource limits.
+            pub fn decode_one_with_limits<'a, R: Record<'a>>(
+                data: &'a [u8], limits: Limits,
+            ) -> Result<R> {
+                wire::decode_one::<R, { Layout::$name as u8 }>(data, limits)
             }
 
             /// Read a complete frame. Borrowed fields point into the input.

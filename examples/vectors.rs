@@ -63,12 +63,21 @@ fn check_corpus() -> custom_serializer::Result<()> {
         );
         let mut data = vec![0; len];
         input.read_exact(&mut data).expect("read sample");
+        let one = custom_serializer::decode_one::<Entry>(&data);
         match custom_serializer::decode::<Entry>(&data) {
             Ok(rows) => {
                 assert_eq!(Layout::peek(&data)?.encode(&rows)?, data);
+                if let [record] = rows.as_slice() {
+                    assert!(one?.wire_eq(record)?);
+                } else {
+                    assert!(one.is_err());
+                }
                 verdicts.push('1');
             }
-            Err(_) => verdicts.push('0'),
+            Err(_) => {
+                assert!(one.is_err());
+                verdicts.push('0');
+            }
         }
     }
     println!("{verdicts}");
@@ -135,6 +144,10 @@ fn main() -> custom_serializer::Result<()> {
         Layout::Columnar,
         Layout::Compact,
     ] {
+        for row in &rows {
+            let frame = layout.encode(std::slice::from_ref(row))?;
+            assert!(custom_serializer::decode_one::<Entry>(&frame)?.wire_eq(row)?);
+        }
         let b = layout.encode(&rows)?;
         let back = custom_serializer::decode::<Entry>(&b)?;
         assert_eq!(rows, back);

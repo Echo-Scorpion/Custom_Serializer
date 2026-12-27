@@ -1,6 +1,6 @@
 //! Direct access to one fixed-width record. Decode only the slots requested.
 use crate::layout::FIXED;
-use crate::{wire, Error, Fixed, Limits, Record, Result, RowReader};
+use crate::{wire, Error, Fixed, Limits, Record, Result};
 use std::marker::PhantomData;
 
 /// A fixed-width frame with a checked header, schema and total length.
@@ -68,20 +68,7 @@ impl<'a, R: Record<'a>> FixedIndex<'a, R> {
             .map(|slot| self.read(slot))
     }
 
-    fn read(&self, mut slot: &'a [u8]) -> Result<R> {
-        self.limits.storage::<R>(1)?;
-        let mut reader = RowReader::<FIXED> {
-            row: &mut slot,
-            columns: &mut [],
-            present: R::SCHEMA.fields.len(),
-            index: 0,
-            limits: self.limits,
-        };
-        let row = R::read(&mut reader)?;
-        reader.check_count::<R>()?;
-        if !slot.is_empty() {
-            return Err(Error::Invalid("trailing bytes"));
-        }
-        Ok(row)
+    fn read(&self, slot: &'a [u8]) -> Result<R> {
+        wire::read_one::<R, FIXED>(slot, self.limits)
     }
 }

@@ -18,8 +18,14 @@ Performance comparisons use the same source values, destination ownership and va
 
 The Rust example checks typed records against the frozen frames. Each reference implementation also constructs the original records independently, tests all truncation points and rejects damaged delta bases. A shared corpus flips the high and low bit of each byte separately, cuts frames at every position and appends surplus bytes. Rust, Python and TypeScript each report an independent decision for every case. A valid change must re-encode to exactly the same bytes. Use `python tools/interop.py --typecheck` to reproduce the comparison.
 
+Use `python tools/interop.py --stress` to also test all eight bit positions in the frozen frames and 3,000 generated batches across four layouts. Each generated frame has six mutations. Each original must be accepted. For mutations every implementation must make the same decision and every accepted input must re-encode exactly. The generated cases exercise Unicode, nulls, omitted fields, integer limits, finite floating-point values and opaque bytes. The stress set overlaps the standard cases.
+
+For each corpus input the Rust test driver also checks `decode_one`. It must succeed exactly when the batch reader accepts one record, and both must agree on the wire values. The public interface tests exercise every single-bit change to two one-row fixtures in each enabled layout.
+
 ## Releasing
 
-The standard benchmark and the change-budget sweep each have their own pair of sample archives. The summary verifier checks case coverage, sample counts, consistent message sizes across equivalent delta strategies and the full-page fallback above the cutoff. Both comparisons run against the files unpacked from the release candidate.
+The standard benchmark, change-budget sweep and single-record study each have their own pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All three comparisons run against the files unpacked from the release candidate.
+
+The timing tool keeps integer nanoseconds for each batch of calls. It compares the median and p95 as exact ratios before rounding for display. A regression test covers a 96-call sample where dividing the two durations by 96 before calculating the ratio would incorrectly classify an exact 10× as a miss.
 
 The CI Rust matrix exercises the minimum toolchain and current stable on Linux, plus stable on Windows. The quality job uses the formatting and Clippy toolchain in the [development guide](development.md). Use `python tools/check.py --matrix-only` to reproduce the feature checks. A release candidate also runs a short optimized benchmark to verify the executable and sample collection. Timing on shared hosted runners is advisory. The portable job tests the packaging and reporting tools using `python -B -m unittest tools.test_tools`. The package rehearsal recomputes the saved measurement tables after unpacking the source.
