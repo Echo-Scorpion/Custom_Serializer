@@ -221,6 +221,121 @@ console.log(
   "Prepared frames, pages, patches and deltas agree with ordinary encoding",
 );
 
+// Sparse edits can be repeated, including using an edited batch as a patch.
+// Check output after every edit, with old pages and a second schema still live.
+{
+  let rows = Array.from({ length: 521 }, (_, i) => records[i % 3]);
+  let batch = codec.prepareFrame(codec.encode(rows));
+  const initial = batch.pages(),
+    start = codec.encode(rows);
+  const keys = { stream: 11n, revision: 2n, count: rows.length };
+  const alternate = new NamedCodec(
+    encode({ ...schema, version: 5 }, []),
+    names,
+  );
+  for (let step = 0; step < 96; step++) {
+    const positions = [
+      ...new Set([0, (step * 5) % 520, 520, (step * 23) % 521]),
+    ].sort((a, b) => a - b);
+    const patch = positions.map((i) => records[(i + step) % 3]);
+    const saved = batch.pages([520, 0, 1, 520]),
+      original = saved.frame(0, 4);
+    const next = batch.replaced(positions, codec.prepare(patch));
+    for (const i of positions) rows[i] = records[(i + step) % 3];
+    const expected = codec.encode(rows);
+    assert.deepEqual(next.pages().frame(0, rows.length), expected);
+    assert.deepEqual(
+      next.changes(keys, 3n, positions),
+      codec.changes(
+        keys,
+        3n,
+        positions.map((i) => [i, rows[i]]),
+      ),
+    );
+    const order = [
+      520,
+      5,
+      4,
+      2,
+      0,
+      1,
+      2,
+      5,
+      ...positions,
+      ...positions.toReversed(),
+    ];
+    assert.deepEqual(
+      next.snapshot(11n, 3n, order),
+      codec.snapshot(
+        11n,
+        3n,
+        order.map((i) => rows[i]),
+      ),
+    );
+    const from = (step * 19) % 489;
+    assert.deepEqual(
+      next.pages().frame(from, from + 32),
+      codec.encode(rows.slice(from, from + 32)),
+    );
+    assert.deepEqual(next.pages().frame(from, from), template);
+    assert.deepEqual(
+      next.pages(order).frame(1, 4),
+      codec.encode(order.slice(1, 4).map((i) => rows[i])),
+    );
+    assert.throws(() => next.replaced([3], alternate.prepare([records[0]])));
+    assert.deepEqual(saved.frame(0, 4), original);
+    batch = next;
+  }
+  const dest = codec
+    .prepare([records[2], ...rows, records[0]])
+    .replaced([0], codec.prepare([records[1]]));
+  const targets = rows.map((_, i) => i + 1);
+  const final = dest.replaced(targets, batch);
+  assert.deepEqual(
+    final.pages().frame(0, rows.length + 2),
+    codec.encode([records[1], ...rows, records[0]]),
+  );
+  assert.deepEqual(initial.frame(0, rows.length), start);
+  const wide = new NamedCodec(
+    encode({ id: 301, version: 1, fields: [{ id: 1, kind: Kind.Bytes }] }, []),
+    ["data"],
+  );
+  const narrow = wide.prepare(Array(500).fill({ data: new Uint8Array() }));
+  assert.equal(
+    narrow.allocatedBytes,
+    wide.encode(Array(500).fill({ data: new Uint8Array() })).length + 501 * 4,
+  );
+  const changed = narrow.replaced(
+    [100],
+    wide.prepare([{ data: new Uint8Array(4096) }]),
+  );
+  assert.equal(changed.allocatedBytes, narrow.allocatedBytes + 4100);
+  const sameSlot = changed.replaced(
+    [100],
+    wide.prepare([{ data: new Uint8Array(30) }]),
+  );
+  assert.equal(sameSlot.allocatedBytes, narrow.allocatedBytes + 34);
+  const many = sameSlot.replaced(
+    [125],
+    wide.prepare([{ data: new Uint8Array(65536) }]),
+  );
+  assert.equal(
+    many.allocatedBytes,
+    many.pages().frame(0, 500).length + 501 * 4,
+  );
+  assert.throws(() =>
+    changed.pages(Array(16384).fill(100)).snapshot(1n, 2n, 0, 16384),
+  );
+  assert.deepEqual(
+    changed.select([100, 99, 100]),
+    wide.encode([
+      { data: new Uint8Array(4096) },
+      { data: new Uint8Array() },
+      { data: new Uint8Array(4096) },
+    ]),
+  );
+}
+
 // A generated row constructor only receives checked cells. Replacing it with
 // stale code that reads too many or too few cells must fail at the row boundary.
 let built = 0;

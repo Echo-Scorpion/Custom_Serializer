@@ -83,6 +83,10 @@ console.assert(current.refresh(delta).rows[0].quantity === 9);
 
 Here the last two arrays give the destination positions and the corresponding source positions. For a complete, identically ordered next revision, `updated.changes(current.checkpoint, 8n, [0])` produces the same bytes. `replaced` checks the wire schema and shares storage when replacing none or all of the rows. Use `select(positions)` or `snapshot(stream, revision, positions)` when a new selection is needed only once.
 
+Small TypeScript replacements can share the original dense frame and offsets. The batch keeps independent changed rows in a single table. Replacing the same row discards its earlier edit. The table holds at most 64 rows, at most one row in 32 and at most 64 KiB of row data. Larger edits or an accumulation of small edits rebuild the dense storage. These cutoffs are implementation details. Reading scattered positions after small edits can take more time. Old pages still return their original values.
+
+Use `batch.allocatedBytes` to count the retained frame, row offsets and edited row buffers. This includes any shared allocation in full, even if several batches use it. It excludes JavaScript objects, map entries and separate page orders. Old values in shared storage can remain resident. Drop all batches and page handles when their authorization ends.
+
 When an authorized page often arrives again in full, keep one TypeScript receiver for that stream.
 
 ```ts

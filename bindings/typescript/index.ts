@@ -919,6 +919,8 @@ export interface PreparedPages {
 /** Immutable General records. Assign a new stream if membership, order or authority changes. */
 export interface PreparedBatch {
   readonly length: number;
+  /** Data and offset capacities, including shared allocations, excluding JS object overhead. */
+  readonly allocatedBytes: number;
   select(positions: readonly number[]): Uint8Array;
   snapshot(
     stream: bigint,
@@ -971,10 +973,19 @@ function snapshotHeader(stream: bigint, revision: bigint) {
   return bytes;
 }
 
+// A prepared batch retains one dense allocation. For small changes, keep
+// the newest row at each touched index, in index order, independently owned.
+// No reference to a prior batch or the patch allocation is retained.
+const editRows = 64;
+const editBytes = 64 * 1024;
+type Edits = { rows: ReadonlyMap<number, Uint8Array>; bytes: number };
+
 class PreparedRecords implements PreparedBatch {
   readonly #schema: Schema;
   readonly #bytes: Uint8Array;
   readonly #offsets: Uint32Array;
+  readonly #edits?: Edits;
+  readonly #size: number;
   readonly length: number;
 
   constructor(
@@ -982,13 +993,50 @@ class PreparedRecords implements PreparedBatch {
     schema: Schema,
     bytes: Uint8Array,
     offsets: Uint32Array,
+    size = bytes.length,
+    edits?: Edits,
   ) {
     check(key === captureKey, "use codec.prepare");
     this.#schema = schema;
     this.#bytes = bytes;
     this.#offsets = offsets;
+    this.#size = size;
+    this.#edits = edits;
     this.length = offsets.length - 1;
     Object.freeze(this);
+  }
+
+  get allocatedBytes() {
+    return (
+      this.#bytes.buffer.byteLength +
+      this.#offsets.byteLength +
+      (this.#edits?.bytes ?? 0)
+    );
+  }
+
+  #rowLength(i: number) {
+    return (
+      this.#edits?.rows.get(i)?.length ??
+      this.#offsets[i + 1] - this.#offsets[i]
+    );
+  }
+
+  #spans(
+    start: number,
+    stop: number,
+    dense: (lo: number, hi: number) => void,
+    changed: (bytes: Uint8Array) => void,
+  ) {
+    if (this.#edits) {
+      for (const [i, bytes] of this.#edits.rows) {
+        if (i >= stop) break;
+        if (i < start) continue;
+        if (i > start) dense(start, i);
+        changed(bytes);
+        start = i + 1;
+      }
+    }
+    if (start < stop) dense(start, stop);
   }
 
   #write(
@@ -1003,12 +1051,23 @@ class PreparedRecords implements PreparedBatch {
       src = this.#bytes,
       h = prefix?.length ?? 0;
     let n = 0;
+    const edits = this.#edits?.rows;
     if (order) {
-      for (let j = start; j < stop; j++) {
-        const i = order[j];
-        n += offsets[i + 1] - offsets[i];
-      }
-    } else n = offsets[stop] - offsets[start];
+      if (edits)
+        for (let j = start; j < stop; j++) n += this.#rowLength(order[j]);
+      else
+        for (let j = start; j < stop; j++) {
+          const i = order[j];
+          n += offsets[i + 1] - offsets[i];
+        }
+    } else {
+      n = offsets[stop] - offsets[start];
+      if (edits)
+        for (const [i, row] of edits) {
+          if (i >= stop) break;
+          if (i >= start) n += row.length - (offsets[i + 1] - offsets[i]);
+        }
+    }
     const total = h + offsets[0] + n;
     check(total <= maxBytes, "byte limit");
     const out = new Uint8Array(total);
@@ -1018,12 +1077,31 @@ class PreparedRecords implements PreparedBatch {
     dv.setUint32(h + 16, stop - start, true);
     dv.setUint32(h + 20, n, true);
     let at = h + offsets[0];
-    if (!order) out.set(src.subarray(offsets[start], offsets[stop]), at);
-    else
+    if (!order) {
+      if (!edits) out.set(src.subarray(offsets[start], offsets[stop]), at);
+      else {
+        const put = (bytes: Uint8Array) => {
+          out.set(bytes, at);
+          at += bytes.length;
+        };
+        this.#spans(
+          start,
+          stop,
+          (lo, hi) => put(src.subarray(offsets[lo], offsets[hi])),
+          put,
+        );
+      }
+    } else
       for (let j = start; j < stop; ) {
         const first = order[j++];
+        const changed = edits?.get(first);
+        if (changed) {
+          out.set(changed, at);
+          at += changed.length;
+          continue;
+        }
         let end = first + 1;
-        while (j < stop && order[j] === end) {
+        while (j < stop && order[j] === end && !edits?.has(end)) {
           j++;
           end++;
         }
@@ -1114,9 +1192,37 @@ class PreparedRecords implements PreparedBatch {
     check(patch.length === targets.length, "replacement count");
     if (!targets.length) return this;
     if (targets.length === this.length) return patch;
-    let n = this.#bytes.length + (patch.#bytes.length - h);
-    for (const i of targets) n -= offsets[i + 1] - offsets[i];
+    let n = this.#size + (patch.#size - h);
+    for (const i of targets) n -= this.#rowLength(i);
     check(n <= maxBytes, "byte limit");
+    const retained = this.#edits;
+    if (
+      targets.length + (retained?.rows.size ?? 0) <=
+        Math.min(editRows, this.length / 32) &&
+      patch.#size - h + (retained?.bytes ?? 0) <= editBytes
+    ) {
+      const map = new Map(retained?.rows);
+      let bytes = retained?.bytes ?? 0;
+      for (let i = 0; i < targets.length; i++) {
+        const row =
+          patch.#edits?.rows.get(i) ??
+          patch.#bytes.slice(changed[i], changed[i + 1]);
+        bytes += row.length - (map.get(targets[i])?.length ?? 0);
+        map.set(targets[i], row);
+      }
+      // Targets alone are already sorted. Merge old and new keys only if needed.
+      const rows = retained
+        ? new Map([...map].sort((a, b) => a[0] - b[0]))
+        : map;
+      return new PreparedRecords(
+        captureKey,
+        this.#schema,
+        this.#bytes,
+        offsets,
+        n,
+        { rows, bytes },
+      );
+    }
     const out = new Uint8Array(n),
       ends = new Uint32Array(offsets.length);
     out.set(this.#bytes.subarray(0, h));
@@ -1124,13 +1230,22 @@ class PreparedRecords implements PreparedBatch {
     let at = h,
       j = 0;
     ends[0] = at;
+    const put = (row: Uint8Array) => {
+      out.set(row, at);
+      at += row.length;
+      ends[++j] = at;
+    };
+    const dense = (src: PreparedRecords, lo: number, hi: number) => {
+      const p = src.#offsets;
+      out.set(src.#bytes.subarray(p[lo], p[hi]), at);
+      const delta = at - p[lo];
+      for (let i = lo; i < hi; i++) ends[++j] = p[i + 1] + delta;
+      at = p[hi] + delta;
+    };
     const copy = (src: PreparedRecords, first: number, stop: number) => {
       if (first === stop) return;
-      const p = src.#offsets;
-      out.set(src.#bytes.subarray(p[first], p[stop]), at);
-      const delta = at - p[first];
-      for (let i = first; i < stop; i++) ends[++j] = p[i + 1] + delta;
-      at = p[stop] + delta;
+      if (!src.#edits) dense(src, first, stop);
+      else src.#spans(first, stop, (lo, hi) => dense(src, lo, hi), put);
     };
     let start = 0;
     for (let k = 0; k < targets.length; ) {
