@@ -66,6 +66,21 @@ const next = current.refresh(update);
 console.log(next.rows[0].quantity);
 ```
 
+The TypeScript producer also prepares General rows. Use `pages()` to keep the source order without allocating an index per position. To reuse any other order, pass an array to `pages(positions)`. The client captures that array as four bytes per position. The batch holds its own encoded bytes and four bytes per boundary. Each result has independent storage.
+
+```ts
+const batch = codec.prepare(current.rows);
+const selected = batch.pages([0, 0]);
+const twice = selected.snapshot(885n, 1n, 0, 2);
+console.assert(codec.open(885n, twice).rows.length === 2);
+const patch = codec.prepare([{ ...current.rows[0], quantity: 9 }]);
+const updated = batch.replaced([0], patch);
+const delta = patch.changes(current.checkpoint, 8n, [0], [0]);
+console.assert(current.refresh(delta).rows[0].quantity === 9);
+```
+
+Here the last two arrays give the destination positions and the corresponding source positions. For a complete, identically ordered next revision, `updated.changes(current.checkpoint, 8n, [0])` produces the same bytes. `replaced` checks the wire schema and shares storage when replacing none or all of the rows. Use `select(positions)` or `snapshot(stream, revision, positions)` when a new selection is needed only once.
+
 When an authorized page often arrives again in full, keep one TypeScript receiver for that stream.
 
 ```ts

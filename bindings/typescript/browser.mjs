@@ -52,7 +52,37 @@ try {
     const raw = Uint8Array.from(atob(fixture.General.start.data), (c) =>
       c.charCodeAt(0),
     );
-    const rows = codec.open(741n, raw).rows.slice(0, 1);
+    const source = codec.open(741n, raw);
+    const batch = codec.prepare(source.rows);
+    const bytesEqual = (a, b) =>
+      a.length === b.length && a.every((v, i) => v === b[i]);
+    const view = batch.pages([7, 3, 7]);
+    const picked = [source.rows[7], source.rows[3], source.rows[7]];
+    if (
+      !bytesEqual(
+        view.snapshot(745n, 17n, 0, 3),
+        codec.snapshot(745n, 17n, picked),
+      )
+    )
+      throw Error("prepared page");
+    const patch = codec.prepare([source.rows[3]]);
+    const delta = patch.changes(source.checkpoint, 18n, [7], [0]);
+    if (
+      !bytesEqual(
+        delta,
+        codec.changes(source.checkpoint, 18n, [[7, source.rows[3]]]),
+      )
+    )
+      throw Error("prepared delta");
+    const updated = batch.replaced([7], patch);
+    if (
+      !bytesEqual(
+        updated.pages().frame(0, 200),
+        codec.encode(source.refresh(delta).rows),
+      )
+    )
+      throw Error("prepared replacement");
+    const rows = source.rows.slice(0, 1);
     let tested = 0;
     for (const layout of Object.values(Layout)) {
       const packet = codec.snapshot(745n, 17n, rows, layout);

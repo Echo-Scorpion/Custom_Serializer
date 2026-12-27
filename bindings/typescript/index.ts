@@ -751,6 +751,7 @@ function encodeRows(
   names?: readonly string[],
   w = new Writer(),
   plan?: NamedPlan,
+  offsets?: Uint32Array,
 ): Uint8Array {
   check(Array.isArray(rows), "row array required");
   let sizeHint = 0;
@@ -803,11 +804,14 @@ function encodeRows(
       w.dv.setUint32(start + 4 * (i + 1), w.pos - base, true);
     }
   } else {
+    let at = 0;
+    if (offsets) offsets[0] = start;
     for (const row of rows) {
       for (let i = 0; i < s.fields.length; i++) {
         const f = s.fields[i];
         w.cell(f, row, layout, names ? names[i] : f.id);
       }
+      if (offsets) offsets[++at] = w.pos;
     }
   }
   w.dv.setUint32(header + 20, w.pos - start, true);
@@ -886,6 +890,250 @@ const reservedNames = new Set([
   "__lookupSetter__",
 ]);
 
+/** A bounded order of authorized rows. End offsets are exclusive. */
+export interface PreparedPages {
+  readonly length: number;
+  frame(start: number, stop: number): Uint8Array;
+  snapshot(
+    stream: bigint,
+    revision: bigint,
+    start: number,
+    stop: number,
+  ): Uint8Array;
+}
+
+/** Immutable General records. Assign a new stream if membership, order or authority changes. */
+export interface PreparedBatch {
+  readonly length: number;
+  select(positions: readonly number[]): Uint8Array;
+  snapshot(
+    stream: bigint,
+    revision: bigint,
+    positions: readonly number[],
+  ): Uint8Array;
+  pages(positions?: readonly number[]): PreparedPages;
+  replaced(positions: readonly number[], patch: PreparedBatch): PreparedBatch;
+  changes(
+    base: Checkpoint,
+    revision: bigint,
+    positions: readonly number[],
+    sourcePositions?: readonly number[],
+  ): Uint8Array;
+}
+
+const captureKey = Symbol();
+
+// Read each index exactly once into private, bounded storage. Repetition is
+// allowed in a source order. Destination indices must strictly increase.
+function orderOf(
+  schema: Schema,
+  input: readonly number[],
+  limit: number,
+  sorted = false,
+) {
+  check(Array.isArray(input), "position array required");
+  const size = input.length;
+  counts(schema, size);
+  if (sorted) uint(size, limit);
+  const order = new Uint32Array(size);
+  let min = 0;
+  for (let j = 0; j < size; j++) {
+    const i = input[j];
+    uint(i, limit - 1, min);
+    order[j] = i;
+    if (sorted) min = i + 1;
+  }
+  return order;
+}
+
+function snapshotHeader(stream: bigint, revision: bigint) {
+  u64(stream);
+  u64(revision);
+  const bytes = new Uint8Array(20),
+    dv = view(bytes);
+  dv.setUint32(0, 0x31535343, true);
+  dv.setBigUint64(4, stream, true);
+  dv.setBigUint64(12, revision, true);
+  return bytes;
+}
+
+class PreparedRecords implements PreparedBatch {
+  readonly #schema: Schema;
+  readonly #bytes: Uint8Array;
+  readonly #offsets: Uint32Array;
+  readonly length: number;
+
+  constructor(
+    key: symbol,
+    schema: Schema,
+    bytes: Uint8Array,
+    offsets: Uint32Array,
+  ) {
+    check(key === captureKey, "use codec.prepare");
+    this.#schema = schema;
+    this.#bytes = bytes;
+    this.#offsets = offsets;
+    this.length = offsets.length - 1;
+    Object.freeze(this);
+  }
+
+  #write(
+    order: Uint32Array | undefined,
+    start: number,
+    stop: number,
+    prefix?: Uint8Array,
+  ) {
+    uint(start, order?.length ?? this.length);
+    uint(stop, order?.length ?? this.length, start);
+    const offsets = this.#offsets,
+      src = this.#bytes,
+      h = prefix?.length ?? 0;
+    let n = 0;
+    if (order) {
+      for (let j = start; j < stop; j++) {
+        const i = order[j];
+        n += offsets[i + 1] - offsets[i];
+      }
+    } else n = offsets[stop] - offsets[start];
+    const total = h + offsets[0] + n;
+    check(total <= maxBytes, "byte limit");
+    const out = new Uint8Array(total);
+    if (prefix) out.set(prefix);
+    out.set(src.subarray(0, offsets[0]), h);
+    const dv = view(out);
+    dv.setUint32(h + 16, stop - start, true);
+    dv.setUint32(h + 20, n, true);
+    let at = h + offsets[0];
+    if (!order) out.set(src.subarray(offsets[start], offsets[stop]), at);
+    else
+      for (let j = start; j < stop; ) {
+        const first = order[j++];
+        let end = first + 1;
+        while (j < stop && order[j] === end) {
+          j++;
+          end++;
+        }
+        out.set(src.subarray(offsets[first], offsets[end]), at);
+        at += offsets[end] - offsets[first];
+      }
+    return out;
+  }
+
+  select(positions: readonly number[]) {
+    const order = orderOf(this.#schema, positions, this.length);
+    return this.#write(order, 0, order.length);
+  }
+
+  snapshot(stream: bigint, revision: bigint, positions: readonly number[]) {
+    const prefix = snapshotHeader(stream, revision);
+    const order = orderOf(this.#schema, positions, this.length);
+    return this.#write(order, 0, order.length, prefix);
+  }
+
+  pages(positions?: readonly number[]): PreparedPages {
+    const order =
+      positions === undefined
+        ? undefined
+        : orderOf(this.#schema, positions, this.length);
+    return Object.freeze({
+      length: order?.length ?? this.length,
+      frame: (start: number, stop: number) => this.#write(order, start, stop),
+      snapshot: (
+        stream: bigint,
+        revision: bigint,
+        start: number,
+        stop: number,
+      ) => this.#write(order, start, stop, snapshotHeader(stream, revision)),
+    });
+  }
+
+  changes(
+    base: Checkpoint,
+    revision: bigint,
+    positions: readonly number[],
+    sourcePositions?: readonly number[],
+  ) {
+    const { stream, revision: prior, count } = base;
+    u64(stream);
+    u64(prior);
+    u64(revision);
+    counts(this.#schema, count);
+    if (
+      revision <= prior ||
+      (sourcePositions === undefined && count !== this.length)
+    )
+      throw new SnapshotMismatch("incompatible delta");
+    const targets = orderOf(this.#schema, positions, count, true);
+    const order =
+      sourcePositions === undefined
+        ? targets
+        : orderOf(this.#schema, sourcePositions, this.length);
+    check(order.length === targets.length, "replacement count");
+    const prefix = new Uint8Array(36 + 4 * targets.length),
+      dv = view(prefix);
+    dv.setUint32(0, 0x31445343, true);
+    dv.setBigUint64(4, stream, true);
+    dv.setBigUint64(12, prior, true);
+    dv.setBigUint64(20, revision, true);
+    dv.setUint32(28, count, true);
+    dv.setUint32(32, targets.length, true);
+    for (let i = 0; i < targets.length; i++)
+      dv.setUint32(36 + 4 * i, targets[i], true);
+    return this.#write(order, 0, order.length, prefix);
+  }
+
+  replaced(positions: readonly number[], patch: PreparedBatch): PreparedBatch {
+    check(
+      patch instanceof PreparedRecords && #bytes in patch,
+      "prepared patch required",
+    );
+    const offsets = this.#offsets,
+      changed = patch.#offsets;
+    const h = offsets[0];
+    check(
+      h === changed[0] &&
+        samePacket(this.#bytes.subarray(0, 16), patch.#bytes.subarray(0, 16)) &&
+        samePacket(this.#bytes.subarray(24, h), patch.#bytes.subarray(24, h)),
+      "replacement schema",
+    );
+    const targets = orderOf(this.#schema, positions, this.length, true);
+    check(patch.length === targets.length, "replacement count");
+    if (!targets.length) return this;
+    if (targets.length === this.length) return patch;
+    let n = this.#bytes.length + (patch.#bytes.length - h);
+    for (const i of targets) n -= offsets[i + 1] - offsets[i];
+    check(n <= maxBytes, "byte limit");
+    const out = new Uint8Array(n),
+      ends = new Uint32Array(offsets.length);
+    out.set(this.#bytes.subarray(0, h));
+    view(out).setUint32(20, n - h, true);
+    let at = h,
+      j = 0;
+    ends[0] = at;
+    const copy = (src: PreparedRecords, first: number, stop: number) => {
+      if (first === stop) return;
+      const p = src.#offsets;
+      out.set(src.#bytes.subarray(p[first], p[stop]), at);
+      const delta = at - p[first];
+      for (let i = first; i < stop; i++) ends[++j] = p[i + 1] + delta;
+      at = p[stop] + delta;
+    };
+    let start = 0;
+    for (let k = 0; k < targets.length; ) {
+      copy(this, start, targets[k]);
+      const begin = k;
+      start = targets[k++] + 1;
+      while (k < targets.length && targets[k] === start) {
+        k++;
+        start++;
+      }
+      copy(patch, begin, k);
+    }
+    copy(this, start, this.length);
+    return new PreparedRecords(captureKey, this.#schema, out, ends);
+  }
+}
+
 /** Bind a trusted template to client names in increasing field-ID order. */
 export class NamedCodec<T extends object = Record<string, Cell>> {
   readonly #schema: Schema;
@@ -935,6 +1183,28 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       undefined,
       this.#plan,
     );
+  }
+
+  /** Capture the entire input as General rows with bounded offsets. */
+  prepare(rows: readonly T[]): PreparedBatch {
+    check(Array.isArray(rows), "row array required");
+    const n = rows.length;
+    counts(this.#schema, n);
+    // A getter on one record can change the caller's array. Capture each
+    // reference once, before any size-sensitive encoding begins.
+    const stable = new Array<T>(n);
+    for (let i = 0; i < n; i++) stable[i] = rows[i];
+    const offsets = new Uint32Array(n + 1);
+    const packet = encodeRows(
+      this.#schema,
+      stable,
+      Layout.General,
+      this.#names,
+      undefined,
+      this.#plan,
+      offsets,
+    );
+    return new PreparedRecords(captureKey, this.#schema, packet, offsets);
   }
 
   decode(frame: Uint8Array): T[] {

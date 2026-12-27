@@ -31,6 +31,158 @@ for (const layout of Object.values(Layout)) {
 }
 console.log("Named records match ID records in every layout");
 
+// Prepared captures own their byte storage and preserve requested order.
+{
+  const source = records.map((r) => structuredClone(r));
+  const batch = codec.prepare(source);
+  assert.equal(batch.length, 3);
+  const ordered = [2, 0, 2, 1];
+  const pages = batch.pages(ordered);
+  const first = ordered.map((i) => records[i]);
+  ordered.fill(0);
+  source[2].raw.fill(0);
+  source[1].sku = "mutated";
+  source.length = 0;
+  assert(Object.isFrozen(batch) && Object.isFrozen(pages));
+  assert.equal(pages.length, 4);
+  for (let i = 0; i <= pages.length; i++)
+    for (let j = i; j <= pages.length; j++) {
+      const expected = first.slice(i, j);
+      const written = pages.frame(i, j);
+      assert.deepEqual(written, codec.encode(expected));
+      written.fill(0xa5);
+      assert.deepEqual(
+        pages.snapshot(9n, 11n, i, j),
+        codec.snapshot(9n, 11n, expected),
+      );
+    }
+  assert.deepEqual(batch.pages().frame(0, 3), codec.encode(records));
+  assert.deepEqual(batch.select([2, 0, 2, 1]), codec.encode(first));
+  assert.deepEqual(batch.select([]), template);
+  assert.deepEqual(
+    batch.snapshot(15n, 9n, [1, 0]),
+    codec.snapshot(15n, 9n, [records[1], records[0]]),
+  );
+  const empty = codec.prepare([]);
+  assert.deepEqual(
+    empty.pages().snapshot(0n, 0n, 0, 0),
+    codec.snapshot(0n, 0n, []),
+  );
+  const base = { stream: 2n ** 64n - 1n, revision: 2n ** 64n - 2n, count: 3 };
+  const next = base.revision + 1n;
+  for (const pos of [[], [1], [0, 1, 2]])
+    assert.deepEqual(
+      batch.changes(base, next, pos),
+      codec.changes(
+        base,
+        next,
+        pos.map((i) => [i, records[i]]),
+      ),
+    );
+  const patch = codec.prepare([records[2], records[0]]);
+  const updated = batch.replaced([0, 2], patch);
+  const expected = codec.changes(base, next, [
+    [0, records[2]],
+    [2, records[0]],
+  ]);
+  assert.deepEqual(updated.changes(base, next, [0, 2]), expected);
+  assert.deepEqual(patch.changes(base, next, [0, 2], [0, 1]), expected);
+  assert.deepEqual(
+    patch.changes(base, next, [0, 1, 2], [0, 1, 0]),
+    codec.changes(base, next, [
+      [0, records[2]],
+      [1, records[0]],
+      [2, records[2]],
+    ]),
+  );
+  assert.deepEqual(
+    updated.pages().frame(0, 3),
+    codec.encode(records.toReversed()),
+  );
+  assert.deepEqual(batch.pages().frame(0, 3), codec.encode(records));
+  assert.deepEqual(
+    batch.replaced([], empty).pages().frame(0, 3),
+    codec.encode(records),
+  );
+  assert.deepEqual(
+    batch.replaced([0, 1, 2], batch).select([2, 0]),
+    codec.encode([records[2], records[0]]),
+  );
+  for (const bad of [
+    [0, 0],
+    [1, 0],
+    [-1, 1],
+    [0, 3],
+    [0, true],
+    [0, 1.1],
+    [0],
+    [0, 1, 2],
+  ]) {
+    assert.throws(() => batch.replaced(bad, patch));
+    assert.throws(() => batch.changes(base, next, bad, [1, 0]));
+  }
+  for (const bad of [
+    [true],
+    ["0"],
+    [3],
+    [-1],
+    [NaN],
+    [Infinity],
+    Array(1),
+    Array(100001),
+    new Uint8Array(1),
+    null,
+  ]) {
+    assert.throws(() => batch.select(bad));
+    assert.throws(() => batch.pages(bad));
+    assert.throws(() => batch.snapshot(1n, 2n, bad));
+    assert.throws(() => batch.changes(base, next, [0], bad));
+  }
+  for (const bad of [
+    [1, 0],
+    [-1, 0],
+    [0, 5],
+    [0, 1.1],
+    [1, true],
+  ]) {
+    assert.throws(() => pages.frame(...bad));
+    assert.throws(() => pages.snapshot(0n, 1n, ...bad));
+  }
+  assert.throws(() => batch.changes(base, base.revision, []));
+  assert.throws(() =>
+    batch.changes({ ...base, count: 100001 }, next, [0], [0]),
+  );
+  assert.throws(() => patch.changes(base, next, [0]));
+  assert.throws(() => batch.snapshot(-1n, 0n, []));
+  assert.throws(() => batch.pages().snapshot(0n, 0, 0, 0));
+  assert.throws(() => batch.replaced([0], {}));
+  const altered = encode({ ...schema, version: 3 }, []);
+  const other = new NamedCodec(altered, names);
+  assert.throws(() => batch.replaced([0], other.prepare([records[0]])));
+  assert.throws(() => codec.prepare([{ ...records[0], extra: 3 }]));
+  assert.throws(() =>
+    codec.prepare([records[0], { ...records[1], sku: "123456789" }]),
+  );
+  const wide = new NamedCodec(
+    encode({ id: 300, version: 1, fields: [{ id: 1, kind: Kind.Bytes }] }, []),
+    ["data"],
+  );
+  const one = wide.prepare([{ data: new Uint8Array(4096) }]);
+  assert.throws(() => one.select(Array(16384).fill(0)));
+  const readOnce = [1];
+  let calls = 0;
+  Object.defineProperty(readOnce, "0", {
+    get() {
+      return ++calls === 1 ? 2 : 100;
+    },
+  });
+  assert.deepEqual(batch.select(readOnce), codec.encode([records[2]]));
+  assert.equal(calls, 1);
+}
+console.log(
+  "Prepared frames, pages, patches and deltas agree with ordinary encoding",
+);
+
 // A generated row constructor only receives checked cells. Replacing it with
 // stale code that reads too many or too few cells must fail at the row boundary.
 let built = 0;
