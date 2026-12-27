@@ -194,6 +194,79 @@ assert.throws(
   SnapshotMismatch,
 );
 const full = codec.snapshot(stream, 9n, second.rows);
+assert.throws(() => mapped.receiver(-1n), RangeError);
+assert.throws(
+  () => mapped.receiver(stream).accept(Array.from(firstBytes)),
+  RangeError,
+);
+const recursive = new NamedCodec(template, names, (next) => {
+  assert.throws(() => nested.accept(firstBytes), RangeError);
+  const row = { sku: next(), stock: next(), ready: next() };
+  const bytes = next();
+  if (bytes !== undefined) row.raw = bytes;
+  return row;
+});
+const nested = recursive.receiver(stream);
+assert.deepEqual(nested.accept(firstBytes).rows, records);
+for (const layout of Object.values(Layout)) {
+  const read = mapped.receiver(stream);
+  const packet = mapped.snapshot(stream, 7n, records, layout);
+  const input = Buffer.from(packet);
+  assert.throws(() => read.accept(patch));
+  const cached = read.accept(input);
+  input.fill(0);
+  assert.deepEqual(cached.rows, records);
+  const calls = built;
+  assert(Object.isFrozen(cached.rows));
+  assert(Object.isFrozen(cached.rows[0]));
+  assert.throws(() => (cached.rows[0].ready = true), TypeError);
+  cached.rows[2].raw.fill(2);
+  assert.deepEqual(cached.rows[2].raw, records[2].raw);
+  for (const n of [0, 1, 2, 3, 5]) {
+    const padded = new Uint8Array(n + packet.length + 3);
+    padded.set(packet, n);
+    assert.equal(read.accept(padded.subarray(n, n + packet.length)), cached);
+  }
+  assert.equal(built, calls);
+  for (const size of [
+    packet.length - 4,
+    packet.length - 3,
+    packet.length - 2,
+    packet.length - 1,
+  ]) {
+    const bad = packet.slice();
+    bad[size] ^= 1;
+    assert.throws(() => read.accept(bad), SnapshotMismatch);
+  }
+  if (typeof SharedArrayBuffer !== "undefined") {
+    const shared = new Uint8Array(new SharedArrayBuffer(packet.length));
+    shared.set(packet);
+    assert.equal(read.accept(shared), cached);
+  }
+  const conflict = mapped.snapshot(
+    stream,
+    7n,
+    [records[0], records[1], { ...records[2], raw: new Uint8Array([0, 254]) }],
+    layout,
+  );
+  assert.throws(() => read.accept(conflict), SnapshotMismatch);
+  assert.throws(
+    () => read.accept(mapped.snapshot(2n, 8n, records)),
+    SnapshotMismatch,
+  );
+  assert.throws(() => read.accept(packet.subarray(0, -1)));
+  assert.equal(read.accept(packet), cached);
+  const changed = read.accept(patch);
+  assert.equal(changed.rows[1], cached.rows[1]);
+  assert.deepEqual(changed.rows, second.rows);
+  assert.throws(() => read.accept(patch), SnapshotMismatch);
+  assert.throws(() => read.accept(packet), SnapshotMismatch);
+  assert.throws(() => read.accept(full.subarray(0, -1)));
+  const repaired = read.accept(full);
+  assert.deepEqual(repaired.rows, second.rows);
+  assert.equal(read.accept(full), repaired);
+  assert.throws(() => repaired.refresh(full), SnapshotMismatch);
+}
 const recovered = first.refresh(full);
 assert.deepEqual(recovered.rows, second.rows);
 assert.equal(recovered.revision, 9n);

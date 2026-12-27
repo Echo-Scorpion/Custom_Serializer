@@ -59,6 +59,20 @@ const next = current.refresh(update);
 console.log(next.rows[0].quantity);
 ```
 
+When an authorized page often arrives again in full, keep one TypeScript receiver for that stream.
+
+```ts
+const reader = codec.receiver(884n);
+const first = reader.accept(packet);
+const again = reader.accept(packet.slice());
+console.assert(first === again);
+const changed = reader.accept(update);
+```
+
+Use `accept` for every message in the stream. A byte-identical repeat of the most recent complete snapshot can reuse the checked page. Any delta still needs the exact base revision. Accepting a delta retires the previous complete packet. Other complete packets must advance the revision and preserve the row count. Failures leave the prior state intact. The ordinary `refresh` method continues to reject repeats.
+
+The receiver retains one complete packet while eligible and the current decoded rows. It freezes the rows and returns a fresh copy on each byte-field read. First use includes allocation and freezing. Compare that cost with the expected number of repeats. Drop the receiver when authority, membership, ordering or stream changes. Check request identity, freshness and permission on every delivery, including repeats. For a one-off reply, use `open`.
+
 For a single frame, use `codec.encode(rows, layout)` and `codec.decode(frame)`. The default layout is General. Python takes a list or tuple of plain dictionaries. TypeScript takes an array of objects. Enable `exactOptionalPropertyTypes` when type-checking. Omit optional keys instead of supplying `undefined`. Both clients reject extra keys. Pass replacements as a list or tuple in Python and an array in TypeScript. Each entry is exactly one pair of an integer position and a complete row, in strictly increasing position order.
 
 Keep a page's records and nested byte values immutable. Successful refreshes share unchanged records. A failed refresh leaves the old page in place. On a missed revision, request a newer full snapshot for the same authorized selection. Pass it through `current.refresh` to enforce the row count and revision. A new selection needs a new authorized stream. Both clients report incompatible revisions or streams as `SnapshotMismatch`. Never fall back to decoding damaged bytes as another format.

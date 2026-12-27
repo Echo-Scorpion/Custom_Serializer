@@ -54,6 +54,12 @@ export interface NamedSnapshot<T extends object> extends Readonly<Snapshot<T>> {
   refresh(message: Uint8Array): NamedSnapshot<T>;
 }
 
+/** A single authorized stream. Atomic acceptance also recognizes a repeat
+ * of the last complete packet, until the stream advances. */
+export interface SnapshotReceiver<T extends object> {
+  accept(message: Uint8Array): NamedSnapshot<Readonly<T>>;
+}
+
 /** The stream or revision does not match this receiver's current page. */
 export class SnapshotMismatch extends RangeError {}
 
@@ -115,6 +121,34 @@ function limits(s: Schema, n: number, layout: number) {
 }
 function view(b: Uint8Array) {
   return new DataView(b.buffer, b.byteOffset, b.length);
+}
+
+function samePacket(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  // DataView accepts unaligned subarrays, including pooled Node Buffers.
+  const x = view(a),
+    y = view(b);
+  let i = 0;
+  for (; i + 4 <= a.length; i += 4)
+    if (x.getUint32(i) !== y.getUint32(i)) return false;
+  for (; i < a.length; ++i) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function freezeRow(row: Record<string, Cell>, byteKeys: readonly string[]) {
+  // Freezing a dictionary does not protect its typed array contents. Keep
+  // the checked bytes private and expose a fresh copy on each field read.
+  for (const name of byteKeys) {
+    const value = row[name];
+    if (value instanceof Uint8Array) {
+      const kept = new Uint8Array(value);
+      Object.defineProperty(row, name, {
+        enumerable: true,
+        get: () => kept.slice(),
+      });
+    }
+  }
+  Object.freeze(row);
 }
 
 class Reader {
@@ -932,6 +966,51 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   open(stream: bigint, data: Uint8Array): NamedSnapshot<T> {
     u64(stream);
     return this.#full(stream, data);
+  }
+
+  /** Keep one immutable page while a stream remains authorized. Drop the
+   * receiver on a scope or selection change. Reauthorize every delivery. */
+  receiver(stream: bigint): SnapshotReceiver<T> {
+    u64(stream);
+    const byteKeys = this.#names.filter(
+      (_, i) => this.#schema.fields[i].kind === Kind.Bytes,
+    );
+    let current: NamedSnapshot<T> | undefined;
+    let complete: Uint8Array | undefined;
+    let busy = false;
+    return Object.freeze({
+      accept: (message: Uint8Array): NamedSnapshot<Readonly<T>> => {
+        check(!busy, "receiver busy");
+        busy = true;
+        try {
+          check(message instanceof Uint8Array, "expected byte array");
+          check(message.length <= maxBytes, "byte limit");
+          // Concurrently writable memory cannot serve as a stable comparison.
+          const input =
+            message.buffer instanceof ArrayBuffer
+              ? message
+              : new Uint8Array(message);
+          if (current && complete && samePacket(complete, input))
+            return current;
+          const delta =
+            input.length >= 4 && view(input).getUint32(0, true) === 0x31445343;
+          const packet = delta ? input : new Uint8Array(input);
+          const next = current
+            ? current.refresh(packet)
+            : this.open(stream, packet);
+          for (let i = 0; i < next.rows.length; ++i) {
+            if (current?.rows[i] !== next.rows[i])
+              freezeRow(next.rows[i] as Record<string, Cell>, byteKeys);
+          }
+          Object.freeze(next.rows);
+          current = next;
+          complete = delta ? undefined : packet;
+          return next;
+        } finally {
+          busy = false;
+        }
+      },
+    });
   }
 
   #full(

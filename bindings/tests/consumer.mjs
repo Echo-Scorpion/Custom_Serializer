@@ -45,6 +45,11 @@ const replacement = { ...original[1], note: "Revised" };
 const revised = first.refresh(new Uint8Array(readFileSync("revised.bin")));
 assert.deepEqual(revised.rows, [original[0], replacement, original[2]]);
 assert.equal(revised.revision, 19n);
+const receiver = codec.receiver(915n);
+const received = receiver.accept(packet(frames.General));
+assert.equal(receiver.accept(packet(frames.General)), received);
+assert.deepEqual(receiver.accept(frames.Delta).rows, revised.rows);
+assert.throws(() => receiver.accept(packet(frames.General)));
 assert.deepEqual(
   codec.changes(first.checkpoint, 19n, [[1, replacement]]),
   frames.Delta,

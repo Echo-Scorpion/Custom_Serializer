@@ -3,6 +3,10 @@ import { codec, type Row } from "./entry.ts";
 
 declare const data: Uint8Array;
 const rows: Row[] = codec.decode(data);
+const retained = codec.receiver(1n).accept(data);
+codec.encode(retained.rows);
+// @ts-expect-error Reused rows are read-only.
+retained.rows[0].count = 1n;
 const row = rows[0];
 const signed: bigint = row.count;
 const optional: string | null | undefined = row.note;
