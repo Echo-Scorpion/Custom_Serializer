@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "custom-serializer"
+version = "0.2.0"
+description = "Portable Python client for Custom Serializer"
+requires-python = ">=3.11"
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.setuptools]
+packages = ["custom_serializer"]
+
+[tool.setuptools.package-data]
+custom_serializer = ["py.typed"]

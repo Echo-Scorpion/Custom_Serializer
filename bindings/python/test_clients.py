@@ -33,7 +33,7 @@ ROWS = [
 
 class NamedClientTests(unittest.TestCase):
     def test_named_rows_are_equivalent_to_checked_id_rows(self):
-        codec = NamedCodec(TEMPLATE, NAMES, writer="portable")
+        codec = NamedCodec(TEMPLATE, NAMES, backend="portable")
         expected = [
             {2: "000-Ø", 4: -(2**63), 8: None},
             {2: "二", 4: 2**63 - 1, 8: False, 22: None},

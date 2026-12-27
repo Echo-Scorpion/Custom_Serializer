@@ -70,3 +70,167 @@ fn a_name_mapping_cannot_shadow_another_field_or_change_the_object_prototype() {
     assert!(Bindings::for_record::<UnsafeKey>().is_err());
     assert!(Bindings::for_record::<LineBreak>().is_err());
 }
+
+#[cfg(feature = "bindings")]
+#[test]
+fn a_runtime_template_produces_the_same_general_bytes_as_a_derived_record() {
+    use custom_serializer::{General, Limits, Presence, Template, Value};
+    let template = Template::from_bytes(&General::encode::<Mapping>(&[]).unwrap()).unwrap();
+    assert_eq!(template.fields(), Mapping::SCHEMA.fields);
+    let expected = Mapping {
+        sku: "AB-3".into(),
+        available: None,
+        note: Presence::Missing,
+        revision: u64::MAX,
+        r#type: -300,
+    };
+    let mut out = vec![1, 2];
+    template
+        .try_encode_into(1, &mut out, Limits::portable(), |i, cells| {
+            assert_eq!(i, 0);
+            cells.push(Value::Text("AB-3"))?;
+            cells.push(Value::Null)?;
+            cells.push(Value::Missing)?;
+            cells.push(Value::U64(u64::MAX))?;
+            cells.push(Value::I32(-300))
+        })
+        .unwrap();
+    assert_eq!(out, General::encode(&[expected]).unwrap());
+}
+
+#[cfg(feature = "bindings")]
+#[test]
+fn a_partial_dynamic_row_or_an_ignored_error_never_leaves_sendable_bytes() {
+    use custom_serializer::{Error, General, Limits, Template, Value};
+    let bytes = General::encode::<Mapping>(&[]).unwrap();
+    for end in 0..bytes.len() {
+        assert!(Template::from_bytes(&bytes[..end]).is_err());
+    }
+    for (offset, value) in [
+        (4, 3),
+        (5, 2),
+        (6, 0),
+        (8, 0),
+        (12, 0),
+        (16, 1),
+        (20, 1),
+        (26, 0),
+        (27, 3),
+        (36, 2),
+        (40, 4),
+    ] {
+        let mut invalid = bytes.clone();
+        if offset == 8 {
+            invalid[8..12].fill(0)
+        }
+        invalid[offset] = value;
+        assert!(Template::from_bytes(&invalid).is_err(), "byte {offset}");
+    }
+    let template = Template::from_bytes(&bytes).unwrap();
+    let mut out = vec![99];
+    let options = [
+        Value::Text("A"),
+        Value::Null,
+        Value::Missing,
+        Value::U64(0),
+        Value::I32(7),
+        Value::U8(1),
+    ];
+    for n in [0, 1, 4, 6] {
+        out.push(90);
+        let result: Result<(), Error> =
+            template.try_encode_into(1, &mut out, Limits::portable(), |_, cells| {
+                for value in &options[..n] {
+                    let _ = cells.push(*value);
+                }
+                Ok(())
+            });
+        assert!(result.is_err(), "{n} values");
+        assert!(out.is_empty());
+    }
+    let result: Result<(), Error> =
+        template.try_encode_into(1, &mut out, Limits::portable(), |_, cells| {
+            let _ = cells.push(Value::Text("an overly long description that should fail"));
+            for v in &options[..5] {
+                let _ = cells.push(*v);
+            }
+            Ok(())
+        });
+    assert!(matches!(result, Err(Error::Limit(_))));
+    assert!(out.is_empty());
+}
+
+#[cfg(feature = "bindings")]
+#[test]
+fn dynamic_reads_require_the_whole_trusted_general_schema_and_strict_values() {
+    use custom_serializer::{General, Limits, Presence, Template, Value};
+    let schema = General::encode::<Mapping>(&[]).unwrap();
+    let template = Template::from_bytes(&schema).unwrap();
+    let row = Mapping {
+        sku: "ä".into(),
+        available: Some(false),
+        note: Presence::Value(vec![2]),
+        revision: 100,
+        r#type: -31,
+    };
+    let frame = General::encode(&[row]).unwrap();
+    let mut seen = Vec::new();
+    template
+        .try_decode(
+            &frame,
+            Limits::portable(),
+            |cells| -> custom_serializer::Result<()> {
+                seen.extend_from_slice(cells);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            Value::Text("ä"),
+            Value::Bool(false),
+            Value::Bytes(&[2]),
+            Value::U64(100),
+            Value::I32(-31)
+        ]
+    );
+    let valid = |b: &[u8], limits| -> custom_serializer::Result<()> {
+        template.try_decode(b, limits, |_| Ok(()))
+    };
+    for i in 0..frame.len() {
+        assert!(valid(&frame[..i], Limits::portable()).is_err());
+        for bit in 0..8 {
+            let mut mutated = frame.clone();
+            mutated[i] ^= 1 << bit;
+            assert_eq!(
+                valid(&mutated, Limits::portable()).is_ok(),
+                General::decode::<Mapping>(&mutated).is_ok()
+            );
+        }
+    }
+    assert!(valid(
+        &frame,
+        Limits {
+            max_value_bytes: 1,
+            ..Limits::portable()
+        }
+    )
+    .is_err());
+    assert!(valid(
+        &frame,
+        Limits {
+            max_rows: 0,
+            ..Limits::portable()
+        }
+    )
+    .is_err());
+    assert!(valid(
+        &frame,
+        Limits {
+            max_frame_bytes: frame.len() - 1,
+            ..Limits::portable()
+        }
+    )
+    .is_err());
+}

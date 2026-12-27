@@ -1,0 +1,25 @@
+[package]
+name = "custom-serializer-native"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+description = "Optional native Python codec for Custom Serializer"
+
+[workspace]
+
+[lib]
+name = "_custom_serializer_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+custom-serializer = { path = "../..", default-features = false, features = ["bindings"] }
+pyo3 = { version = "=0.28.3", default-features = false, features = ["macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

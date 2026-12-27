@@ -90,3 +90,24 @@ Run `python tools/interop.py` at the project root. It checks the current Rust em
 For a larger cross-language test, `python tools/interop.py --stress` also tries every bit position of the frozen frames and deterministic generated records. The [verification guide](../docs/verification.md) describes which inputs must be accepted and how readers are compared.
 
 The frame is a data interchange format. It carries no identity proof, access decision or application-level validation. Bind each stream to the correct authorized session outside these codecs.
+
+## Build and install the private clients
+
+Use a dedicated Python 3.13 environment for the commands below. The portable Python module needs no runtime dependency. The native General codec is a separate optional package for the CPython version and platform that build it. Rust, a linker, Node 24 and npm are required to build and test the complete set.
+
+```sh
+python -m pip install --only-binary=:all: setuptools==84.2.1 wheel==0.48.0 packaging==26.4 maturin==1.17.1
+npm ci --ignore-scripts --prefix bindings/typescript
+python tools/client_packages.py --native --stress
+python tools/client_packages.py --native --verify
+```
+
+Omit `--native` on both commands to build the two portable packages. The tool creates a new `dist/clients-0.2.0` directory after verifying the file inventory, installing the packages into a temporary application and comparing the generated clients with Rust. Use `--output` for another destination. Use `--offline` with a populated Cargo cache, including `cargo fetch --locked --manifest-path bindings/native/Cargo.toml`. The clean build uses the locked native workspace and the pinned TypeScript compiler.
+
+Install the exact wheel filenames for your platform with `python -m pip install --no-index --no-deps` followed by the paths. Install the JavaScript package with `npm install --ignore-scripts ./dist/clients-0.2.0/custom-serializer-reference-0.2.0.tgz`. It exports ECMAScript modules and declarations. The generated TypeScript file imports that package by name.
+
+Python's `codec.backend` reports the selected implementation. By default it uses the native General reader and writer when installed. `codec.with_backend("portable")` and `codec.with_backend("native")` request a specific implementation. An unavailable required extension fails at import. An incompatible installed extension or invalid message is an error and never triggers a second decoder. The other three layouts use the portable codec. Pass `bytes` for native reads and plain Python dictionaries containing built-in values for writes.
+
+The extension compiles a trusted template into an ordered field list. It writes borrowed text and bytes into the General frame before releasing Python objects. Already ordered keys need no second lookup. A reordered or omitted key switches the rest of that row to checked name lookup. Each call returns independent bytes, and the codec retains a reusable output allocation. The reader stages Python dictionaries until the whole frame succeeds. The Rust `Template` interface is also available directly to other language adapters with the `bindings` feature. It validates the wire kinds, bounds and presence rules. An adapter must preserve application semantics associated with tags.
+
+Packaging uses [PyO3](https://pyo3.rs/v0.28.3/building-and-distribution.html), [Maturin](https://www.maturin.rs/distribution.html) and [npm pack](https://docs.npmjs.com/cli/v11/commands/npm-pack). The native build [remaps source paths](https://doc.rust-lang.org/rustc/remap-source-paths.html). The package tool retains the CycloneDX dependency inventory, replaces local checkout references with crate identities and regenerates the [wheel file inventory](https://packaging.python.org/en/latest/specifications/binary-distribution-format/).

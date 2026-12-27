@@ -12,7 +12,51 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import bench, interop, package
+from tools import bench, client_packages, interop, package
+
+
+class ClientDistribution(unittest.TestCase):
+    def test_wheel_inventory_keeps_dependency_links_without_local_paths(self):
+        root = "path+file:///work/Private%20Project/bindings/native#custom-serializer-native@0.2.0"
+        core = "path+file:///work/Private%20Project#custom-serializer@0.2.0"
+        external = "registry+https://index.crates.io/#pyo3@0.28.3"
+        bom = {
+            "metadata": {"component": {"bom-ref": root}},
+            "components": [
+                {
+                    "bom-ref": core,
+                    "purl": "pkg:cargo/custom-serializer@0.2.0?download_url=file:///work/Private%20Project",
+                },
+                {"bom-ref": external},
+            ],
+            "dependencies": [{"ref": root, "dependsOn": [core, external]}],
+        }
+        cleaned = client_packages.portable_inventory(json.dumps(bom).encode())
+        self.assertNotIn(b"Private", cleaned)
+        parsed = json.loads(cleaned)
+        edge = parsed["dependencies"][0]
+        self.assertEqual(edge["ref"], parsed["metadata"]["component"]["bom-ref"])
+        self.assertEqual(
+            edge["dependsOn"], [parsed["components"][0]["bom-ref"], external]
+        )
+        self.assertEqual(
+            parsed["components"][0]["purl"], "pkg:cargo/custom-serializer@0.2.0"
+        )
+
+    def test_client_release_requires_only_its_exact_catalog(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            with self.assertRaises(ValueError):
+                client_packages.checksums(directory, native=False)
+            for name in (client_packages.WHEEL, client_packages.NPM):
+                (directory / name).write_bytes(b"example")
+            text = client_packages.checksums(directory, native=False)
+            self.assertIn(client_packages.WHEEL, text)
+            with self.assertRaises(ValueError):
+                client_packages.checksums(directory, native=True)
+            (directory / "extra.whl").write_bytes(b"surplus")
+            with self.assertRaises(ValueError):
+                client_packages.checksums(directory, native=False)
 
 
 class Conformance(unittest.TestCase):

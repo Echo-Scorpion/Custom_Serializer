@@ -1,7 +1,7 @@
 [workspace]
 members = ["crates/derive", "benchmarks"]
 default-members = [".", "crates/derive"]
-exclude = ["experiments/tenfold", "fuzz"]
+exclude = ["experiments/tenfold", "fuzz", "bindings/native"]
 resolver = "2"
 
 [workspace.package]

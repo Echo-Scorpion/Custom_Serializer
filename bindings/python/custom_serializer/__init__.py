@@ -1,4 +1,4 @@
-"""CSF1 codecs for named records and dictionaries keyed by field ID."""
+"""CSF1 codecs and snapshot updates for named records or numeric field IDs."""
 
 import re
 import struct
@@ -325,6 +325,13 @@ def _encode(schema, rows, layout, keys, key_type):
     for row in rows:
         if key_type is str:
             _require(type(row) is dict, "expected dictionary")
+            _require(
+                all(
+                    v is None or type(v) in (int, float, str, bytes, bool)
+                    for v in row.values()
+                ),
+                "expected a built-in scalar",
+            )
         _require(all(type(i) is key_type and i in ids for i in row), "extra field")
     fields = len(schema.fields)
     plan = tuple(zip(schema.fields, keys, strict=True))
@@ -361,7 +368,7 @@ class SnapshotMismatch(ValueError):
     """This update cannot advance the caller's current snapshot."""
 
 
-def _apply_delta(schema, stream, revision, rows, delta, keys):
+def _apply_delta(schema, stream, revision, rows, delta, keys, native=None):
     _require(len(delta) <= _LIMIT, "byte limit")
     src = _Reader(delta)
     magic, s, b, new, n, changes = _DELTA.unpack(src.take(_DELTA.size))
@@ -382,7 +389,11 @@ def _apply_delta(schema, stream, revision, rows, delta, keys):
         and _WORD.unpack_from(frame, 16)[0] == changes,
         "delta layout",
     )
-    replacements = _decode(schema, frame, keys)
+    replacements = (
+        native.decode(delta, src.pos)
+        if native is not None and type(delta) is bytes
+        else _decode(schema, frame, keys)
+    )
     result = list(rows)
     for i, row in zip(indices, replacements, strict=True):
         result[i] = row
@@ -429,6 +440,7 @@ class Snapshot(Generic[_Row]):
                 self.rows,
                 data,
                 self._codec._names,
+                self._codec._native,
             )
             return Snapshot(self.stream, revision, tuple(rows), self._codec)
         return self._codec._open(self.stream, data, self.checkpoint)
@@ -437,7 +449,9 @@ class Snapshot(Generic[_Row]):
 class NamedCodec(Generic[_Row]):
     """Bind a trusted schema template to names in ascending field ID order."""
 
-    def __init__(self, template: bytes, names: Sequence[str], *, writer="portable"):
+    def __init__(self, template: bytes, names: Sequence[str], *, backend="auto"):
+        _require(type(template) is bytes, "expected template bytes")
+        self._template = template
         self._schema = Schema.from_template(template)
         _require(not isinstance(names, str), "list of names required")
         self._names = tuple(names)
@@ -452,16 +466,52 @@ class NamedCodec(Generic[_Row]):
                 "invalid field name",
             )
         _require(len(set(self._names)) == len(self._names), "duplicate name")
-        _require(writer == "portable", "unknown writer")
+        _require(backend in ("auto", "portable", "native"), "unknown backend")
+        self._native = None
+        if backend != "portable":
+            try:
+                import _custom_serializer_native as native
+            except ModuleNotFoundError as exc:
+                if exc.name != "_custom_serializer_native" or backend == "native":
+                    raise
+            else:
+                if getattr(native, "BACKEND_API", None) != 1:
+                    raise ImportError("incompatible custom-serializer-native backend")
+                self._native = native.Codec(template, self._names)
+
+    @property
+    def backend(self) -> str:
+        """The selected General backend. All other layouts use the portable codec."""
+        return "native" if self._native is not None else "portable"
+
+    def with_backend(self, backend: str) -> "NamedCodec[_Row]":
+        """Bind the same trusted schema using auto, native or portable codecs."""
+        return NamedCodec(self._template, self._names, backend=backend)
 
     def encode(self, rows: Sequence[_Row], layout: Layout = Layout.GENERAL) -> bytes:
         """Write named records in the requested layout."""
         _require(type(rows) in (list, tuple), "expected list or tuple")
+        _integer(layout, 1, 4)
+        if self._native is not None and layout == Layout.GENERAL:
+            try:
+                return self._native.encode(rows)
+            except (TypeError, OverflowError) as exc:
+                raise ValueError("invalid field type or range") from exc
         return _encode(self._schema, rows, layout, self._names, str)
 
     def decode(self, data: bytes) -> list[_Row]:
         """Read named records from any layout of this schema."""
-        return _decode(self._schema, data, self._names)
+        return self._read(data, 0)
+
+    def _read(self, data, offset):
+        if (
+            self._native is not None
+            and type(data) is bytes
+            and len(data) > offset + 4
+            and data[offset + 4] == Layout.GENERAL
+        ):
+            return self._native.decode(data, offset)
+        return _decode(self._schema, memoryview(data)[offset:], self._names)
 
     def snapshot(
         self,
@@ -496,7 +546,7 @@ class NamedCodec(Generic[_Row]):
             )
         ):
             raise SnapshotMismatch("incompatible snapshot")
-        rows = _decode(self._schema, frame, self._names)
+        rows = self._read(data, src.pos)
         return Snapshot(stream, revision, tuple(rows), self)
 
     def changes(

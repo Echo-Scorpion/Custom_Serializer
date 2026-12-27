@@ -5,7 +5,7 @@
 mod bindings;
 mod bounded;
 #[cfg(feature = "bindings")]
-pub use bindings::Bindings;
+pub use bindings::{Bindings, Cells, Template};
 mod error;
 pub use bounded::BoundedText;
 #[cfg(feature = "delta")]

@@ -445,17 +445,17 @@ impl Field {
 impl Schema {
     /// Validate stable IDs, field ordering and scalar bounds.
     pub const fn validate(self) -> Result<()> {
-        if self.id == 0
-            || self.version == 0
-            || self.fields.is_empty()
-            || self.fields.len() > u16::MAX as usize
-        {
+        Self::check_fields(self.id, self.version, self.fields)
+    }
+
+    pub(crate) const fn check_fields(id: u32, version: u32, fields: &[Field]) -> Result<()> {
+        if id == 0 || version == 0 || fields.is_empty() || fields.len() > u16::MAX as usize {
             return Err(Error::Invalid("schema"));
         }
         let mut last = 0;
         let mut i = 0;
-        while i < self.fields.len() {
-            let field = self.fields[i];
+        while i < fields.len() {
+            let field = fields[i];
             i += 1;
             if field.id <= last || (field.max_len > 0 && field.kind.width().is_some()) {
                 return Err(Error::Invalid("field descriptor"));

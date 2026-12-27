@@ -62,7 +62,8 @@ def run_consumers(
         shutil.copyfile(ROOT / "bindings/tests" / name, app / name)
     if not installed:
         shutil.copyfile(
-            ROOT / "bindings/python/custom_serializer.py", app / "custom_serializer.py"
+            ROOT / "bindings/python/custom_serializer/__init__.py",
+            app / "custom_serializer.py",
         )
         shutil.copyfile(ROOT / "bindings/typescript/index.ts", app / "index.ts")
         package = {
@@ -98,7 +99,7 @@ def run_consumers(
     cases = list(messages(stress))
     wire = b"".join(struct.pack("<I", len(data)) + data for _, data, _ in cases)
     commands = {
-        "Python": ([sys.executable, "-X", "utf8", "-B", "-s", "consumer.py"], app),
+        "Python": ([sys.executable, "-X", "utf8", "-B", "-S", "consumer.py"], app),
         "TypeScript": (["node", "consumer.mjs"], app),
         "Rust": ([*cmd, "--updates"], ROOT),
     }

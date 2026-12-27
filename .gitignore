@@ -1,4 +1,8 @@
 /target/
+/bindings/native/target/
+/bindings/python/build/
+/bindings/python/*.egg-info/
+/bindings/typescript/lib/
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/corpus/

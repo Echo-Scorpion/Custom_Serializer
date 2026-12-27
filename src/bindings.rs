@@ -3,6 +3,9 @@
 use crate::{Error, General, Kind, Limits, Mode, Record, Result};
 use std::fmt::Write;
 
+mod template;
+pub use template::{Cells, Template};
+
 /// Deterministic, reviewable client sources for one Rust record.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Bindings {
