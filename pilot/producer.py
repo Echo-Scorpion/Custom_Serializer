@@ -8,10 +8,10 @@ from functools import lru_cache
 from time import perf_counter_ns
 
 from custom_serializer import Checkpoint, Layout
-from pilot_protocol import STREAMS, Workload, Writer
+from pilot_protocol import STREAMS, Workload, Writer, range_stream
 from stock import codec as generated
 
-# A request is a writer, workload, page size, changed count and destination revision.
+# A range uses the fourth request field for the start instead of a changed count.
 REQUEST = struct.Struct("<BBHHH")
 REPLY = struct.Struct("<IQQ")
 codec = generated.with_backend(os.environ.get("PILOT_BACKEND", "portable"))
@@ -75,6 +75,10 @@ def selection(count, changed):
 
 
 def prepare(workload, count, changed):
+    if workload == Workload.RANGE:
+        start = changed
+        range_stream(start, count)
+        return selection(200, 0)[0][start : start + count]
     if count not in STREAMS or not 0 <= changed <= count:
         raise ValueError("unsupported fixture")
     if workload == Workload.FRESH:
@@ -111,8 +115,10 @@ def json_writer(writer):
     raise ValueError("unknown writer")
 
 
-def serialize(writer, workload, count, revision, values):
-    stream = STREAMS[count]
+def serialize(writer, workload, count, revision, values, argument=0):
+    stream = (
+        range_stream(argument, count) if workload == Workload.RANGE else STREAMS[count]
+    )
     patch = workload in (Workload.KNOWN, Workload.DISCOVER)
     if writer in LAYOUTS:
         client = PORTABLE if writer == Writer.PORTABLE else codec
@@ -136,7 +142,7 @@ def serialize(writer, workload, count, revision, values):
 
 def response(writer, workload, count, changed, revision):
     return serialize(
-        writer, workload, count, revision, prepare(workload, count, changed)
+        writer, workload, count, revision, prepare(workload, count, changed), changed
     )
 
 
@@ -152,7 +158,7 @@ def main():
         start = perf_counter_ns()
         values = prepare(workload, count, changed)
         ready = perf_counter_ns()
-        data = serialize(writer, workload, count, revision, values)
+        data = serialize(writer, workload, count, revision, values, changed)
         end = perf_counter_ns()
         output.write(REPLY.pack(len(data), ready - start, end - ready))
         output.write(data)

@@ -1,6 +1,10 @@
 /** One outstanding request at a time over the pilot's persistent pipes. */
 import { spawn } from "node:child_process";
 
+const requestSize = 8;
+const replySize = 28;
+export const framingBytes = requestSize + replySize;
+
 export function relay(executable, python) {
   const child = spawn(executable, ["relay", python], {
     stdio: ["pipe", "pipe", "inherit"],
@@ -39,14 +43,14 @@ export function relay(executable, python) {
       if (busy) throw new Error("Wait for the previous response");
       busy = true;
       try {
-        const call = Buffer.alloc(8);
+        const call = Buffer.alloc(requestSize);
         call.writeUInt8(writer, 0);
         call.writeUInt8(workload, 1);
         call.writeUInt16LE(count, 2);
         call.writeUInt16LE(changed, 4);
         call.writeUInt16LE(revision, 6);
         child.stdin.write(call);
-        const prefix = await take(28);
+        const prefix = await take(replySize);
         const n = prefix.readUInt32LE(0);
         if (n > 1 << 20) throw new Error("Oversized relay response");
         return {

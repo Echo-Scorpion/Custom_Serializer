@@ -174,6 +174,68 @@ class PilotEvidence(unittest.TestCase):
                 )
 
 
+class BatchingEvidence(unittest.TestCase):
+    def test_comparisons_separate_batching_and_codec_effects(self):
+        from tools import batch_results
+
+        rows = []
+        for count, width in (
+            (1, 1),
+            (16, 1),
+            (16, 16),
+            (200, 1),
+            (200, 16),
+            (200, 200),
+        ):
+            calls = (count + width - 1) // width
+            for name, cost in (("json", 20), ("general", 10)):
+                for i in range(3):
+                    size = count * 100 + 200 * calls
+                    total = 16 * cost if width == 1 else cost
+                    rows.append(
+                        (
+                            1,
+                            count,
+                            width,
+                            name,
+                            i,
+                            calls,
+                            size,
+                            size + 36 * calls,
+                            4,
+                            7,
+                            total,
+                        )
+                    )
+
+        def report(data):
+            return batch_results.summarize(
+                data, runs=1, samples=3, native=True, fast=False
+            )
+
+        summary = report(rows)
+        self.assertEqual(len(summary), 12)
+        last = next(
+            x
+            for x in summary
+            if x["rows"] == 200 and x["chunk"] == 16 and x["route"] == "general"
+        )
+        self.assertEqual(last["calls"], 13)
+        self.assertEqual(last["vs_serial"], "16.0000")
+        self.assertEqual(last["vs_json"], "2.0000")
+        self.assertEqual(last["serial_ge10"], 1)
+        self.assertEqual(last["median_ge10"], 0)
+        self.assertEqual(last["serial_ge10_runs"], 1)
+        for damaged in (rows[:-1], [*rows, rows[0]]):
+            with self.assertRaises(ValueError):
+                report(damaged)
+        for index, value in ((5, 2), (6, -1), (7, 4), (8, 9), (9, 500), (10, 1)):
+            changed = list(rows[0])
+            changed[index] = value
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                report([tuple(changed), *rows[1:]])
+
+
 class ClientDistribution(unittest.TestCase):
     def test_wheel_inventory_keeps_dependency_links_without_local_paths(self):
         root = "path+file:///work/Private%20Project/bindings/native#custom-serializer-native@0.2.0"

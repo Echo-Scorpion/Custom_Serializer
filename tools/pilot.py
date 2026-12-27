@@ -13,8 +13,16 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from . import client_packages, clients, demo, pilot_protocol, pilot_results
+    from . import (
+        batch_results,
+        client_packages,
+        clients,
+        demo,
+        pilot_protocol,
+        pilot_results,
+    )
 else:
+    import batch_results
     import client_packages
     import clients
     import demo
@@ -27,6 +35,9 @@ INPUTS = (
     "test_source.py",
     "capture.py",
     "json.mjs",
+    "ranges.mjs",
+    "batch.mjs",
+    "sampling.mjs",
     "transport.mjs",
     "check.mjs",
     "bench.mjs",
@@ -92,9 +103,11 @@ def measure(app, relay, env, opt):
     design = dict(
         runs=opt.runs, samples=opt.samples, native=opt.native, fast=opt.fast_json
     )
+    study = batch_results if opt.batch else pilot_results
+    program = "batch.mjs" if opt.batch else "bench.mjs"
     plan = dict(
-        scenarios=pilot_results.scenarios(),
-        routes=pilot_results.routes(opt.native, opt.fast_json),
+        scenarios=study.scenarios(),
+        routes=study.routes(opt.native, opt.fast_json),
         samples=opt.samples,
         warmups=4,
     )
@@ -119,6 +132,8 @@ def measure(app, relay, env, opt):
         else None,
         extra=extra,
     )
+    if opt.batch:
+        info["study"] = "batch"
     output = opt.output.resolve()
     staged = app.parent / "measured"
     staged.mkdir()
@@ -126,10 +141,10 @@ def measure(app, relay, env, opt):
         (staged / "samples.csv.gz").open("wb") as raw,
         gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as samples,
     ):
-        samples.write((",".join(pilot_results.HEADER) + "\n").encode("ascii"))
+        samples.write((",".join(study.HEADER) + "\n").encode("ascii"))
         for run in range(1, opt.runs + 1):
             data = subprocess.check_output(
-                ["node", "bench.mjs", relay, sys.executable, str(run)],
+                ["node", program, relay, sys.executable, str(run)],
                 cwd=app,
                 env=env,
                 timeout=3600,
@@ -137,7 +152,7 @@ def measure(app, relay, env, opt):
             samples.write(data)
             n = data.count(b"\n")
             print(
-                f"Measured {run}/{opt.runs} processes with {n:,} verified responses",
+                f"Measured {run}/{opt.runs} processes with {n:,} verified reads",
                 flush=True,
             )
     info["sample_sha256"] = pilot_results.checksum(staged / "samples.csv.gz")
@@ -147,7 +162,7 @@ def measure(app, relay, env, opt):
     with gzip.open(
         staged / "samples.csv.gz", "rt", encoding="ascii", newline=""
     ) as saved:
-        summary = pilot_results.summarize(pilot_results.read_rows(saved), **design)
+        summary = pilot_results.analyze(saved, info)
     (staged / "summary.csv").write_bytes(pilot_results.summary_bytes(summary))
     pilot_results.verify(staged)
     shutil.copytree(staged, output)
@@ -171,6 +186,11 @@ def main():
     p.add_argument("--runs", type=int, default=10)
     p.add_argument("--samples", type=int, default=51)
     p.add_argument(
+        "--batch",
+        action="store_true",
+        help="Compare serial and grouped range requests when measuring",
+    )
+    p.add_argument(
         "--demo",
         type=Path,
         help="Export a standalone offline HTML replay to a new file",
@@ -189,6 +209,8 @@ def main():
         "--verify", type=Path, help="Recompute an existing study without building"
     )
     opt = p.parse_args()
+    if opt.batch and not opt.output:
+        p.error("--batch requires --output")
     if opt.verify or opt.compare:
         if opt.demo:
             p.error("use --demo when running the pilot")

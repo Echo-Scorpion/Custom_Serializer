@@ -4,6 +4,8 @@ import { relay } from "./transport.mjs";
 import { applyJson, openJson } from "./json.mjs";
 import { codec } from "./stock.ts";
 import { Writer, Workload, streams } from "./protocol.mjs";
+import { collect } from "./ranges.mjs";
+import { render } from "./view.mjs";
 
 const service = relay(process.argv[2], process.argv[3]);
 try {
@@ -15,6 +17,48 @@ try {
       revision = 17,
     ) => service.request(writer, mode, count, changed, revision);
     const initial = openJson((await request(Writer.JSON)).body, count);
+    for (const writer of [Writer.JSON, Writer.GENERAL]) {
+      for (const width of [1, 16, 200].filter((n) => n <= count)) {
+        const result = await collect(service, writer, count, width);
+        assert.equal(result.calls, Math.ceil(count / width));
+        assert.deepEqual(result.rows, initial.rows);
+        assert.equal(result.firstHtml, render(initial.rows, 0));
+        assert.equal(result.lastHtml, render(initial.rows));
+      }
+      if (count === 16) {
+        // The final chunk is where partial results must still be rejected.
+        for (const fault of [
+          "wrong range",
+          "old revision",
+          "cut",
+          "wrong length",
+        ]) {
+          const faulty = {
+            async request(route, mode, size, start, revision) {
+              if (start !== 15)
+                return service.request(route, mode, size, start, revision);
+              if (fault === "wrong range") start--;
+              if (fault === "old revision") revision--;
+              if (fault === "wrong length") size++;
+              const reply = await service.request(
+                route,
+                mode,
+                size,
+                start,
+                revision,
+              );
+              if (fault === "cut") reply.body = reply.body.subarray(0, -1);
+              return reply;
+            },
+          };
+          const error =
+            fault === "cut" && writer === Writer.JSON
+              ? SyntaxError
+              : RangeError;
+          await assert.rejects(collect(faulty, writer, 16, 1), error);
+        }
+      }
+    }
     const other = streams[count === 1 ? 16 : 1];
     const wrong = { ...initial, stream: other };
     assert.throws(() => openJson(Buffer.from(JSON.stringify(wrong)), count));

@@ -7,13 +7,14 @@ import io
 import json
 from collections import defaultdict
 from fractions import Fraction
-from statistics import median
 
 if __package__:
-    from .evidence import record_run
+    from . import batch_results
+    from .evidence import check_design, record_run, typical
     from .pilot_protocol import STREAMS, Writer
 else:
-    from evidence import record_run
+    import batch_results
+    from evidence import check_design, record_run, typical
     from pilot_protocol import STREAMS, Writer
 
 HEADER = "run rows task changed route sample bytes prepare_ns write_ns relay_ns read_ns html_ns total_ns".split()
@@ -45,12 +46,6 @@ def routes(native, fast):
     return choices
 
 
-def typical(values):
-    if len(values) % 2:
-        return Fraction(median(values))
-    return median([Fraction(n) for n in values])
-
-
 def size_key(n, task, k, name):
     # All JSON writers in the pilot use the same compact UTF-8 form.
     # Detect a control accidentally doing less (or more) work.
@@ -60,15 +55,7 @@ def size_key(n, task, k, name):
 
 
 def summarize(rows, *, runs, samples, native, fast, seen=None):
-    if (
-        type(runs) is not int
-        or not 1 <= runs <= 20
-        or type(samples) is not int
-        or not 1 <= samples <= 1001
-    ):
-        raise ValueError("invalid sample dimensions")
-    if type(native) is not bool or type(fast) is not bool:
-        raise ValueError("invalid selection")
+    check_design(runs, samples, native, fast)
     choices = routes(native, fast)
     cases = scenarios()
     expected = {(n, task, k, name) for n, task, k in cases for name in choices}
@@ -206,14 +193,15 @@ def summary_bytes(summary):
     return text.getvalue().encode("ascii")
 
 
-def read_rows(data):
+def read_rows(data, header=HEADER):
     reader = csv.reader(data)
-    if next(reader, None) != HEADER:
+    if next(reader, None) != header:
         raise ValueError("invalid columns")
+    labels = {i for i, field in enumerate(header) if field in ("task", "route")}
     for row in reader:
-        if len(row) != len(HEADER):
+        if len(row) != len(header):
             raise ValueError("invalid row")
-        yield tuple(x if i in (2, 4) else int(x) for i, x in enumerate(row))
+        yield tuple(x if i in labels else int(x) for i, x in enumerate(row))
 
 
 def checksum(path):
@@ -234,6 +222,8 @@ def compare(first, second):
     seen = set()
     left = verify(first, seen=seen)
     right = verify(second, seen=seen)
+    if a.get("study") == "batch":
+        return batch_results.compare(left, right)
     # Summaries are in canonical case order. Count just General with
     # its matched control, then report the separate strategy comparison.
     pairs = []
@@ -257,6 +247,21 @@ def compare(first, second):
     )
 
 
+def analyze(samples, info, seen=None):
+    name = info.get("study", "inventory")
+    if name == "batch":
+        header, compute = batch_results.HEADER, batch_results.summarize
+    elif name == "inventory":
+        header, compute = HEADER, summarize
+    else:
+        raise ValueError("unknown inventory study")
+    return compute(
+        read_rows(samples, header),
+        **info["design"],
+        seen=set() if seen is None else seen,
+    )
+
+
 def verify(directory, *, seen=None):
     info = metadata(directory)
     if checksum(directory / "samples.csv.gz") != info["sample_sha256"]:
@@ -264,9 +269,7 @@ def verify(directory, *, seen=None):
     with gzip.open(
         directory / "samples.csv.gz", "rt", encoding="ascii", newline=""
     ) as f:
-        summary = summarize(
-            read_rows(f), **info["design"], seen=set() if seen is None else seen
-        )
+        summary = analyze(f, info, seen)
     if summary_bytes(summary) != (directory / "summary.csv").read_bytes():
         raise ValueError("summary does not match saved samples")
     n = len(summary) * info["design"]["runs"] * info["design"]["samples"]

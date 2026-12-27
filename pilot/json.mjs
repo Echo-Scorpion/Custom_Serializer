@@ -51,8 +51,15 @@ function message(data, revision, stream) {
   );
   return parsed;
 }
-export function openJson(bytes, count, revision = -1, checked = true) {
-  const page = message(bytes, revision, streams[count]);
+export function openJson(
+  bytes,
+  count,
+  revision = -1,
+  checked = true,
+  stream = streams[count],
+) {
+  valid(unsigned(stream, Number.MAX_SAFE_INTEGER));
+  const page = message(bytes, revision, stream);
   valid(
     Object.keys(page).length === 3 &&
       Array.isArray(page.rows) &&

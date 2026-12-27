@@ -5,20 +5,14 @@ import { relay } from "./transport.mjs";
 import { openJson, applyJson } from "./json.mjs";
 import { render } from "./view.mjs";
 import { Writer, Workload, streams } from "./protocol.mjs";
+import { shuffler } from "./sampling.mjs";
 
 const { scenarios, routes, samples, warmups } = JSON.parse(
   readFileSync("plan.json", "utf8"),
 );
 const run = Number(process.argv[4]);
 const service = relay(process.argv[2], process.argv[3]);
-let seed = 0x70251 ^ run;
-function shuffle(values) {
-  for (let i = values.length - 1; i > 0; --i) {
-    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
-    const j = Math.floor(((i + 1) * seed) / 4294967296);
-    [values[i], values[j]] = [values[j], values[i]];
-  }
-}
+const shuffle = shuffler(run);
 const now = process.hrtime.bigint;
 async function setup() {
   const controls = new Map();

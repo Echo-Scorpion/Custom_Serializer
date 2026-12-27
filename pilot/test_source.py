@@ -14,6 +14,34 @@ from stock import codec
 
 
 class Inventory(unittest.TestCase):
+    def test_chunks_reassemble_the_page_and_cannot_replace_a_different_window(self):
+        from pilot_protocol import Workload, Writer, range_stream
+
+        page = codec.open(741, response(Writer.GENERAL, Workload.OPEN, 200, 0, 17))
+        for width in (1, 16, 200):
+            assembled = []
+            for start in range(0, 200, width):
+                count = min(200 - start, width)
+                identity = range_stream(start, count)
+                view = json.loads(
+                    response(Writer.JSON, Workload.RANGE, count, start, 17)
+                )
+                self.assertEqual(view["stream"], identity)
+                wire = response(Writer.GENERAL, Workload.RANGE, count, start, 17)
+                chunk = codec.open(identity, wire)
+                self.assertEqual(chunk.rows, tuple(view["rows"]))
+                self.assertEqual(chunk.revision, page.revision)
+                assembled.extend(chunk.rows)
+                with self.assertRaises(SnapshotMismatch):
+                    codec.open(identity + 1, wire)
+            self.assertEqual(tuple(assembled), page.rows)
+        for position, size in ((-1, 1), (0, 0), (200, 1), (192, 9), (0, 201)):
+            with (
+                self.subTest(position=position, size=size),
+                self.assertRaises(ValueError),
+            ):
+                response(Writer.GENERAL, Workload.RANGE, size, position, 17)
+
     def test_distinct_selections_require_their_own_authorized_stream(self):
         for size, other in ((1, 16), (16, 200), (200, 1)):
             start = json.loads(response(1, 0, size, 0, 17))
