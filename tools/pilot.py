@@ -13,10 +13,12 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from . import client_packages, demo, pilot_results
+    from . import client_packages, clients, demo, pilot_protocol, pilot_results
 else:
     import client_packages
+    import clients
     import demo
+    import pilot_protocol
     import pilot_results
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,21 +64,8 @@ def prepare(app, relay, packages, native):
         client_packages.install(stage, app)
     else:
         app.mkdir()
-        shutil.copyfile(
-            ROOT / "bindings/python/custom_serializer/__init__.py",
-            app / "custom_serializer.py",
-        )
-        shutil.copyfile(ROOT / "bindings/typescript/index.ts", app / "index.ts")
-        (app / "package.json").write_text(
-            json.dumps(
-                {
-                    "name": "custom-serializer-reference",
-                    "type": "module",
-                    "exports": "./index.ts",
-                }
-            ),
-            encoding="ascii",
-        )
+        clients.stage_portable(app)
+    pilot_protocol.stage(app)
     for name in INPUTS:
         shutil.copyfile(ROOT / "pilot" / name, app / name)
     for mode, suffix in (("python", "py"), ("typescript", "ts")):
@@ -104,7 +93,6 @@ def measure(app, relay, env, opt):
         runs=opt.runs, samples=opt.samples, native=opt.native, fast=opt.fast_json
     )
     plan = dict(
-        tasks=pilot_results.TASKS,
         scenarios=pilot_results.scenarios(),
         routes=pilot_results.routes(opt.native, opt.fast_json),
         samples=opt.samples,

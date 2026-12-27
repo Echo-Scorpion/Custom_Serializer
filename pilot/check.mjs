@@ -3,20 +3,38 @@ import { isDeepStrictEqual } from "node:util";
 import { relay } from "./transport.mjs";
 import { applyJson, openJson } from "./json.mjs";
 import { codec } from "./stock.ts";
+import { Writer, Workload, streams } from "./protocol.mjs";
 
 const service = relay(process.argv[2], process.argv[3]);
 try {
   for (const count of [1, 16, 200]) {
-    const request = (writer, mode = 0, changed = 0, revision = 17) =>
-      service.request(writer, mode, count, changed, revision);
-    const initial = openJson((await request(1)).body, count);
-    for (const writer of [2, 3, 4, 5, 6]) {
+    const request = (
+      writer,
+      mode = Workload.OPEN,
+      changed = 0,
+      revision = 17,
+    ) => service.request(writer, mode, count, changed, revision);
+    const initial = openJson((await request(Writer.JSON)).body, count);
+    const other = streams[count === 1 ? 16 : 1];
+    const wrong = { ...initial, stream: other };
+    assert.throws(() => openJson(Buffer.from(JSON.stringify(wrong)), count));
+    for (const writer of [
+      Writer.GENERAL,
+      Writer.FIXED,
+      Writer.COMPACT,
+      Writer.COLUMNAR,
+      Writer.PORTABLE,
+    ]) {
       const { body } = await request(writer);
-      const start = codec.open(741n, body);
+      assert.throws(() => codec.open(BigInt(other), body));
+      const start = codec.open(BigInt(streams[count]), body);
       assert.deepEqual(start.rows, initial.rows);
-      const delta = await request(writer, 2, 1, 18);
+      const delta = await request(writer, Workload.KNOWN, 1, 18);
       const updated = start.refresh(delta.body);
-      const reference = applyJson(initial, (await request(1, 2, 1, 18)).body);
+      const reference = applyJson(
+        initial,
+        (await request(Writer.JSON, Workload.KNOWN, 1, 18)).body,
+      );
       assert.deepEqual(updated.rows, reference.rows);
       assert.equal(updated.revision, 18n);
       assert.equal(
@@ -24,11 +42,11 @@ try {
         initial.rows.at(-1).on_hand + 7,
       );
       assert.throws(() => updated.refresh(delta.body));
-      const missed = await request(writer, 2, 1, 19);
+      const missed = await request(writer, Workload.KNOWN, 1, 19);
       assert.throws(() => start.refresh(missed.body));
       assert.throws(() => start.refresh(delta.body.subarray(0, -1)));
       assert.deepEqual(start.rows, initial.rows);
-      const full = await request(writer, 1, 1, 19);
+      const full = await request(writer, Workload.FULL, 1, 19);
       const recovered = start.refresh(full.body);
       assert.equal(recovered.revision, 19n);
       assert(isDeepStrictEqual(recovered.rows, updated.rows));

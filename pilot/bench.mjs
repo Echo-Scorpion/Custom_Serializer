@@ -4,8 +4,9 @@ import { codec } from "./stock.ts";
 import { relay } from "./transport.mjs";
 import { openJson, applyJson } from "./json.mjs";
 import { render } from "./view.mjs";
+import { Writer, Workload, streams } from "./protocol.mjs";
 
-const { tasks, scenarios, routes, samples, warmups } = JSON.parse(
+const { scenarios, routes, samples, warmups } = JSON.parse(
   readFileSync("plan.json", "utf8"),
 );
 const run = Number(process.argv[4]);
@@ -26,18 +27,22 @@ async function setup() {
       n: 0,
       task: "empty",
       changed: 0,
-      writer: 0,
+      writer: Writer.PIPE,
       name: "pipe",
       workload: 0,
       revision: 0,
     },
   ];
   for (const [n, task, changed] of scenarios) {
+    const stream = BigInt(streams[n]);
     if (!controls.has(n)) {
-      const json = openJson((await service.request(1, 0, n, 0, 17)).body, n);
+      const json = openJson(
+        (await service.request(Writer.JSON, Workload.OPEN, n, 0, 17)).body,
+        n,
+      );
       const binary = codec.open(
-        741n,
-        (await service.request(2, 0, n, 0, 17)).body,
+        stream,
+        (await service.request(Writer.GENERAL, Workload.OPEN, n, 0, 17)).body,
       );
       if (!isDeepStrictEqual(json.rows, binary.rows))
         throw new Error("Baseline mismatch");
@@ -52,20 +57,20 @@ async function setup() {
     const html = render(rows);
     const open = task === "open" || task === "fresh";
     const patch = task === "known" || task === "discover";
-    const workload = tasks.indexOf(task);
+    const workload = Workload[task.toUpperCase()];
     const revision = open ? 17 : 18;
     const expectedBinary = (
-      await service.request(6, workload, n, changed, revision)
+      await service.request(Writer.PORTABLE, workload, n, changed, revision)
     ).body;
     const expectedJson = (
-      await service.request(1, workload, n, changed, revision)
+      await service.request(Writer.JSON, workload, n, changed, revision)
     ).body;
     for (const [name, [writer, kind]] of Object.entries(routes)) {
       const checked = kind === "checked";
       let read;
       if (kind === "binary")
         read = open
-          ? (body) => codec.open(741n, body)
+          ? (body) => codec.open(stream, body)
           : (body) => binary.refresh(body);
       else
         read = patch
@@ -116,7 +121,7 @@ try {
         revision,
       );
       const received = now();
-      if (writer === 0) {
+      if (writer === Writer.PIPE) {
         if (body.length || prepare || write)
           throw new Error("Nonempty pipe control");
         if (index >= 0)

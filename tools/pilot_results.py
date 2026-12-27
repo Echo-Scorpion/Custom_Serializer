@@ -11,17 +11,18 @@ from statistics import median
 
 if __package__:
     from .evidence import record_run
+    from .pilot_protocol import STREAMS, Writer
 else:
     from evidence import record_run
+    from pilot_protocol import STREAMS, Writer
 
 HEADER = "run rows task changed route sample bytes prepare_ns write_ns relay_ns read_ns html_ns total_ns".split()
-TASKS = ("open", "full", "known", "discover", "fresh")
 PIPE = (0, "empty", 0, "pipe")
 
 
 def scenarios():
     cases = []
-    for n in (1, 16, 200):
+    for n in STREAMS:
         cases.extend([(n, "open", 0), (n, "fresh", 0)])
         for changed in sorted({0, 1, min(8, n), n}):
             cases.extend((n, task, changed) for task in ("full", "known", "discover"))
@@ -31,14 +32,14 @@ def scenarios():
 def routes(native, fast):
     # Writer ID, JSON receiver mode. A binary route never drops validation.
     choices = {
-        "json": (1, "checked"),
-        "json-basic": (1, "basic"),
-        "general": (2, "binary"),
+        "json": (Writer.JSON, "checked"),
+        "json-basic": (Writer.JSON, "basic"),
+        "general": (Writer.GENERAL, "binary"),
     }
     if native:
-        choices["portable"] = (6, "binary")
+        choices["portable"] = (Writer.PORTABLE, "binary")
     if fast:
-        for name, writer in (("orjson", 7), ("msgspec", 8)):
+        for name, writer in (("orjson", Writer.ORJSON), ("msgspec", Writer.MSGSPEC)):
             choices[name] = (writer, "checked")
             choices[name + "-basic"] = (writer, "basic")
     return choices

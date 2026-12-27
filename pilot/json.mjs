@@ -1,4 +1,6 @@
 /** Independent JSON control for the exact synthetic Stock schema. */
+import { streams } from "./protocol.mjs";
+
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
 function valid(ok) {
@@ -38,19 +40,19 @@ function validateRow(row) {
       (!note || row.note === null || text(row.note, 48)),
   );
 }
-function message(data, revision) {
+function message(data, revision, stream) {
   valid(data.length <= 1 << 20);
   const parsed = JSON.parse(decoder.decode(data));
   valid(
     object(parsed) &&
-      parsed.stream === 741 &&
+      parsed.stream === stream &&
       unsigned(parsed.revision, Number.MAX_SAFE_INTEGER) &&
       parsed.revision > revision,
   );
   return parsed;
 }
 export function openJson(bytes, count, revision = -1, checked = true) {
-  const page = message(bytes, revision);
+  const page = message(bytes, revision, streams[count]);
   valid(
     Object.keys(page).length === 3 &&
       Array.isArray(page.rows) &&
@@ -60,7 +62,7 @@ export function openJson(bytes, count, revision = -1, checked = true) {
   return page;
 }
 export function applyJson(page, bytes, checked = true) {
-  const patch = message(bytes, page.revision);
+  const patch = message(bytes, page.revision, page.stream);
   valid(
     Object.keys(patch).length === 5 &&
       patch.base === page.revision &&

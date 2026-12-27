@@ -33,6 +33,21 @@ def messages(stress):
                 yield f"{name} byte {i} bit {bit}", bytes(changed), None
 
 
+def stage_portable(app):
+    """Make an isolated source consumer with a local TypeScript self-reference."""
+    shutil.copyfile(
+        ROOT / "bindings/python/custom_serializer/__init__.py",
+        app / "custom_serializer.py",
+    )
+    shutil.copyfile(ROOT / "bindings/typescript/index.ts", app / "index.ts")
+    package = {
+        "name": "custom-serializer-reference",
+        "type": "module",
+        "exports": "./index.ts",
+    }
+    (app / "package.json").write_text(json.dumps(package), encoding="ascii")
+
+
 def run_consumers(
     app, *, typecheck=False, offline=False, stress=False, installed=False
 ):
@@ -61,17 +76,7 @@ def run_consumers(
     for name in ("consumer.py", "consumer.mjs"):
         shutil.copyfile(ROOT / "bindings/tests" / name, app / name)
     if not installed:
-        shutil.copyfile(
-            ROOT / "bindings/python/custom_serializer/__init__.py",
-            app / "custom_serializer.py",
-        )
-        shutil.copyfile(ROOT / "bindings/typescript/index.ts", app / "index.ts")
-        package = {
-            "name": "custom-serializer-reference",
-            "type": "module",
-            "exports": "./index.ts",
-        }
-        (app / "package.json").write_text(json.dumps(package), encoding="ascii")
+        stage_portable(app)
     else:
         (app / "package.json").write_text('{"type":"module"}', encoding="ascii")
     if typecheck:

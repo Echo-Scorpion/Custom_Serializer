@@ -8,22 +8,21 @@ from functools import lru_cache
 from time import perf_counter_ns
 
 from custom_serializer import Checkpoint, Layout
+from pilot_protocol import STREAMS, Workload, Writer
 from stock import codec as generated
 
-STREAM = 741
 # A request is a writer, workload, page size, changed count and destination revision.
 REQUEST = struct.Struct("<BBHHH")
 REPLY = struct.Struct("<IQQ")
 codec = generated.with_backend(os.environ.get("PILOT_BACKEND", "portable"))
 PORTABLE = generated.with_backend("portable")
 LAYOUTS = {
-    2: Layout.GENERAL,
-    3: Layout.FIXED,
-    4: Layout.COMPACT,
-    5: Layout.COLUMNAR,
-    6: Layout.GENERAL,
+    Writer.GENERAL: Layout.GENERAL,
+    Writer.FIXED: Layout.FIXED,
+    Writer.COMPACT: Layout.COMPACT,
+    Writer.COLUMNAR: Layout.COLUMNAR,
+    Writer.PORTABLE: Layout.GENERAL,
 }
-OPEN, FULL, KNOWN, DISCOVER, FRESH = range(5)
 PARTS = (
     ("Linear bearing Ø12", "Motion"),
     ("Drive belt 6 mm", "Motion"),
@@ -76,20 +75,20 @@ def selection(count, changed):
 
 
 def prepare(workload, count, changed):
-    if count not in (1, 16, 200) or not 0 <= changed <= count:
+    if count not in STREAMS or not 0 <= changed <= count:
         raise ValueError("unsupported fixture")
-    if workload == FRESH:
+    if workload == Workload.FRESH:
         if changed:
             raise ValueError("fresh reads use the original page")
         return records(count)
     initial, target, replacements = selection(count, changed)
-    if workload == OPEN and not changed:
+    if workload == Workload.OPEN and not changed:
         return initial
-    if workload == FULL:
+    if workload == Workload.FULL:
         return target
-    if workload == KNOWN:
+    if workload == Workload.KNOWN:
         return replacements
-    if workload == DISCOVER:
+    if workload == Workload.DISCOVER:
         # The fixture contains only exact integers, text and booleans.
         return [(i, row) for i, row in enumerate(target) if row != initial[i]]
     raise ValueError("invalid workload")
@@ -97,15 +96,15 @@ def prepare(workload, count, changed):
 
 @lru_cache(maxsize=3)
 def json_writer(writer):
-    if writer == 1:
+    if writer == Writer.JSON:
         return lambda x: json.dumps(
             x, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         ).encode("utf8")
-    if writer == 7:
+    if writer == Writer.ORJSON:
         import orjson
 
         return orjson.dumps
-    if writer == 8:
+    if writer == Writer.MSGSPEC:
         import msgspec
 
         return msgspec.json.encode
@@ -113,24 +112,25 @@ def json_writer(writer):
 
 
 def serialize(writer, workload, count, revision, values):
-    patch = workload in (KNOWN, DISCOVER)
+    stream = STREAMS[count]
+    patch = workload in (Workload.KNOWN, Workload.DISCOVER)
     if writer in LAYOUTS:
-        client = PORTABLE if writer == 6 else codec
+        client = PORTABLE if writer == Writer.PORTABLE else codec
         if patch:
             return client.changes(
-                Checkpoint(STREAM, revision - 1, count), revision, values
+                Checkpoint(stream, revision - 1, count), revision, values
             )
-        return client.snapshot(STREAM, revision, values, LAYOUTS[writer])
+        return client.snapshot(stream, revision, values, LAYOUTS[writer])
     if patch:
         payload = {
-            "stream": STREAM,
+            "stream": stream,
             "base": revision - 1,
             "revision": revision,
             "count": count,
             "changes": values,
         }
     else:
-        payload = {"stream": STREAM, "revision": revision, "rows": values}
+        payload = {"stream": stream, "revision": revision, "rows": values}
     return json_writer(writer)(payload)
 
 

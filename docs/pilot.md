@@ -67,7 +67,7 @@ The native writer uses the same Rust template codec as other dynamic adapters. T
 | Known | Send the complete prepared list of positional replacements. |
 | Discover | Compare the prepared dictionaries to identify differing rows, then send the replacements. |
 
-The cases use 1, 16 and 200 records. Refreshes cover no changes, one change, eight where possible and all rows. The fixture changes exact integer quantities at equally spaced positions, ending at the last row. Discovery uses dictionary equality on this specific fixture. In a general adapter use a comparison that preserves the contract, including numeric types and signed zeroes. The demo's second delivery changes the last row again. Each timed refresh starts from the same original page and performs one independent refresh.
+The cases use 1, 16 and 200 records. Each selection has its own authorized stream ID. The [request definitions](../tools/pilot_protocol.py) supply the same workload, writer and stream identifiers to the producer and receiver. Refreshes cover no changes, one change, eight where possible and all rows. The fixture changes exact integer quantities at equally spaced positions, ending at the last row. Discovery uses dictionary equality on this specific fixture. In a general adapter use a comparison that preserves the contract, including numeric types and signed zeroes. The demo's second delivery changes the last row again. Each timed refresh starts from the same original page and performs one independent refresh.
 
 ### Controls and sampling
 

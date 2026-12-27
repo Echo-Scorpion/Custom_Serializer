@@ -8,11 +8,22 @@ import sys
 import unittest
 
 from custom_serializer import SnapshotMismatch
+from pilot_protocol import STREAMS
 from producer import REPLY, REQUEST, response
 from stock import codec
 
 
 class Inventory(unittest.TestCase):
+    def test_distinct_selections_require_their_own_authorized_stream(self):
+        for size, other in ((1, 16), (16, 200), (200, 1)):
+            start = json.loads(response(1, 0, size, 0, 17))
+            different = response(2, 0, other, 0, 17)
+            with (
+                self.subTest(size=size, other=other),
+                self.assertRaises(SnapshotMismatch),
+            ):
+                codec.open(start["stream"], different)
+
     def test_empty_control_moves_only_the_request_and_reply_headers(self):
         reply = subprocess.check_output(
             [os.environ["PILOT_RELAY"], "relay", sys.executable], input=bytes(8)
@@ -54,14 +65,14 @@ class Inventory(unittest.TestCase):
                     first.refresh(packet("eight"))
 
     def test_known_changes_and_complete_page_describe_the_same_selection(self):
-        for size in (1, 16, 200):
+        for size, stream in STREAMS.items():
             plain = json.loads(response(1, 0, size, 0, 17))
-            self.assertEqual(plain["stream"], 741)
+            self.assertEqual(plain["stream"], stream)
             self.assertEqual(len(plain["rows"]), size)
             self.assertEqual(plain["rows"][0]["sku"], "P-00001")
             for layout in (2, 3, 4, 5):
                 with self.subTest(layout=layout, rows=size):
-                    base = codec.open(741, response(layout, 0, size, 0, 17))
+                    base = codec.open(stream, response(layout, 0, size, 0, 17))
                     self.assertEqual(tuple(plain["rows"]), base.rows)
                     delta = response(layout, 2, size, 1, 18)
                     self.assertEqual(delta, response(layout, 3, size, 1, 18))
@@ -70,7 +81,7 @@ class Inventory(unittest.TestCase):
                         patched.rows[-1]["on_hand"], base.rows[-1]["on_hand"] + 7
                     )
                     self.assertEqual(patched.rows[:-1], base.rows[:-1])
-                    complete = codec.open(741, response(layout, 1, size, 1, 18))
+                    complete = codec.open(stream, response(layout, 1, size, 1, 18))
                     self.assertEqual(complete.rows, patched.rows)
                     with self.assertRaises(SnapshotMismatch):
                         patched.refresh(delta)

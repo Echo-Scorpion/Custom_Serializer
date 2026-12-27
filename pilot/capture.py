@@ -7,7 +7,8 @@ import struct
 import subprocess
 from functools import lru_cache
 
-from producer import FULL, KNOWN, OPEN, response, selection, serialize
+from pilot_protocol import Workload, Writer
+from producer import response, selection, serialize
 
 
 def rust_verify(packets, expected):
@@ -30,19 +31,18 @@ def capture():
 
     def sequence(writer):
         return dict(
-            start=response(writer, OPEN, 200, 0, 17),
-            one=response(writer, KNOWN, 200, 1, 18),
-            eight=serialize(writer, KNOWN, 200, 19, batch),
-            recover=serialize(writer, FULL, 200, 19, final),
+            start=response(writer, Workload.OPEN, 200, 0, 17),
+            one=response(writer, Workload.KNOWN, 200, 1, 18),
+            eight=serialize(writer, Workload.KNOWN, 200, 19, batch),
+            recover=serialize(writer, Workload.FULL, 200, 19, final),
         )
 
-    control = sequence(1)
-    expected = sequence(2)
-    one = response(2, FULL, 200, 1, 18)
+    control = sequence(Writer.JSON)
+    expected = sequence(Writer.GENERAL)
+    one = response(Writer.GENERAL, Workload.FULL, 200, 1, 18)
     frames = {}
-    for writer, layout in enumerate(
-        ("General", "Fixed", "Compact", "Columnar"), start=2
-    ):
+    for writer in (Writer.GENERAL, Writer.FIXED, Writer.COMPACT, Writer.COLUMNAR):
+        layout = writer.name.title()
         series = sequence(writer)
         rust_verify([series["start"]], expected["start"])
         rust_verify([series["start"], series["one"]], one)

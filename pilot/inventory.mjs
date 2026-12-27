@@ -181,13 +181,17 @@ function checkRejection(bytes, expected) {
   throw new Error("Invalid packet was accepted");
 }
 
+function nextPacket() {
+  return missed ? "recover" : snapshot.revision === 17n ? "one" : "eight";
+}
+
 $("advance").onclick = () => {
   if (snapshot.revision === 19n) {
     reset();
     return;
   }
   const before = snapshot;
-  last = missed ? "recover" : snapshot.revision === 17n ? "one" : "eight";
+  last = nextPacket();
   snapshot = snapshot.refresh(data(last));
   changed = new Set(
     snapshot.rows
@@ -234,12 +238,7 @@ $("damage").onclick = () => {
     new DataView(packet.buffer).setBigUint64(12, 20n, true);
     checkRejection(packet, RangeError);
   } else {
-    const key = missed
-      ? "recover"
-      : snapshot.revision === 17n
-        ? "one"
-        : "eight";
-    checkRejection(data(key).subarray(0, -1), RangeError);
+    checkRejection(data(nextPacket()).subarray(0, -1), RangeError);
   }
   state(
     "Truncated packet rejected",
