@@ -144,6 +144,10 @@ def main():
     source = sys.stdin.buffer
     output = sys.stdout.buffer
     while packet := source.read(REQUEST.size):
+        if packet == b"\0" * REQUEST.size:
+            output.write(REPLY.pack(0, 0, 0))
+            output.flush()
+            continue
         writer, workload, count, changed, revision = REQUEST.unpack(packet)
         start = perf_counter_ns()
         values = prepare(workload, count, changed)

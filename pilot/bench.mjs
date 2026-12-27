@@ -21,7 +21,17 @@ function shuffle(values) {
 const now = process.hrtime.bigint;
 async function setup() {
   const controls = new Map();
-  const cases = [];
+  const cases = [
+    {
+      n: 0,
+      task: "empty",
+      changed: 0,
+      writer: 0,
+      name: "pipe",
+      workload: 0,
+      revision: 0,
+    },
+  ];
   for (const [n, task, changed] of scenarios) {
     if (!controls.has(n)) {
       const json = openJson((await service.request(1, 0, n, 0, 17)).body, n);
@@ -44,6 +54,12 @@ async function setup() {
     const patch = task === "known" || task === "discover";
     const workload = tasks.indexOf(task);
     const revision = open ? 17 : 18;
+    const expectedBinary = (
+      await service.request(6, workload, n, changed, revision)
+    ).body;
+    const expectedJson = (
+      await service.request(1, workload, n, changed, revision)
+    ).body;
     for (const [name, [writer, kind]] of Object.entries(routes)) {
       const checked = kind === "checked";
       let read;
@@ -56,6 +72,7 @@ async function setup() {
           ? (body) => applyJson(json, body, checked)
           : (body) => openJson(body, n, open ? -1 : 17, checked);
       cases.push({
+        expected: kind === "binary" ? expectedBinary : expectedJson,
         n,
         task,
         changed,
@@ -78,6 +95,7 @@ try {
   for (let index = -warmups; index < samples; index++) {
     shuffle(cases);
     for (const {
+      expected,
       n,
       task,
       changed,
@@ -98,12 +116,36 @@ try {
         revision,
       );
       const received = now();
+      if (writer === 0) {
+        if (body.length || prepare || write)
+          throw new Error("Nonempty pipe control");
+        if (index >= 0)
+          batch.push(
+            [
+              run,
+              n,
+              task,
+              changed,
+              name,
+              index,
+              0,
+              0,
+              0,
+              relay,
+              0,
+              0,
+              received - start,
+            ].join(","),
+          );
+        continue;
+      }
       const message = read(body);
       const decoded = now();
       const output = render(message.rows);
       const end = now();
       if (
         Number(message.revision) !== revision ||
+        !body.equals(expected) ||
         output !== html ||
         !isDeepStrictEqual(message.rows, rows)
       ) {

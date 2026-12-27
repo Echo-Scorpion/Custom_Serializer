@@ -29,7 +29,7 @@ include = [
     "/src/**/*.rs", "/tests/**/*.rs", "/examples/**/*.rs", "/README.md", "/Cargo.toml",
     "/NOTICE.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/GLOSSARY.md",
     "/docs/adoption.md", "/docs/api.md", "/docs/format.md", "/docs/development.md", "/docs/performance.md", "/docs/verification.md",
-    "/bindings/README.md",
+    "/bindings/README.md", "/docs/pilot.md",
 ]
 
 [[example]]

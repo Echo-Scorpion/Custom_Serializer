@@ -116,6 +116,7 @@ def measure(app, relay, env, opt):
         for name in ("orjson", "msgspec"):
             extra[name] = importlib.metadata.version(name)
     info = dict(
+        version=client_packages.VERSION,
         design=design,
         warmups=plan["warmups"],
         platform=platform.system(),
@@ -125,14 +126,14 @@ def measure(app, relay, env, opt):
         rustc=subprocess.check_output(["rustc", "--version"], text=True).strip(),
         profile="debug" if opt.debug else "release",
         packages=opt.packages is not None,
+        clients=pilot_results.checksum(opt.packages / "SHA256SUMS")
+        if opt.packages
+        else None,
         extra=extra,
     )
     output = opt.output.resolve()
     staged = app.parent / "measured"
     staged.mkdir()
-    (staged / "study.json").write_bytes(
-        (json.dumps(info, indent=2) + "\n").encode("utf8")
-    )
     with (
         (staged / "samples.csv.gz").open("wb") as raw,
         gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as samples,
@@ -151,6 +152,10 @@ def measure(app, relay, env, opt):
                 f"Measured {run}/{opt.runs} processes with {n:,} verified responses",
                 flush=True,
             )
+    info["sample_sha256"] = pilot_results.checksum(staged / "samples.csv.gz")
+    (staged / "study.json").write_bytes(
+        (json.dumps(info, indent=2) + "\n").encode("utf8")
+    )
     with gzip.open(
         staged / "samples.csv.gz", "rt", encoding="ascii", newline=""
     ) as saved:
@@ -184,16 +189,25 @@ def main():
     )
     group = p.add_mutually_exclusive_group()
     group.add_argument(
+        "--compare",
+        type=Path,
+        nargs=2,
+        help="Verify two comparable inventory studies and count repeated gains",
+    )
+    group.add_argument(
         "--output", type=Path, help="Measure after the checks into a new directory"
     )
     group.add_argument(
         "--verify", type=Path, help="Recompute an existing study without building"
     )
     opt = p.parse_args()
-    if opt.verify:
+    if opt.verify or opt.compare:
         if opt.demo:
             p.error("use --demo when running the pilot")
-        pilot_results.verify(opt.verify)
+        if opt.verify:
+            pilot_results.verify(opt.verify)
+        else:
+            pilot_results.compare(*opt.compare)
         return
     if opt.demo and (opt.demo.suffix.lower() != ".html" or opt.demo.exists()):
         p.error("--demo requires a new .html file")

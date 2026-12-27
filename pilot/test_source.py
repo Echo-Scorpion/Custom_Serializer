@@ -13,6 +13,13 @@ from stock import codec
 
 
 class Inventory(unittest.TestCase):
+    def test_empty_control_moves_only_the_request_and_reply_headers(self):
+        reply = subprocess.check_output(
+            [os.environ["PILOT_RELAY"], "relay", sys.executable], input=bytes(8)
+        )
+        self.assertEqual(len(reply), 28)
+        self.assertEqual(REPLY.unpack_from(reply), (0, 0, 0))
+
     def test_demo_records_two_distinct_changes_and_complete_recovery(self):
         from base64 import b64decode
 

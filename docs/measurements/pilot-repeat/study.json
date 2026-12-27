@@ -1,0 +1,23 @@
+{
+  "version": "0.2.0",
+  "design": {
+    "runs": 10,
+    "samples": 51,
+    "native": true,
+    "fast": true
+  },
+  "warmups": 4,
+  "platform": "Windows",
+  "arch": "AMD64",
+  "python": "3.13.5",
+  "node": "v24.11.0",
+  "rustc": "rustc 1.93.0 (254b59607 2026-01-19)",
+  "profile": "release",
+  "packages": true,
+  "clients": "17474f0c94384182b87e2c6c176f999bbda0f99beb6d0b549976da93d4ec41f8",
+  "extra": {
+    "orjson": "3.13.0",
+    "msgspec": "0.23.0"
+  },
+  "sample_sha256": "47b6d888acb91698e349c54155bea2276c9f0e3c44f317f3b9768ed2f232ed7d"
+}

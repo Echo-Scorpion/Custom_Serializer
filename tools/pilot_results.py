@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+import hashlib
 import io
 import json
 from collections import defaultdict
@@ -10,6 +11,7 @@ from statistics import median
 
 HEADER = "run rows task changed route sample bytes prepare_ns write_ns relay_ns read_ns html_ns total_ns".split()
 TASKS = ("open", "full", "known", "discover", "fresh")
+PIPE = (0, "empty", 0, "pipe")
 
 
 def scenarios():
@@ -38,6 +40,8 @@ def routes(native, fast):
 
 
 def typical(values):
+    if len(values) % 2:
+        return Fraction(median(values))
     return median([Fraction(n) for n in values])
 
 
@@ -62,6 +66,7 @@ def summarize(rows, *, runs, samples, native, fast):
     choices = routes(native, fast)
     cases = scenarios()
     expected = {(n, task, k, name) for n, task, k in cases for name in choices}
+    expected.add(PIPE)
     sizes = {}
     groups = defaultdict(dict)
     for (
@@ -84,7 +89,9 @@ def summarize(rows, *, runs, samples, native, fast):
             key not in expected
             or not 1 <= run <= runs
             or not 0 <= i < samples
-            or not 0 < size <= 1 << 20
+            or not 0 <= size <= 1 << 20
+            or ((size == 0) != (key == PIPE))
+            or (key == PIPE and any((prepare, write, read, html)))
             or min(prepare, write, relay, read, html) < 0
             or prepare + write > relay
             or relay + read + html > total
@@ -109,11 +116,7 @@ def summarize(rows, *, runs, samples, native, fast):
     summary = []
     for n, task, k, name in sorted(expected):
         trial = [stats[(run, n, task, k, name)] for run in range(1, runs + 1)]
-        baseline = [stats[(run, n, task, k, "json")] for run in range(1, runs + 1)]
         size = sizes[size_key(n, task, k, name)]
-
-        def at(index, baseline=baseline, trial=trial):
-            return [a[index] / b[index] for a, b in zip(baseline, trial, strict=True)]
 
         times = {
             label: f"{float(typical(column) / 1000):.4f}"
@@ -131,7 +134,20 @@ def summarize(rows, *, runs, samples, native, fast):
                 strict=True,
             )
         }
-        gains = at(-2)
+
+        def gains(control, part=-2, job=task, trial=trial, n=n, k=k):
+            if not n or control not in choices:
+                return []
+            return [
+                stats[(i, n, job, k, control)][part] / t[part]
+                for i, t in enumerate(trial, 1)
+            ]
+
+        def ratio(values):
+            return f"{float(typical(values)):.4f}" if values else ""
+
+        matched = gains("json")
+        full = gains("json", job="full") if task in ("discover", "known") else []
         summary.append(
             dict(
                 rows=n,
@@ -140,9 +156,17 @@ def summarize(rows, *, runs, samples, native, fast):
                 route=name,
                 bytes=size,
                 **times,
-                vs_json=f"{float(typical(gains)):.4f}",
-                p95_vs_json=f"{float(typical(at(-1))):.4f}",
-                at_least_10x_runs=sum(g >= 10 for g in gains),
+                vs_json=ratio(matched),
+                p95_vs_json=ratio(gains("json", -1)),
+                vs_json_basic=ratio(gains("json-basic")),
+                vs_orjson=ratio(gains("orjson")),
+                vs_msgspec=ratio(gains("msgspec")),
+                vs_orjson_basic=ratio(gains("orjson-basic")),
+                vs_msgspec_basic=ratio(gains("msgspec-basic")),
+                vs_json_full=ratio(full),
+                full_median_ge10=int(typical(full) >= 10) if full else "",
+                at_least_10x_runs=sum(g >= 10 for g in matched) if matched else "",
+                median_ge10=int(typical(matched) >= 10) if matched else "",
             )
         )
     return summary
@@ -166,8 +190,44 @@ def read_rows(data):
         yield tuple(x if i in (2, 4) else int(x) for i, x in enumerate(row))
 
 
+def checksum(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def metadata(folder):
+    return json.loads((folder / "study.json").read_text(encoding="utf8"))
+
+
+def compare(first, second):
+    a, b = metadata(first), metadata(second)
+    if a.pop("sample_sha256") == b.pop("sample_sha256"):
+        raise ValueError("same samples cannot count twice")
+    if a != b:
+        raise ValueError("different designs, clients or runtime versions")
+    left = verify(first)
+    right = verify(second)
+    # Summaries are in canonical case order. Count just General with
+    # its matched control, then report the separate strategy comparison.
+    pairs = []
+    for x, y in zip(left, right, strict=True):
+        if any(x[k] != y[k] for k in ("rows", "task", "changed", "route", "bytes")):
+            raise ValueError("different pilot workloads")
+        if x["route"] == "general":
+            pairs.append((x, y))
+    for label, key in [
+        ("Matched JSON", "median_ge10"),
+        ("Patch vs full JSON", "full_median_ge10"),
+    ]:
+        eligible = [pair for pair in pairs if pair[0][key] != ""]
+        hits = sum(all(row[key] for row in pair) for pair in eligible)
+        print(f"{label} reached 10x in {hits}/{len(eligible)} cases in both studies")
+
+
 def verify(directory):
-    info = json.loads((directory / "study.json").read_text(encoding="utf8"))
+    info = metadata(directory)
+    if checksum(directory / "samples.csv.gz") != info["sample_sha256"]:
+        raise ValueError("inventory sample digest does not match")
     with gzip.open(
         directory / "samples.csv.gz", "rt", encoding="ascii", newline=""
     ) as f:
