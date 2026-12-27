@@ -11,6 +11,16 @@ cargo run --locked --example parts
 cargo test --locked
 ```
 
+To try the full [read-only inventory pilot](docs/pilot.md), use Python 3.11 or later and Node 24. The first command below needs no npm install. The browser export also uses the pinned TypeScript compiler.
+
+```sh
+python tools/pilot.py --debug
+npm ci --ignore-scripts --prefix bindings/typescript
+python tools/pilot.py --debug --demo target/inventory.html
+```
+
+Open `target/inventory.html` to compare four layouts, apply a delivery, skip a revision, and recover a full page. The demo runs offline with fictional parts. The [complete distribution](docs/development.md#complete-distribution) includes this file ready to open.
+
 ```rust
 use custom_serializer::{General, Record};
 
@@ -51,9 +61,11 @@ For a response that must contain exactly one record, `General::decode_one::<Part
 
 For a lookup inside a larger batch, `Fixed::index::<Part>(&bytes)?.get(i)?` checks frame structure and reads just that slot. Invalid contents in other rows are detected only when those rows are read. Use `Fixed::decode` to validate everything eagerly.
 
+For repeated reads of variable-width rows, `General::index` and `Compact::index` check the entire frame once. They keep four bytes of offsets per record and let a relay copy a page into another frame without serializing values again. For a single pass, try `rows::<Part>(&bytes)?.finish()?` to check all records with bounded storage. See the [Rust API guide](docs/api.md#look-up-a-record-or-forward-a-range).
+
 All layouts support `encode_into`. It replaces a vector's contents while retaining usable capacity. A failed write clears the destination. For page refreshes, `custom_serializer::decode_into(&bytes, &mut rows)` or `General::decode_into(&bytes, &mut rows)` can reuse existing `String` and `Vec<u8>` storage. Errors clear the entire destination. To preserve a previous page, decode separately and swap on success. Call `custom_serializer::decode::<Part>(&frame)` to dispatch from a checked layout ID. Use a layout-specific reader to reject other formats.
 
-You can export the Rust schema with `General::encode::<Part>(&[])?` and load this template in [Python or TypeScript](bindings/README.md#export-the-schema-once). Both clients keep the same field IDs and bounds without copying the declaration into another language.
+Enable `bindings` and call `Bindings::for_record::<Part>()?` to generate a Python TypedDict, TypeScript declarations, and checked named clients from a Rust record. Applications using numeric field IDs can still export `General::encode::<Part>(&[])?` as a trusted template. See the [client guide](bindings/README.md).
 
 ## Model the values
 
@@ -76,7 +88,10 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Reproduce timings and retain samples | `python tools/bench.py` |
 | Compare direct and vector reads of one record | `python tools/bench.py --single` |
 | Compare 59 patterns of changed rows | `python tools/bench.py --sweep` |
+| Compare indexes, scans, lookups and range copies | `python tools/bench.py --index` |
+| Check a saved application study | `python tools/pilot.py --verify docs/measurements/pilot-primary` |
 | Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
-| Create a private release candidate | `python tools/package.py` |
+| Create the Rust archives and source ZIP | `python tools/package.py` |
+| Build a complete private distribution | `python tools/build.py --native --output target/distribution` |
 
 The [development guide](docs/development.md) lists prerequisites, feature combinations, release gates and the private consumer setup. The [performance guide](docs/performance.md) separates measured gains from goals. See [portable codecs](bindings/README.md), [verification](docs/verification.md), [security](SECURITY.md), [contributing](CONTRIBUTING.md) and the [glossary](GLOSSARY.md).

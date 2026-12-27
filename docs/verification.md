@@ -29,9 +29,19 @@ For each corpus input the Rust test driver also checks `decode_one` and `rows`. 
 
 `tools/clients.py` generates a separate Python and TypeScript consumer from a Rust record containing all scalar kinds. The clients reproduce frozen frames, templates and changes, then independently refresh the same starting page. For each message the verifier compares the entire resulting General snapshot or requires all readers to reject it. The normal run covers every truncation, trailing data and two bit changes per byte. The stress run covers all bit positions. Original packets must succeed. Truncation and surplus bytes must fail. The TypeScript pass also compiles positive and intentionally invalid uses of the generated declarations.
 
+## Indexed reads
+
+Each mutated General or Compact frame passes through the ordinary batch decoder and the row index. They must agree on acceptance. Any accepted index must return every requested record with the same field representations. Copying the full row range must reproduce the exact frame. Additional tests cover every contiguous subrange of a fixture, empty selections, maximum indices, storage limits, invalid last fields and reuse after a rejected range.
+
+## Inventory pilot
+
+The [pilot](pilot.md) opens pages, applies known and discovered replacements, rejects replays and short packets, and recovers from a missing revision. The Rust relay checks transport bounds. The independent typed verifier consumes complete captures and compares the canonical result to Python. The Node receiver compares records, packet bytes, revision and HTML against the controls. Tests for the timing report reject missing or duplicate samples, inconsistent sizes, impossible stage timings and a purported repeat that reuses the same samples.
+
+The offline browser test exercises the layout switch, filters, page navigation, update ordering, truncation, full recovery and narrow screens. It requires a local browser and treats network requests and JavaScript errors as failures. Run `node bindings/typescript/browser.mjs target/inventory.html msedge` after exporting the demo. Substitute `chrome` for Chrome.
+
 ## Releasing
 
-The standard benchmark, change-budget sweep and single-record study each have their own pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All three comparisons run against the files unpacked from the release candidate.
+The standard benchmark, change-budget sweep, single-record study, index study and inventory pilot each have a pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All five comparisons run against the files unpacked from the release candidate.
 
 The timing tool keeps integer nanoseconds for each batch of calls. It compares the median and p95 as exact ratios before rounding for display. A regression test covers a 96-call sample where dividing the two durations by 96 before calculating the ratio would incorrectly classify an exact 10× as a miss.
 

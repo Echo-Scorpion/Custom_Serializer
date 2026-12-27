@@ -82,12 +82,51 @@ jobs:
           cache-dependency-path: bindings/typescript/package-lock.json
       - run: rustup toolchain install 1.93.0 --profile minimal --no-self-update
       - run: npm ci --ignore-scripts --no-audit --no-fund --prefix bindings/typescript
-      - run: 'python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps ruff==0.17.8'
-      - run: ruff check tools bindings/python
-      - run: ruff format --check tools bindings/python
+      - run: 'python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps -r tools/build-requirements.txt'
+      - run: ruff check tools bindings/python bindings/tests pilot
+      - run: ruff format --check tools bindings/python bindings/tests pilot
       - run: python -B -m unittest tools.test_tools
       - run: python tools/interop.py --typecheck
-      - name: Rehearse a private package build
-        run: |
-          python tools/package.py --output target/candidate
-          python tools/package.py --verify --output target/candidate
+      - name: Rehearse a portable distribution
+        run: python tools/build.py --fast-json --browser chrome --output target/portable
+
+  native:
+    name: Native Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.13'
+            browser: chrome
+          - os: windows-latest
+            python: '3.14'
+            browser: msedge
+    env:
+      RUSTUP_TOOLCHAIN: '1.93.0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: tools/build-requirements.txt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: bindings/typescript/package-lock.json
+      - run: rustup toolchain install 1.93.0 --profile minimal --component rustfmt,clippy --no-self-update
+      - run: npm ci --ignore-scripts --no-audit --no-fund --prefix bindings/typescript
+      - run: 'python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps -r tools/build-requirements.txt'
+      - run: cargo fmt --manifest-path bindings/native/Cargo.toml --check
+      - run: cargo clippy --manifest-path bindings/native/Cargo.toml --locked --all-targets -- -D warnings
+        env:
+          PYO3_PYTHON: python
+      - name: Build and exercise the installed packages and offline demo
+        run: python tools/build.py --clients-only --native --fast-json --browser ${{ matrix.browser }} --output target/native-check

@@ -16,6 +16,7 @@ FEATURES = [
     "derive,compact",
     "derive,delta",
     "derive,bindings",
+    "bindings,delta",
 ]
 
 

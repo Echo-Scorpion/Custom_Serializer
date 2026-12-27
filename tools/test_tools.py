@@ -12,10 +12,61 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import bench, client_packages, interop, package, pilot_results
+from tools import bench, candidate, client_packages, interop, package, pilot_results
+
+
+class PrivateCandidate(unittest.TestCase):
+    def test_candidate_can_be_checked_offline_and_excludes_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            names = candidate.catalog(False, ())
+            files = {name: (name + "\n").encode() for name in names}
+            file = root / "demo.zip"
+            candidate.save(file, files)
+            candidate.verify(file)
+            again = root / "again.zip"
+            candidate.save(again, dict(reversed(list(files.items()))))
+            self.assertEqual(file.read_bytes(), again.read_bytes())
+            with zipfile.ZipFile(again, "a") as archive:
+                archive.writestr("../wrong", b"no")
+            with self.assertRaises(ValueError):
+                candidate.verify(again)
+            broken = root / "broken.zip"
+            with zipfile.ZipFile(file) as source, zipfile.ZipFile(broken, "w") as dest:
+                for name in source.namelist():
+                    data = source.read(name)
+                    dest.writestr(
+                        name, data + b"!" if name == "inventory.html" else data
+                    )
+            with self.assertRaises(ValueError):
+                candidate.verify(broken)
+            with self.assertRaises(ValueError):
+                candidate.save(root / "unrelated.zip", dict(files, extra=b"no"))
 
 
 class PilotEvidence(unittest.TestCase):
+    def test_paired_gain_rejects_repeated_samples_or_a_different_machine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = {
+                "design": {"runs": 1, "samples": 1, "fast": False, "native": False},
+                "arch": "same",
+                "sample_sha256": "a",
+            }
+            for name in ("a", "b"):
+                (root / name).mkdir()
+                (root / name / "study.json").write_text(
+                    json.dumps(fixture), encoding="ascii"
+                )
+            with self.assertRaisesRegex(ValueError, "same samples"):
+                pilot_results.compare(root / "a", root / "b")
+            fixture.update(arch="different", sample_sha256="b")
+            (root / "b" / "study.json").write_text(
+                json.dumps(fixture), encoding="ascii"
+            )
+            with self.assertRaisesRegex(ValueError, "different"):
+                pilot_results.compare(root / "a", root / "b")
+
     def test_same_state_results_require_every_route_and_consistent_stage_times(self):
         cases = pilot_results.scenarios()
         self.assertIn((200, "known", 1), cases)
@@ -44,11 +95,19 @@ class PilotEvidence(unittest.TestCase):
                             10 * factor,
                         )
                     )
+        rows.extend(
+            (1, 0, "empty", 0, "pipe", i, 0, 0, 0, 2, 0, 0, 5) for i in range(3)
+        )
         result = pilot_results.summarize(
             rows, runs=1, samples=3, native=False, fast=False
         )
         matches = [item for item in result if item["route"] == "general"]
         self.assertEqual(len(matches), len(cases))
+        self.assertEqual(result[0]["route"], "pipe")
+        self.assertEqual(result[0]["vs_json"], "")
+        self.assertEqual(result[0]["median_us"], "0.0050")
+        self.assertEqual(matches[0]["vs_json_basic"], "10.0000")
+        self.assertEqual(matches[0]["vs_orjson"], "")
         self.assertTrue(all(item["vs_json"] == "10.0000" for item in matches))
         for damaged in (
             rows[:-1],
@@ -213,6 +272,32 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "single-record"):
             self.report(records(True))
 
+    def test_index_audit_matches_wire_sizes_and_does_not_count_a_cached_vector(self):
+        cases = list(bench.index_cases())
+        self.assertEqual(len(cases), 76)
+
+        def records(bad=False):
+            for key in cases:
+                _, n, op, codec = key
+                batch = (
+                    96
+                    if op in ("lookup", "page", "serialize_page") or n == "1"
+                    else 8
+                    if n == "16"
+                    else 1
+                )
+                size = 500 if op in ("page", "serialize_page") and int(n) > 16 else 1000
+                if bad and op == "serialize_page":
+                    size += 1
+                for i in range(51 if n == "4096" else 101):
+                    yield [1, *key, size, batch, i, 100 if codec == "json" else 10]
+
+        rows = self.report(records())
+        paired = bench.compare(rows, rows)
+        self.assertEqual(paired["index", "all"], (48, 48, 48, 48))
+        with self.assertRaisesRegex(ValueError, "index"):
+            self.report(records(True))
+
     def test_batched_threshold_is_checked_before_per_call_rounding(self):
         # Dividing both numbers by 96 first would give 9.999999999999998.
         def records():
@@ -283,6 +368,9 @@ class Distribution(unittest.TestCase):
 
     def test_all_comparisons_ship_table_and_raw_samples(self):
         included = set(package.source_list())
+        for study in ("pilot-primary", "pilot-repeat"):
+            for name in ("summary.csv", "study.json", "samples.csv.gz"):
+                self.assertIn(f"docs/measurements/{study}/{name}", included)
         self.assertIn("bindings/python/stress_vectors.py", included)
         for study in (
             "primary",
@@ -291,6 +379,8 @@ class Distribution(unittest.TestCase):
             "sweep-repeat",
             "single-primary",
             "single-repeat",
+            "index-primary",
+            "index-repeat",
         ):
             for name in ("summary.csv", "samples.csv.gz"):
                 self.assertIn(f"docs/measurements/{study}/{name}", included)

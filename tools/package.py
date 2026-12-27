@@ -25,9 +25,11 @@ COMPARISONS = (
     ("docs/measurements/primary", "docs/measurements/repeat"),
     ("docs/measurements/sweep-primary", "docs/measurements/sweep-repeat"),
     ("docs/measurements/single-primary", "docs/measurements/single-repeat"),
+    ("docs/measurements/index-primary", "docs/measurements/index-repeat"),
 )
 STUDIES = tuple(study for pair in COMPARISONS for study in pair)
-TIMINGS = {study + "/samples.csv.gz" for study in STUDIES}
+PILOTS = ("docs/measurements/pilot-primary", "docs/measurements/pilot-repeat")
+TIMINGS = {study + "/samples.csv.gz" for study in (*STUDIES, *PILOTS)}
 
 # Ship just the source required to build, test, benchmark and use the library.
 # A private checkout can also contain local research and operational fixtures.
@@ -40,9 +42,11 @@ FILES = (
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "ruff.toml",
+        "tools/build-requirements.txt",
         "Cargo.lock",
         "Cargo.toml",
         "README.md",
+        "START-HERE.md",
         "CHANGELOG.md",
         "CONTRIBUTING.md",
         "SECURITY.md",
@@ -52,6 +56,7 @@ FILES = (
         "docs/api.md",
         "docs/format.md",
         "docs/performance.md",
+        "docs/pilot.md",
         "docs/development.md",
         "docs/verification.md",
         "bindings/README.md",
@@ -92,7 +97,8 @@ FILES = (
         "crates/derive/Cargo.toml",
     }
     | TIMINGS
-    | {study + "/summary.csv" for study in STUDIES}
+    | {study + "/summary.csv" for study in (*STUDIES, *PILOTS)}
+    | {study + "/study.json" for study in PILOTS}
 )
 SOURCES = (
     "src/**/*.rs",
@@ -280,7 +286,23 @@ def build(temp, offline, dirty):
             env=env,
             check=True,
         )
-    for command in ("bench", "check", "interop", "package"):
+    subprocess.run(
+        [sys.executable, "-B", "tools/pilot.py", "--compare", *PILOTS],
+        cwd=source,
+        env=env,
+        check=True,
+    )
+    for command in (
+        "bench",
+        "build",
+        "candidate",
+        "check",
+        "client_packages",
+        "clients",
+        "interop",
+        "package",
+        "pilot",
+    ):
         subprocess.run(
             [sys.executable, "-B", f"tools/{command}.py", "--help"],
             cwd=source,

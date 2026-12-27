@@ -8,6 +8,10 @@ This preview keeps the v1 frame and delta formats. See [issue #2](https://github
 - Write only changed rows from a checkpoint, bound discovery by a change budget and recover from a skipped delta with a complete snapshot.
 - Export named Python and TypeScript clients from a Rust record, including presence types and exact 64-bit values.
 - Build installable private clients and select an optional native General codec for Python. Validate runtime schema templates and dynamic rows in Rust.
+- Generate checked TypeScript row constructors and write native Python snapshots and updates without a temporary page.
+- Index variable-width General and Compact frames and copy a checked row range without re-encoding values. See [issue #3](https://github.com/Echo-Scorpion/Custom_Serializer/issues/3).
+- Play the inventory demo offline, exercise a real cross-language pipeline and verify matched JSON controls and repeated measurements.
+- Assemble a private distribution with Rust archives, client packages, checksums and a tested inventory replay.
 
 ## Private preview · 0.1.0
 
