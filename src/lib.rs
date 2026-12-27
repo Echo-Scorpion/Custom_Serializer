@@ -19,7 +19,7 @@ pub use layout::{
 };
 mod record;
 mod rows;
-pub use rows::{PreparedBatch, RowIndex, RowSelection, Rows};
+pub use rows::{PreparedBatch, RowIndex, RowSegment, RowSelection, Rows};
 #[cfg(feature = "serde")]
 mod serde_support;
 mod slot;

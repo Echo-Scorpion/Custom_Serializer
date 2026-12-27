@@ -131,6 +131,12 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
         self.view().select(positions)
     }
 
+    /// Prepare a checked half-open range in constant time, with no positions
+    /// array. A nonempty range produces exactly one borrowed row segment.
+    pub fn select_range(&self, rows: Range<usize>) -> Result<RowSelection<'_>> {
+        self.view().select_range(rows)
+    }
+
     /// Copy whole records in caller order, including repeats. Positions are
     /// zero-based. The caller decides which rows the recipient may see.
     /// Invalid positions or resource failures leave the destination empty.
@@ -280,6 +286,12 @@ impl PreparedBatch {
         self.view().select(positions)
     }
 
+    /// Prepare a checked half-open range in constant time, with no positions
+    /// array. A nonempty range produces exactly one borrowed row segment.
+    pub fn select_range(&self, rows: Range<usize>) -> Result<RowSelection<'_>> {
+        self.view().select_range(rows)
+    }
+
     /// Copy authorized positions in caller order. Repeats are allowed.
     /// Errors leave the destination empty.
     pub fn copy_selected_into(&self, positions: &[usize], out: &mut Vec<u8>) -> Result<()> {
@@ -328,21 +340,19 @@ impl<'a> FrameRows<'a> {
         }
     }
 
-    fn range(&self, range: Range<usize>, out: &mut Vec<u8>) -> Result<()> {
+    fn range(self, range: Range<usize>, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
+        self.select_range(range)?.append(out)
+    }
+
+    fn select_range(self, range: Range<usize>) -> Result<RowSelection<'a>> {
         if range.start > range.end || range.end > self.ends.len() {
             return Err(Error::Invalid("row range"));
         }
-        let bytes = &self.body[self.offset(range.start)..self.offset(range.end)];
+        // A subset of a checked source cannot exceed its row or cell limits.
+        let size = self.offset(range.end) - self.offset(range.start);
         let count = wire::len32(range.len())?;
-        let len = wire::len32(bytes.len())?;
-        // This is at most the size of the already-checked source frame.
-        out.try_reserve(self.header.len() + bytes.len())?;
-        out.extend_from_slice(self.header);
-        out[16..20].copy_from_slice(&count);
-        out[20..24].copy_from_slice(&len);
-        out.extend_from_slice(bytes);
-        Ok(())
+        self.selection(Runs::Range(range), count, size)
     }
 
     fn offset(&self, i: usize) -> usize {
@@ -364,12 +374,16 @@ impl<'a> FrameRows<'a> {
                 .checked_add(end as usize - self.offset(i))
                 .ok_or(Error::Capacity)?;
         }
+        self.selection(Runs::Positions(positions), count, size)
+    }
+
+    fn selection(self, runs: Runs<'a>, count: [u8; 4], size: usize) -> Result<RowSelection<'a>> {
         let payload = wire::len32(size)?;
         let frame_len = self.header.len().checked_add(size).ok_or(Error::Capacity)?;
         self.limits.frame(frame_len)?;
         Ok(RowSelection {
             source: self,
-            positions,
+            runs,
             count,
             payload,
             frame_len,
@@ -378,18 +392,54 @@ impl<'a> FrameRows<'a> {
     }
 }
 
+#[derive(Clone)]
+enum Runs<'a> {
+    Range(Range<usize>),
+    Positions(&'a [usize]),
+}
+
+impl Iterator for Runs<'_> {
+    type Item = Range<usize>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Range(range) => (range.start < range.end).then(|| std::mem::take(range)),
+            Self::Positions(rows) => {
+                let (&first, rest) = rows.split_first()?;
+                *rows = rest;
+                let mut stop = first + 1;
+                while rows.first() == Some(&stop) {
+                    stop += 1;
+                    *rows = &rows[1..];
+                }
+                Some(first..stop)
+            }
+        }
+    }
+}
+
 /// A borrowed selection whose indices, payload size and limits have been checked.
-/// Preparing a selection takes one pass over positions and allocates no storage.
+/// Preparation takes constant time for a range or one pass over a list of
+/// positions. Neither operation allocates storage.
 pub struct RowSelection<'a> {
     source: FrameRows<'a>,
-    positions: &'a [usize],
+    runs: Runs<'a>,
     count: [u8; 4],
     payload: [u8; 4],
     frame_len: usize,
     prefix: Option<[u8; 20]>,
 }
 
-impl RowSelection<'_> {
+/// One borrowed part of a checked output. Header fragments precede all row runs.
+#[derive(Clone, Copy, Debug)]
+pub struct RowSegment<'a> {
+    /// Append these bytes in iteration order.
+    pub bytes: &'a [u8],
+    /// Start in the original General or Compact frame for a run of whole rows.
+    /// Header fragments have no offset and must be sent literally.
+    pub frame_offset: Option<usize>,
+}
+
+impl<'a> RowSelection<'a> {
     /// Attach or replace the complete snapshot header. The limit covers both
     /// the header and the frame. Authority and stream assignment belong to the caller.
     #[cfg(feature = "delta")]
@@ -397,7 +447,7 @@ impl RowSelection<'_> {
         let page = crate::Checkpoint {
             stream,
             revision,
-            count: self.positions.len(),
+            count: u32::from_le_bytes(self.count) as usize,
         };
         let prefix = page.snapshot_header();
         let len = self
@@ -434,24 +484,40 @@ impl RowSelection<'_> {
         Ok(())
     }
 
-    fn emit(&self, mut write: impl FnMut(&[u8])) {
-        if let Some(prefix) = &self.prefix {
-            write(prefix);
-        }
+    /// Borrow the complete output in wire order without allocating or copying.
+    /// Consecutive source positions form one run. Repeats remain distinct.
+    /// Concatenation equals [`Self::write_exact`], including any snapshot prefix.
+    ///
+    /// Offsets are relative to the original frame, excluding any enclosing
+    /// snapshot. Associate them only with the exact source and authority used
+    /// for this selection. Never grant access to the rest of the source.
+    pub fn segments<'s>(&'s self) -> impl Iterator<Item = RowSegment<'s>> + use<'s, 'a> {
+        let literal = |bytes: &'s [u8]| RowSegment {
+            bytes,
+            frame_offset: None,
+        };
         let source = &self.source;
-        write(&source.header[..16]);
-        write(&self.count);
-        write(&self.payload);
-        write(&source.header[24..]);
-        let mut rows = self.positions;
-        while let Some((&first, rest)) = rows.split_first() {
-            rows = rest;
-            let mut stop = first + 1;
-            while rows.first() == Some(&stop) {
-                stop += 1;
-                rows = &rows[1..];
+        let headers = [
+            literal(&source.header[..16]),
+            literal(&self.count),
+            literal(&self.payload),
+            literal(&source.header[24..]),
+        ];
+        let runs = self.runs.clone().map(move |rows| {
+            let start = source.offset(rows.start);
+            RowSegment {
+                bytes: &source.body[start..source.offset(rows.end)],
+                frame_offset: Some(source.header.len() + start),
             }
-            write(&source.body[source.offset(first)..source.offset(stop)]);
-        }
+        });
+        self.prefix
+            .iter()
+            .map(move |p| literal(p))
+            .chain(headers)
+            .chain(runs)
+    }
+
+    fn emit(&self, mut write: impl FnMut(&[u8])) {
+        self.segments().for_each(|part| write(part.bytes));
     }
 }

@@ -177,6 +177,11 @@ let updated = batch.replaced(&[1], &changed)?;
 let selected = updated.select(&[1, 0])?;
 let mut packet = vec![0; selected.byte_len()];
 selected.write_exact(&mut packet)?;
+let range = updated.select_range(1..3)?;
+let slices: Vec<_> = range.segments()
+    .map(|part| std::io::IoSlice::new(part.bytes))
+    .collect();
+assert_eq!(slices.iter().map(|slice| slice.len()).sum::<usize>(), range.byte_len());
 assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }]);
 # Ok::<(), custom_serializer::Error>(())
 ```
@@ -186,6 +191,10 @@ assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }
 Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Changing the source requires a new batch. Check authorization on each request and change streams whenever order, membership or authority changes.
 
 When a destination needs an exact allocation, use `select(positions)` to check the order and calculate the result size. This borrows the source and positions without allocating. With the `delta` feature, call `selected.snapshot(stream, revision)?` before asking for `byte_len()` to include the envelope. `write_exact` fills a slice of exactly that length. A size error leaves that slice untouched.
+
+For consecutive rows, `select_range(start..end)` checks two endpoints in constant time. Empty ranges through the end of the source are valid. Reversed or out-of-bounds ranges fail. Writing the bytes still costs time proportional to their length.
+
+For a destination that can consume borrowed buffers, `segments()` iterates over header fragments followed by runs of whole rows. The iterator needs no temporary output buffer. Write each fragment literally when `frame_offset` is `None`. When present, the offset identifies the exact borrowed bytes in the original frame. Pin that source and reauthorize the requested positions before reusing any offset. Repeated positions must still appear in the output. A vectored writer can make partial progress, so keep the selection alive and handle short writes. Bound the segment count or fall back to a contiguous buffer for scattered pages.
 
 For a small change to a stable sequence, prepare just the replacement records and call `batch.replaced(&positions, &patch)`. Positions must increase strictly, with one per patch record. The layout, field descriptors, schema ID, version and limits must match. The operation copies the resulting body and offsets once, preserving both inputs. Budget memory for the old, patch and new batch at the same time. Rebuilding is usually simpler when most records change. The caller verifies keys and invalidates affected selections, aggregates and caches before publishing a new revision.
 

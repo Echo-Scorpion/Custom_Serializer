@@ -64,6 +64,11 @@ fn check<'a>(
         assert!(exact.iter().all(|b| *b == 0xa5));
         selected.write_exact(&mut exact).unwrap();
         assert_eq!(exact, spare);
+        let segments: Vec<u8> = selected
+            .segments()
+            .flat_map(|part| part.bytes.iter().copied())
+            .collect();
+        assert_eq!(segments, spare);
     }
     for invalid in [rows.len(), usize::MAX] {
         assert!(index.copy_selected_into(&[0, invalid], &mut spare).is_err());
@@ -75,8 +80,23 @@ fn check<'a>(
         for j in i..=rows.len() {
             index.copy_range_into(i..j, &mut spare).unwrap();
             assert_eq!(spare, encode(&rows[i..j]));
+            let range = index.select_range(i..j).unwrap();
+            let mut exact = vec![0; range.byte_len()];
+            range.write_exact(&mut exact).unwrap();
+            assert_eq!(exact, spare);
+            assert_eq!(
+                range
+                    .segments()
+                    .filter(|s| s.frame_offset.is_some())
+                    .count(),
+                usize::from(i != j)
+            );
         }
     }
+    assert!(index
+        .select_range(std::ops::Range { start: 2, end: 1 })
+        .is_err());
+    assert!(index.select_range(0..usize::MAX).is_err());
     let part = index.get(1).unwrap().unwrap();
     assert!(raw.as_ptr_range().contains(&part.code.as_ptr()));
     for (actual, expected) in index.iter().rev().zip(rows.iter().rev()) {
@@ -92,6 +112,11 @@ macro_rules! exercise {
             let batch = <$codec>::prepare(&fixture()).unwrap();
             assert_eq!(batch.as_bytes(), raw);
             assert_eq!(batch.len(), 4);
+            assert!(batch.select_range(2..5).is_err());
+            let selected = batch.select_range(1..4).unwrap();
+            let mut exact = vec![0; selected.byte_len()];
+            selected.write_exact(&mut exact).unwrap();
+            assert_eq!(exact, <$codec>::encode(&fixture()[1..4]).unwrap());
             // Position deltas preserve the original order and row count.
             // Every subset exercises a different run of unchanged rows.
             for mask in 0..16 {
@@ -220,6 +245,46 @@ fn replacement_rejects_incompatible_batches_and_preserves_both_inputs() {
     assert_eq!(changes.as_bytes(), General::encode(&rows[..2]).unwrap());
     let recovered = bounded.replaced(&[1], &larger).unwrap();
     assert_eq!(recovered.as_bytes(), base.as_bytes());
+}
+
+#[cfg(feature = "delta")]
+#[test]
+fn a_segmented_snapshot_borrows_only_the_selected_row_runs() {
+    use custom_serializer::{Layout, Snapshot};
+    let batch = General::prepare(&fixture()).unwrap();
+    let selected = batch
+        .select(&[3, 0, 1, 1])
+        .unwrap()
+        .snapshot(389, 27)
+        .unwrap();
+    let mut ranges = Vec::new();
+    let mut stream = Vec::new();
+    for part in selected.segments() {
+        if let Some(at) = part.frame_offset {
+            let original = &batch.as_bytes()[at..at + part.bytes.len()];
+            assert!(std::ptr::eq(original, part.bytes));
+            ranges.push(at..at + part.bytes.len());
+        } else {
+            assert!(ranges.is_empty());
+        }
+        stream.extend_from_slice(part.bytes);
+    }
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(ranges[0].end, batch.as_bytes().len());
+    assert_eq!(ranges[1].end, ranges[2].end);
+    assert!(ranges[1].start < ranges[2].start && ranges[2].end < ranges[0].start);
+    let rows = vec![
+        fixture().remove(3),
+        fixture().remove(0),
+        fixture().remove(1),
+        fixture().remove(1),
+    ];
+    assert_eq!(
+        stream,
+        Snapshot::new(389, 27, rows)
+            .encode(Layout::General)
+            .unwrap()
+    );
 }
 
 #[cfg(all(feature = "bindings", feature = "delta"))]
