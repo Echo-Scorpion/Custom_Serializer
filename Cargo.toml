@@ -44,6 +44,10 @@ required-features = ["derive", "columnar", "compact", "fixed", "delta"]
 name = "workflow"
 required-features = ["derive", "columnar", "delta"]
 
+[[example]]
+name = "inventory"
+required-features = ["bindings", "derive", "columnar", "fixed", "compact", "delta"]
+
 [features]
 default = ["derive", "fixed", "columnar", "compact", "delta"]
 derive = ["dep:custom-serializer-derive"]

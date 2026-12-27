@@ -1,0 +1,182 @@
+"""Validate and summarize whole-path measurements from the inventory pilot."""
+
+import csv
+import gzip
+import io
+import json
+from collections import defaultdict
+from fractions import Fraction
+from statistics import median
+
+HEADER = "run rows task changed route sample bytes prepare_ns write_ns relay_ns read_ns html_ns total_ns".split()
+TASKS = ("open", "full", "known", "discover", "fresh")
+
+
+def scenarios():
+    cases = []
+    for n in (1, 16, 200):
+        cases.extend([(n, "open", 0), (n, "fresh", 0)])
+        for changed in sorted({0, 1, min(8, n), n}):
+            cases.extend((n, task, changed) for task in ("full", "known", "discover"))
+    return cases
+
+
+def routes(native, fast):
+    # Writer ID, JSON receiver mode. A binary route never drops validation.
+    choices = {
+        "json": (1, "checked"),
+        "json-basic": (1, "basic"),
+        "general": (2, "binary"),
+    }
+    if native:
+        choices["portable"] = (6, "binary")
+    if fast:
+        for name, writer in (("orjson", 7), ("msgspec", 8)):
+            choices[name] = (writer, "checked")
+            choices[name + "-basic"] = (writer, "basic")
+    return choices
+
+
+def typical(values):
+    return median([Fraction(n) for n in values])
+
+
+def size_key(n, task, k, name):
+    # All JSON writers in the pilot use the same compact UTF-8 form.
+    # Detect a control accidentally doing less (or more) work.
+    binary = name in ("general", "portable")
+    patch = task in ("known", "discover")
+    return n, k, binary, patch
+
+
+def summarize(rows, *, runs, samples, native, fast):
+    if (
+        type(runs) is not int
+        or not 1 <= runs <= 20
+        or type(samples) is not int
+        or not 1 <= samples <= 1001
+    ):
+        raise ValueError("invalid sample dimensions")
+    if type(native) is not bool or type(fast) is not bool:
+        raise ValueError("invalid selection")
+    choices = routes(native, fast)
+    cases = scenarios()
+    expected = {(n, task, k, name) for n, task, k in cases for name in choices}
+    sizes = {}
+    groups = defaultdict(dict)
+    for (
+        run,
+        n,
+        task,
+        k,
+        name,
+        i,
+        size,
+        prepare,
+        write,
+        relay,
+        read,
+        html,
+        total,
+    ) in rows:
+        key = n, task, k, name
+        if (
+            key not in expected
+            or not 1 <= run <= runs
+            or not 0 <= i < samples
+            or not 0 < size <= 1 << 20
+            or min(prepare, write, relay, read, html) < 0
+            or prepare + write > relay
+            or relay + read + html > total
+            or total <= 0
+        ):
+            raise ValueError(f"invalid case or stage timing {key}")
+        if sizes.setdefault(size_key(*key), size) != size:
+            raise ValueError(f"payload size changed {key}")
+        group = groups[(run, *key)]
+        if i in group:
+            raise ValueError("duplicate sample")
+        group[i] = (prepare, write, relay, read, html, total)
+    if len(groups) != runs * len(expected) or any(
+        len(g) != samples for g in groups.values()
+    ):
+        raise ValueError("incomplete study")
+    stats = {}
+    for key, group in groups.items():
+        columns = tuple(zip(*group.values(), strict=True))
+        p95 = sorted(columns[-1])[(95 * samples + 99) // 100 - 1]
+        stats[key] = [*(typical(c) for c in columns), Fraction(p95)]
+    summary = []
+    for n, task, k, name in sorted(expected):
+        trial = [stats[(run, n, task, k, name)] for run in range(1, runs + 1)]
+        baseline = [stats[(run, n, task, k, "json")] for run in range(1, runs + 1)]
+        size = sizes[size_key(n, task, k, name)]
+
+        def at(index, baseline=baseline, trial=trial):
+            return [a[index] / b[index] for a, b in zip(baseline, trial, strict=True)]
+
+        times = {
+            label: f"{float(typical(column) / 1000):.4f}"
+            for label, column in zip(
+                (
+                    "prepare_us",
+                    "write_us",
+                    "relay_us",
+                    "read_us",
+                    "html_us",
+                    "median_us",
+                    "p95_us",
+                ),
+                zip(*trial, strict=True),
+                strict=True,
+            )
+        }
+        gains = at(-2)
+        summary.append(
+            dict(
+                rows=n,
+                task=task,
+                changed=k,
+                route=name,
+                bytes=size,
+                **times,
+                vs_json=f"{float(typical(gains)):.4f}",
+                p95_vs_json=f"{float(typical(at(-1))):.4f}",
+                at_least_10x_runs=sum(g >= 10 for g in gains),
+            )
+        )
+    return summary
+
+
+def summary_bytes(summary):
+    text = io.StringIO()
+    writer = csv.DictWriter(text, fieldnames=list(summary[0]), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(summary)
+    return text.getvalue().encode("ascii")
+
+
+def read_rows(data):
+    reader = csv.reader(data)
+    if next(reader, None) != HEADER:
+        raise ValueError("invalid columns")
+    for row in reader:
+        if len(row) != len(HEADER):
+            raise ValueError("invalid row")
+        yield tuple(x if i in (2, 4) else int(x) for i, x in enumerate(row))
+
+
+def verify(directory):
+    info = json.loads((directory / "study.json").read_text(encoding="utf8"))
+    with gzip.open(
+        directory / "samples.csv.gz", "rt", encoding="ascii", newline=""
+    ) as f:
+        summary = summarize(read_rows(f), **info["design"])
+    if summary_bytes(summary) != (directory / "summary.csv").read_bytes():
+        raise ValueError("summary does not match saved samples")
+    n = len(summary) * info["design"]["runs"] * info["design"]["samples"]
+    print(
+        f"Verified {n:,} samples across {len(summary)} matched inventory cases.",
+        flush=True,
+    )
+    return summary

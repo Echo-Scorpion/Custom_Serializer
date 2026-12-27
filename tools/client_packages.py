@@ -275,7 +275,7 @@ def verify_files(folder, native):
     print(digest, flush=True)
 
 
-def exercise(stage, app, native, offline, stress):
+def install(stage, app):
     app.mkdir()
     (app / "package.json").write_text(
         '{"type":"module","private":true}', encoding="ascii"
@@ -311,6 +311,10 @@ def exercise(stage, app, native, offline, stress):
         cwd=app,
         check=True,
     )
+
+
+def exercise(stage, app, native, offline, stress):
+    install(stage, app)
     for test in ["test_clients.py"] + (["test_native.py"] if native else []):
         shutil.copyfile(ROOT / "bindings/python" / test, app / test)
         subprocess.run(

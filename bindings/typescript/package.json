@@ -12,7 +12,7 @@
   "files": ["lib/index.js", "lib/index.d.ts"],
   "scripts": {
     "build": "tsc --outDir lib --noEmit false --declaration",
-    "check": "tsc --noEmit && prettier --check index.ts test.mjs client.mjs ../tests/consumer.mjs ../tests/shapes.ts",
+    "check": "tsc --noEmit && prettier --check index.ts test.mjs client.mjs ../tests/consumer.mjs ../tests/shapes.ts \"../../pilot/*.mjs\"",
     "test": "node test.mjs && node client.mjs"
   },
   "devDependencies": {

@@ -12,7 +12,54 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import bench, client_packages, interop, package
+from tools import bench, client_packages, interop, package, pilot_results
+
+
+class PilotEvidence(unittest.TestCase):
+    def test_same_state_results_require_every_route_and_consistent_stage_times(self):
+        cases = pilot_results.scenarios()
+        self.assertIn((200, "known", 1), cases)
+        self.assertIn((200, "discover", 8), cases)
+        self.assertIn((16, "fresh", 0), cases)
+        self.assertIn((1, "open", 0), cases)
+        rows = []
+        for n, mode, changed in cases:
+            for name in pilot_results.routes(False, False):
+                for sample in range(3):
+                    factor = 1 if name == "general" else 10
+                    rows.append(
+                        (
+                            1,
+                            n,
+                            mode,
+                            changed,
+                            name,
+                            sample,
+                            200,
+                            1,
+                            2,
+                            4,
+                            2,
+                            1,
+                            10 * factor,
+                        )
+                    )
+        result = pilot_results.summarize(
+            rows, runs=1, samples=3, native=False, fast=False
+        )
+        matches = [item for item in result if item["route"] == "general"]
+        self.assertEqual(len(matches), len(cases))
+        self.assertTrue(all(item["vs_json"] == "10.0000" for item in matches))
+        for damaged in (
+            rows[:-1],
+            [*rows, rows[0]],
+            [(*rows[0][:-1], 1), *rows[1:]],
+            [(*rows[0][:6], 17, *rows[0][7:]), *rows[1:]],
+        ):
+            with self.assertRaises(ValueError):
+                pilot_results.summarize(
+                    damaged, runs=1, samples=3, native=False, fast=False
+                )
 
 
 class ClientDistribution(unittest.TestCase):
