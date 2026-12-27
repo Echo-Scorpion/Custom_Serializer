@@ -45,7 +45,7 @@ The derive macro uses field IDs in ascending order. Reordering Rust fields or ch
 
 Choose directly with `General::encode`, set a default with `#[record(id = 17, version = 1, layout = "compact")]`, or call `Layout::select::<Part>(Goal::Scan, &peer_layouts)`. Selection uses the declared schema and allowed layouts once per batch. It never probes incoming data to guess the format. A goal is a preference. Use an explicit layout for a hard requirement. The [workflow example](examples/workflow.rs) covers negotiation, column access, reusable storage and deltas.
 
-When records come from another model, `General::encode_iter(source.iter().map(convert))` can write records one by one without collecting a page. Fixed and Compact provide the same interface. The iterator must have an exact length.
+When records come from another model, `General::encode_iter(source.iter().map(convert))` writes records one by one without collecting a page. If conversion can fail, use [`try_encode_iter`](docs/api.md#fallible-projection) to preserve the error. Fixed and Compact provide the same interface. The iterator must have an exact length.
 
 For a single row, `Fixed::index::<Part>(&bytes)?.get(i)?` checks frame structure and reads just that slot. Invalid contents in other rows are detected only when those rows are read. Use `Fixed::decode` to validate everything eagerly.
 
@@ -59,7 +59,7 @@ You can export the Rust schema with `General::encode::<Part>(&[])?` and load thi
 - The built-in types cover signed and unsigned integers through 64 bits, finite floats, booleans, UTF-8 and bytes. Wire order is little-endian.
 - Implement `Wire` for your own types or use `#[field(id = 5, with = AdapterType)]` for a field-specific conversion. Preserve exact amounts as scaled integers or text with a semantic tag. See [a checked conversion](tests/adapters.rs).
 - Normal decoding requires matching versions and descriptors. `decode_compatible` accepts an older descriptor prefix only when all new fields permit omission. See the [compatibility rules](docs/format.md).
-- Keep a `Snapshot` for an ordered selection. `Delta::encode` compares records and `Delta::encode_known` accepts trusted change positions. A receiver validates the entire patch before changing the snapshot.
+- Keep a `Snapshot` for an ordered selection. `Delta::encode` compares field representations using `Record::wire_eq` and `Delta::encode_known` accepts trusted change positions. `Delta::encode_if_sparse` stops when a caller-set change budget is exceeded so the application can send a complete page. A receiver validates the entire patch before changing the snapshot.
 
 ## Build and quality
 
@@ -70,6 +70,7 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Fast local verification | `python tools/check.py --quick` |
 | Full Rust and cross-language verification | `python tools/check.py` |
 | Reproduce timings and retain samples | `python tools/bench.py` |
+| Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
 | Create a private release candidate | `python tools/package.py` |
 
 The [development guide](docs/development.md) lists prerequisites, feature combinations, release gates and the private consumer setup. The [performance guide](docs/performance.md) separates measured gains from goals. See [portable codecs](bindings/README.md), [verification](docs/verification.md), [security](SECURITY.md), [contributing](CONTRIBUTING.md) and the [glossary](GLOSSARY.md).

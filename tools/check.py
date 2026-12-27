@@ -111,6 +111,7 @@ def main():
     cargo("clippy", "--lib", "--no-default-features", "--", "-D", "warnings")
     matrix()
     cargo("doc", "--workspace", "--no-deps", "--all-features")
+    run(sys.executable, "-B", "-m", "unittest", "tools.test_tools")
     run(
         sys.executable,
         "-B",

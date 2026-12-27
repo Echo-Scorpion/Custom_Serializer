@@ -20,4 +20,4 @@ The Rust example checks typed records against the frozen frames. Each reference 
 
 ## Releasing
 
-The CI Rust matrix exercises the minimum toolchain and current stable on Linux, plus stable on Windows. The quality job uses the formatting and Clippy toolchain in the [development guide](development.md). Use `python tools/check.py --matrix-only` to reproduce the feature checks. A release candidate also runs a short optimized benchmark to verify the executable and sample collection. Timing on shared hosted runners is advisory.
+The CI Rust matrix exercises the minimum toolchain and current stable on Linux, plus stable on Windows. The quality job uses the formatting and Clippy toolchain in the [development guide](development.md). Use `python tools/check.py --matrix-only` to reproduce the feature checks. A release candidate also runs a short optimized benchmark to verify the executable and sample collection. Timing on shared hosted runners is advisory. The portable job tests the packaging and reporting tools using `python -B -m unittest tools.test_tools`. The package rehearsal recomputes the saved measurement tables after unpacking the source.

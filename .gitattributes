@@ -2,3 +2,4 @@
 *.bin binary
 *.csf binary
 *.csd binary
+*.gz binary

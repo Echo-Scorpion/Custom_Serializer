@@ -21,39 +21,49 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))["works
     "package"
 ]["version"]
 NAMES = ("custom-serializer-derive", "custom-serializer")
+STUDIES = ("docs/measurements/primary", "docs/measurements/repeat")
+TIMINGS = {study + "/samples.csv.gz" for study in STUDIES}
 
 # Ship just the source required to build, test, benchmark and use the library.
 # A private checkout can also contain local research and operational fixtures.
-FILES = {
-    ".github/workflows/ci.yml",
-    ".github/workflows/release.yml",
-    "ruff.toml",
-    "Cargo.lock",
-    "Cargo.toml",
-    "README.md",
-    "CHANGELOG.md",
-    "CONTRIBUTING.md",
-    "SECURITY.md",
-    "GLOSSARY.md",
-    "NOTICE.md",
-    "docs/adoption.md",
-    "docs/api.md",
-    "docs/format.md",
-    "docs/performance.md",
-    "docs/development.md",
-    "docs/verification.md",
-    "bindings/README.md",
-    "vectors/v1.txt",
-    "bindings/typescript/package.json",
-    "bindings/typescript/package-lock.json",
-    "bindings/typescript/tsconfig.json",
-    "bindings/typescript/index.ts",
-    "bindings/typescript/test.mjs",
-    "bindings/python/custom_serializer.py",
-    "bindings/python/test_vectors.py",
-    "benchmarks/Cargo.toml",
-    "crates/derive/Cargo.toml",
-}
+FILES = (
+    {
+        ".gitattributes",
+        ".gitignore",
+        ".github/ISSUE_TEMPLATE/compatibility.yml",
+        ".github/ISSUE_TEMPLATE/performance.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "ruff.toml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "GLOSSARY.md",
+        "NOTICE.md",
+        "docs/adoption.md",
+        "docs/api.md",
+        "docs/format.md",
+        "docs/performance.md",
+        "docs/development.md",
+        "docs/verification.md",
+        "bindings/README.md",
+        "vectors/v1.txt",
+        "bindings/typescript/package.json",
+        "bindings/typescript/package-lock.json",
+        "bindings/typescript/tsconfig.json",
+        "bindings/typescript/index.ts",
+        "bindings/typescript/test.mjs",
+        "bindings/python/custom_serializer.py",
+        "bindings/python/test_vectors.py",
+        "benchmarks/Cargo.toml",
+        "crates/derive/Cargo.toml",
+    }
+    | TIMINGS
+    | {study + "/summary.csv" for study in STUDIES}
+)
 SOURCES = (
     "src/**/*.rs",
     "tests/**/*.rs",
@@ -107,7 +117,11 @@ def write_zip(path):
             info = zipfile.ZipInfo("custom-serializer-" + VERSION + "/" + name)
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            # Only portable text source is admitted.
+            # The only binary inputs are the named archives of synthetic
+            # timings. They are already compressed. Verify them after extraction.
+            if name in TIMINGS:
+                z.writestr(info, f.read_bytes(), compress_type=zipfile.ZIP_STORED)
+                continue
             data = f.read_text(encoding="utf-8")
             if "\x00" in data:
                 raise ValueError(f"binary source file {name}")
@@ -206,6 +220,12 @@ def build(temp, offline, dirty):
                 *cfg,
                 cwd=extracted,
             )
+    subprocess.run(
+        [sys.executable, "-B", "tools/bench.py", "--compare", *STUDIES],
+        cwd=source,
+        env=env,
+        check=True,
+    )
     for command in ("bench", "check", "interop", "package"):
         subprocess.run(
             [sys.executable, "-B", f"tools/{command}.py", "--help"],
