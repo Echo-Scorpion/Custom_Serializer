@@ -47,6 +47,16 @@ assert.deepEqual(
   codec.prepareFrame(frames.General).snapshot(916n, 2n ** 64n - 1n, [2, 0, 2]),
   new Uint8Array(readFileSync("prepared.bin")),
 );
+const pages = prepared.pages([2, 0, 2]);
+const exact = new Uint8Array(pages.snapshotByteLength(0, 3));
+assert.deepEqual(
+  pages.snapshotInto(exact, 916n, 2n ** 64n - 1n, 0, 3),
+  new Uint8Array(readFileSync("prepared.bin")),
+);
+assert.deepEqual(
+  prepared.pages().frameInto(new Uint8Array(frames.General.length), 0, 3),
+  frames.General,
+);
 assert.deepEqual(prepared.pages().frame(0, 3), frames.General);
 assert.deepEqual(
   prepared.snapshot(916n, 2n ** 64n - 1n, [2, 0, 2]),

@@ -7,6 +7,12 @@ const retained = codec.receiver(1n).accept(data);
 codec.encode(retained.rows);
 // @ts-expect-error Reused rows are read-only.
 retained.rows[0].count = 1n;
+const pages = codec.prepare(rows).pages();
+const buffer = new Uint8Array(pages.snapshotByteLength(0, rows.length));
+const packet: Uint8Array = pages.snapshotInto(buffer, 1n, 2n, 0, rows.length);
+pages.frameInto(packet, 0, rows.length);
+// @ts-expect-error A destination is a byte view.
+pages.frameInto([], 0, 0);
 const row = rows[0];
 const signed: bigint = row.count;
 const optional: string | null | undefined = row.note;

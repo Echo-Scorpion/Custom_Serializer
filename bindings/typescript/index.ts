@@ -907,6 +907,17 @@ const reservedNames = new Set([
 /** A bounded order of authorized rows. End offsets are exclusive. */
 export interface PreparedPages {
   readonly length: number;
+  frameByteLength(start: number, stop: number): number;
+  snapshotByteLength(start: number, stop: number): number;
+  /** Return a view of the written prefix. The caller owns the destination. */
+  frameInto(destination: Uint8Array, start: number, stop: number): Uint8Array;
+  snapshotInto(
+    destination: Uint8Array,
+    stream: bigint,
+    revision: bigint,
+    start: number,
+    stop: number,
+  ): Uint8Array;
   frame(start: number, stop: number): Uint8Array;
   snapshot(
     stream: bigint,
@@ -962,10 +973,34 @@ function orderOf(
   return order;
 }
 
+function destination(value: Uint8Array) {
+  check(
+    value instanceof Uint8Array && ArrayBuffer.isView(value),
+    "expected Uint8Array",
+  );
+  return value;
+}
+
+// Invoke the intrinsic typed-array getters. A subclass may override the
+// public properties. Never hand its methods references to prepared storage.
+const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+function outputPrefix(target: Uint8Array, length: number): Uint8Array {
+  check(
+    Reflect.get(typedArray, "byteLength", target) >= length,
+    "short destination",
+  );
+  return new Uint8Array(
+    Reflect.get(typedArray, "buffer", target),
+    Reflect.get(typedArray, "byteOffset", target),
+    length,
+  );
+}
+
+const snapshotPrefix = 20;
 function snapshotHeader(stream: bigint, revision: bigint) {
   u64(stream);
   u64(revision);
-  const bytes = new Uint8Array(20),
+  const bytes = new Uint8Array(snapshotPrefix),
     dv = view(bytes);
   dv.setUint32(0, 0x31535343, true);
   dv.setBigUint64(4, stream, true);
@@ -1039,17 +1074,15 @@ class PreparedRecords implements PreparedBatch {
     if (start < stop) dense(start, stop);
   }
 
-  #write(
+  #length(
     order: Uint32Array | undefined,
     start: number,
     stop: number,
-    prefix?: Uint8Array,
+    h: number,
   ) {
     uint(start, order?.length ?? this.length);
     uint(stop, order?.length ?? this.length, start);
-    const offsets = this.#offsets,
-      src = this.#bytes,
-      h = prefix?.length ?? 0;
+    const offsets = this.#offsets;
     let n = 0;
     const edits = this.#edits?.rows;
     if (order) {
@@ -1070,7 +1103,23 @@ class PreparedRecords implements PreparedBatch {
     }
     const total = h + offsets[0] + n;
     check(total <= maxBytes, "byte limit");
-    const out = new Uint8Array(total);
+    return total;
+  }
+
+  #write(
+    order: Uint32Array | undefined,
+    start: number,
+    stop: number,
+    prefix?: Uint8Array,
+    target?: Uint8Array,
+  ) {
+    const offsets = this.#offsets,
+      src = this.#bytes,
+      edits = this.#edits?.rows,
+      h = prefix?.length ?? 0;
+    const total = this.#length(order, start, stop, h);
+    const n = total - h - offsets[0];
+    const out = target ? outputPrefix(target, total) : new Uint8Array(total);
     if (prefix) out.set(prefix);
     out.set(src.subarray(0, offsets[0]), h);
     const dv = view(out);
@@ -1129,6 +1178,26 @@ class PreparedRecords implements PreparedBatch {
         : orderOf(this.#schema, positions, this.length);
     return Object.freeze({
       length: order?.length ?? this.length,
+      frameByteLength: (start: number, stop: number) =>
+        this.#length(order, start, stop, 0),
+      snapshotByteLength: (start: number, stop: number) =>
+        this.#length(order, start, stop, snapshotPrefix),
+      frameInto: (target: Uint8Array, start: number, stop: number) =>
+        this.#write(order, start, stop, undefined, destination(target)),
+      snapshotInto: (
+        target: Uint8Array,
+        stream: bigint,
+        revision: bigint,
+        start: number,
+        stop: number,
+      ) =>
+        this.#write(
+          order,
+          start,
+          stop,
+          snapshotHeader(stream, revision),
+          destination(target),
+        ),
       frame: (start: number, stop: number) => this.#write(order, start, stop),
       snapshot: (
         stream: bigint,

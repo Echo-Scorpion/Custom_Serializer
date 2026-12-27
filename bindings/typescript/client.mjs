@@ -336,6 +336,86 @@ console.log(
   );
 }
 
+// Returning a caller-owned view never grants access to prepared storage.
+{
+  const rows = Array.from({ length: 210 }, (_, i) => records[i % 3]);
+  const prepared = codec
+    .prepare(rows)
+    .replaced([5], codec.prepare([records[0]]));
+  rows[5] = records[0];
+  for (const order of [undefined, [0, 5, 209, 1, 100, 2, 5, 6, 7, 5, 5]]) {
+    const pages = prepared.pages(order);
+    const items = order ? order.map((i) => rows[i]) : rows;
+    for (const [lo, hi] of [
+      [0, 0],
+      [0, items.length],
+      [1, 4],
+      [3, 9],
+      [5, 6],
+    ]) {
+      const frame = codec.encode(items.slice(lo, hi));
+      const packet = codec.snapshot(22n, 44n, items.slice(lo, hi));
+      assert.equal(pages.frameByteLength(lo, hi), frame.length);
+      assert.equal(pages.snapshotByteLength(lo, hi), packet.length);
+      for (const [expected, write] of [
+        [frame, (dst) => pages.frameInto(dst, lo, hi)],
+        [packet, (dst) => pages.snapshotInto(dst, 22n, 44n, lo, hi)],
+      ]) {
+        const n = expected.length;
+        const offset = Buffer.alloc(n + 17, 0xcd);
+        const exact = offset.subarray(4, n + 4);
+        class Custom extends Uint8Array {
+          get byteLength() {
+            return 2 * n;
+          }
+          get byteOffset() {
+            return 0;
+          }
+        }
+        const tooSmall = new Custom(offset.buffer, 4, n - 1);
+        assert.throws(() => write(tooSmall));
+        assert.deepEqual(offset, Buffer.alloc(n + 17, 0xcd));
+        const inBounds = new Custom(offset.buffer, 4, n);
+        assert.equal(write(inBounds).byteOffset, 4);
+        assert.deepEqual(offset.subarray(0, 4), Buffer.alloc(4, 0xcd));
+        offset.fill(0xcd);
+        const guard = offset.slice();
+        for (const bad of [
+          undefined,
+          null,
+          [],
+          new Int8Array(n),
+          new DataView(new ArrayBuffer(n)),
+          exact.subarray(1),
+        ]) {
+          assert.throws(() => write(bad));
+          assert.deepEqual(offset, Buffer.alloc(n + 17, 0xcd));
+        }
+        // Keep the caller's subclass from intercepting internal row segments.
+        exact.set = () => {
+          throw Error("retained bytes escaped");
+        };
+        const written = write(exact);
+        assert.equal(written.buffer, offset.buffer);
+        assert.equal(written.byteOffset, exact.byteOffset);
+        assert.deepEqual(written, expected);
+        written.fill(122);
+        assert.deepEqual(guard.subarray(4, n + 4), Buffer.alloc(n, 122));
+        assert.deepEqual(write(offset.subarray(4)), expected);
+        assert.deepEqual(offset.subarray(0, 4), Buffer.alloc(4, 0xcd));
+        assert.deepEqual(offset.subarray(n + 4), Buffer.alloc(13, 0xcd));
+        assert.deepEqual(write(new Uint8Array(n)), expected);
+      }
+    }
+    const before = new Uint8Array(400).fill(55);
+    assert.throws(() => pages.frameInto(before, 1, pages.length + 1));
+    assert.throws(() => pages.snapshotInto(before, 0n, -1n, 0, 2));
+    assert.throws(() => pages.snapshotInto(before, 2n ** 64n, 1n, 0, 1));
+    assert.deepEqual(before, new Uint8Array(400).fill(55));
+    assert.deepEqual(pages.frame(0, pages.length), codec.encode(items));
+  }
+}
+
 // A generated row constructor only receives checked cells. Replacing it with
 // stale code that reads too many or too few cells must fail at the row boundary.
 let built = 0;

@@ -87,6 +87,19 @@ Small TypeScript replacements can share the original dense frame and offsets. Th
 
 Use `batch.allocatedBytes` to count the retained frame, row offsets and edited row buffers. This includes any shared allocation in full, even if several batches use it. It excludes JavaScript objects, map entries and separate page orders. Old values in shared storage can remain resident. Drop all batches and page handles when their authorization ends.
 
+For repeated writes into storage you own, ask a page handle for the exact size or use an existing sufficiently large buffer.
+
+```ts
+const storage = new Uint8Array(selected.snapshotByteLength(0, 2));
+const message = selected.snapshotInto(storage, 885n, 7n, 0, 2);
+console.assert(codec.open(885n, message).rows.length === 2);
+// Only reuse the buffer when the previous consumer is finished.
+const frame = selected.frameInto(storage, 0, 1);
+console.assert(frame.length === selected.frameByteLength(0, 1));
+```
+
+`frameInto` and `snapshotInto` return a plain `Uint8Array` view over the written prefix. Only that prefix belongs to the message. A larger destination keeps any previous trailing data. Send the returned view and keep the destination exclusive until delivery completes. Invalid ranges, invalid snapshot identifiers, byte limits and short destinations fail before writing. Use `frame` and `snapshot` for independently owned messages.
+
 When an authorized page often arrives again in full, keep one TypeScript receiver for that stream.
 
 ```ts
