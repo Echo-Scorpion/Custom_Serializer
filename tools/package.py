@@ -32,6 +32,7 @@ COMPARISONS = (
     ("docs/measurements/sweep-primary", "docs/measurements/sweep-repeat"),
     ("docs/measurements/single-primary", "docs/measurements/single-repeat"),
     ("docs/measurements/index-primary", "docs/measurements/index-repeat"),
+    ("docs/measurements/pages-primary", "docs/measurements/pages-repeat"),
 )
 STUDIES = tuple(study for pair in COMPARISONS for study in pair)
 PILOT_COMPARISONS = (

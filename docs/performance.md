@@ -2,6 +2,35 @@
 
 The target is at least 10× for each operation against a named baseline. Track each size and ownership model separately. Faster serialization alone cannot establish the time to query, transfer and display a page.
 
+## Prepared selections and replacements in 0.3
+
+Prepare a batch when several requests can reuse it. In two separate studies a shuffled 200-row General selection took **2.55 / 2.70 µs**. It was 43.14 / 43.07× as fast as writing fresh JSON. Against an equally prepared JSON producer it ran at **0.98 / 0.96×**. Reuse accounts for most of the first comparison. A caller serving one small page still has to pay the initial capture cost.
+
+Each pair below shows primary / repeat on Windows x64, Rust 1.93.0, release profile, commit [0d88aa1](https://github.com/Echo-Scorpion/Custom_Serializer/commit/0d88aa10b7b1cae4ec24d76efe93a7e2ffab104e). Time includes the checked selection into an existing buffer or the construction of an immutable replacement, including encoding its patch. The three ratio columns are paired medians. Larger than one favors this library. The last column measures the gain over encoding the same values from scratch in the same format.
+
+| Codec | 200 rows | Median µs | p95 µs | vs prepared JSON | vs prepared Postcard | vs fresh |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| General | Sorted | 1.20 / 1.20 | 1.50 / 1.50 | 1.29 / 1.33 | 0.57 / 0.55 | 9.50 / 8.64 |
+| General | Shuffled | 2.55 / 2.70 | 3.25 / 3.30 | 0.98 / 0.96 | 0.77 / 0.75 | 3.91 / 3.90 |
+| General | Repeats | 2.75 / 2.75 | 3.30 / 3.30 | 0.98 / 0.96 | 0.77 / 0.78 | 3.81 / 3.91 |
+| General | Replace 2 | 2.60 / 2.45 | 14.40 / 13.40 | 10.25 / 9.87 | 0.83 / 0.79 | 5.38 / 6.03 |
+| General | Replace 20 | 3.80 / 3.90 | 15.50 / 15.90 | 8.29 / 7.88 | 1.17 / 1.13 | 3.58 / 3.87 |
+| General | Replace 200 | 22.00 / 21.25 | 45.70 / 44.80 | 7.50 / 7.48 | 1.53 / 1.55 | 0.60 / 0.57 |
+| Compact | Sorted | 1.05 / 1.00 | 1.35 / 1.30 | 1.48 / 1.50 | 0.62 / 0.62 | 11.47 / 10.25 |
+| Compact | Shuffled | 2.50 / 2.55 | 3.20 / 3.25 | 1.02 / 1.02 | 0.79 / 0.79 | 3.85 / 4.00 |
+| Compact | Repeats | 2.60 / 2.65 | 3.30 / 3.20 | 1.00 / 1.02 | 0.79 / 0.80 | 4.26 / 4.18 |
+| Compact | Replace 2 | 1.85 / 1.65 | 3.10 / 2.70 | 12.66 / 13.73 | 1.02 / 1.09 | 8.82 / 10.36 |
+| Compact | Replace 20 | 3.45 / 3.05 | 5.80 / 5.55 | 9.01 / 9.10 | 1.28 / 1.29 | 4.21 / 5.03 |
+| Compact | Replace 200 | 22.70 / 22.60 | 39.00 / 39.50 | 7.39 / 7.64 | 1.49 / 1.49 | 0.72 / 0.70 |
+
+**10× coverage.** Across General and Compact, 13 of 24 fresh writes, 1 of 8 captures, 0 of 24 prepared selections, 8 of 20 complete rebuilds and 1 of 20 immutable replacements reached the target in both studies against the corresponding JSON operation. The qualifying replacement was Compact with two changes among 200 rows. No case reached 10× over the corresponding Postcard operation in both studies. Against *fresh* JSON, 18 of 24 prepared selections and 12 of 20 replacements reached 10× twice. The one-record rows repeat the same trivial order in three timing groups. They carry a full schema header, so using a batch to serve a lone record is costly.
+
+For the 200-row sorted and shuffled frames, General wrote 21,363 bytes, Compact 15,979, Postcard 15,777 and JSON 49,681. Each binary capture also holds 800 bytes of offsets in memory. An immutable replacement leaves the old batch available and allocates a complete new batch. Rebuild directly when every row changed. A known sparse wire delta is a separate operation that requires a matching receiver checkpoint.
+
+The [benchmark](../benchmarks/src/pages.rs) uses the same projected 15-field records for all writers. Each prepared control stores contiguous row bytes with four-byte offsets and coalesces contiguous runs. The Postcard control uses the vector length prefix and JSON adds array delimiters. These synthetic controls receive valid indices. Production writers also check positions and resource limits. All four outputs must match their ordinary writer exactly before timing. Setup, preselected fresh writes, prepared copies, rebuilds and replacements run separately. There is no query, network or rendering in this table.
+
+Each [primary](measurements/pages-primary/summary.csv) and [repeat](measurements/pages-repeat/summary.csv) study ran ten fresh processes. Within each operation the order rotates and reverses, with six warmups and 101 measured samples per process (51 at 4,096 rows). A one-record sample averages 96 calls. Other samples cover a single call. The table reports the median of process medians and of nearest-rank process p95s. Interference from other laptop work is visible in replacement tails. See [verification](verification.md#prepared-pages) to reproduce the runs and check the raw archives.
+
 ## Repeated Rust lookups in 0.2
 
 In 20 fresh processes on the development laptop, an indexed General lookup in a 200-row frame took about **76–78 ns** per record, compared with **777–811 ns** for similarly indexed JSON. A fully decoded vector returned a borrowed copy in **15–16 ns**. Choose a vector when that extra memory is worthwhile. The new index stores 800 bytes of offsets for this frame, compared with 27,200 bytes of borrowed records in the vector. Both keep the source frame alive. These are logical storage sizes on this 64-bit build, excluding container headers and allocator capacity.
