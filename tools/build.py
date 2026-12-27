@@ -112,6 +112,7 @@ def main():
         source,
         *(["--allow-dirty"] if opt.allow_dirty else []),
         *(["--tag", opt.tag] if opt.tag else []),
+        *(["--reproduce-native", clients] if opt.tag and opt.native else []),
     )
     tool("package", "--verify", "--output", source)
     candidate.assemble(source, clients, demo, output / "candidate", opt.native)

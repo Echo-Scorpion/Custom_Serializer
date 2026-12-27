@@ -89,7 +89,15 @@ The command tests the full and incremental pilot and the [grouped range reader](
 
 The output has `clients/`, `source/`, `smoke/`, `batch-smoke/`, `inventory.html` and `candidate/`. The candidate directory holds one platform-specific or portable ZIP and an outer SHA256SUMS. Compare that digest against the file from a trusted release location. Then check the embedded inventory and hashes from a trusted checkout with `python tools/candidate.py --verify PATH_TO_ZIP`. The source and client directories retain separate checksum lists. Do not reuse an existing output directory.
 
-For a byte-for-byte check use the same OS, ABI, Rust toolchain, Python packaging tools and npm version. Both build scripts stage explicit file lists. Native builds remap local source paths and normalize the paths in the software bill of materials. The native extension is platform-specific. Keep its wheel with the matching client version.
+For a byte-for-byte check use the same OS, ABI, compiler, linker, Rust toolchain, Python packaging tools and npm version. The native extension is platform-specific. Keep its wheel with the matching client version.
+
+Add `--tag v0.2.0` to the command above to check the version and run the release gates locally. This flag creates no Git tag. With `--native` the build compiles the extension a second time from the extracted source ZIP with a fresh Cargo target directory. A single byte of difference in the wheel fails the release. To check an existing set of clients independently, use a new output folder for the source archives.
+
+```sh
+python tools/package.py --offline --output target/rebuilt-source --reproduce-native target/local-release/clients
+```
+
+Cargo can include the location of a path dependency outside its workspace in the crate's build identity. The native wheel builder stages the Rust library under the extension's temporary workspace and preserves both manifests' dependency choices and the extension's lockfile. It also remaps source paths, normalizes the software bill of materials and fixes archive timestamps. To run several comparisons without recompiling, pass the same verified client folder to `tools/pilot.py --packages`.
 
 ## Source-only delivery
 

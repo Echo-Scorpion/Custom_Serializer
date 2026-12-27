@@ -249,6 +249,38 @@ class BatchingEvidence(unittest.TestCase):
 
 
 class ClientDistribution(unittest.TestCase):
+    def test_native_build_uses_a_workspace_relative_core_with_the_same_inputs(self):
+        root = client_packages.ROOT
+        with tempfile.TemporaryDirectory() as work:
+            stage = Path(work).resolve() / "native"
+            client_packages.stage_native(root, stage)
+            upstream = root / "bindings/native"
+            package = tomllib.loads((upstream / "Cargo.toml").read_text("utf8"))
+            staged = tomllib.loads((stage / "Cargo.toml").read_text("utf8"))
+            core = (
+                stage / staged["dependencies"]["custom-serializer"]["path"]
+            ).resolve()
+            self.assertTrue(core.is_relative_to(stage))
+            self.assertEqual(staged["workspace"].pop("exclude"), [core.name])
+            staged["dependencies"]["custom-serializer"]["path"] = "../.."
+            self.assertEqual(staged, package)
+            for name in ("Cargo.lock", "src/lib.rs", "pyproject.toml"):
+                self.assertEqual(
+                    (stage / name).read_text("utf8"),
+                    (upstream / name).read_text("utf8"),
+                )
+            expected = {"Cargo.toml"} | {
+                f.relative_to(root).as_posix() for f in (root / "src").rglob("*.rs")
+            }
+            actual = {
+                f.relative_to(core).as_posix() for f in core.rglob("*") if f.is_file()
+            }
+            self.assertEqual(actual, expected)
+            for name in actual:
+                self.assertEqual(
+                    (core / name).read_text("utf8"), (root / name).read_text("utf8")
+                )
+
     def test_wheel_inventory_keeps_dependency_links_without_local_paths(self):
         root = "path+file:///work/Private%20Project/bindings/native#custom-serializer-native@0.2.0"
         core = "path+file:///work/Private%20Project#custom-serializer@0.2.0"

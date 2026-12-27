@@ -43,6 +43,8 @@ The offline browser test exercises the layout switch, filters, page navigation, 
 
 ## Releasing
 
+The native release gate builds an extension from the checkout and again from the unpacked source archive. The second build uses a fresh target directory and the same pinned tools. The check covers the entire wheel, including the platform library, dependency inventory, entry metadata and checksums. It catches changes to Cargo's identity for a path dependency when the checkout moves. The standard tooling tests also check that the staged dependency stays inside its workspace with the same source files, locked versions and features.
+
 The standard benchmark, change-budget sweep, single-record study, index study, inventory pilot and [batching study](batching.md) each have a pair of sample archives. The summary verifier checks case coverage, sample counts, identical message sizes for direct and vector reads, consistent sizes across equivalent delta strategies and the full-page fallback above the cutoff. All six comparisons run against the files unpacked from the release candidate. Each comparison rejects identical process samples even if a copy has different gzip metadata, line endings, case order or run numbers. The check can detect reused samples. It cannot prove how measurements were collected.
 
 The timing tool keeps integer nanoseconds for each batch of calls. It compares the median and p95 as exact ratios before rounding for display. A regression test covers a 96-call sample where dividing the two durations by 96 before calculating the ratio would incorrectly classify an exact 10× as a miss.

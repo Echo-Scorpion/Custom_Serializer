@@ -15,6 +15,11 @@ import tomllib
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from . import client_packages
+else:
+    import client_packages
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))["workspace"][
@@ -229,7 +234,7 @@ def checksums(dest):
     )
 
 
-def build(temp, offline, dirty):
+def build(temp, offline, dirty, native_clients=None):
     stage = temp / "release"
     stage.mkdir()
     archive = stage / ("custom-serializer-" + VERSION + "-source.zip")
@@ -237,6 +242,8 @@ def build(temp, offline, dirty):
     with zipfile.ZipFile(archive) as z:
         z.extractall(temp / "source")
     source = temp / "source" / ("custom-serializer-" + VERSION)
+    if native_clients is not None:
+        client_packages.verify_rebuild(source, native_clients, offline)
     env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET / "packaging")}
     env.setdefault("CARGO_BUILD_JOBS", "1")
 
@@ -335,8 +342,16 @@ def main():
     )
     p.add_argument("--output", type=Path, default=ROOT / "dist" / VERSION)
     p.add_argument("--verify", action="store_true")
+    p.add_argument(
+        "--reproduce-native",
+        type=Path,
+        metavar="CLIENTS",
+        help="Check the native wheel in CLIENTS against a fresh source ZIP build",
+    )
     p.add_argument("--tag", help="If supplied must match the workspace version")
     args = p.parse_args()
+    if args.reproduce_native and args.verify:
+        p.error("--reproduce-native requires a new source build")
     if args.tag and args.tag != "v" + VERSION:
         p.error("tag and version do not match")
     if args.tag and args.allow_dirty:
@@ -353,7 +368,7 @@ def main():
         require_clean_source()
     TARGET.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="custom-serializer-") as temp:
-        stage = build(Path(temp), args.offline, args.allow_dirty)
+        stage = build(Path(temp), args.offline, args.allow_dirty, args.reproduce_native)
         shutil.copytree(stage, dest)
     print(dest, flush=True)
 

@@ -146,20 +146,51 @@ def build_portable(work, stage, env):
     )
 
 
-def build_extension(work, stage, env, offline):
+def stage_native(root, dest):
+    """Keep the core's Cargo identity independent of the checkout directory."""
+    copy_inputs(
+        root / "bindings/native",
+        dest,
+        ["Cargo.toml", "Cargo.lock", "pyproject.toml", "src/lib.rs"],
+    )
+    sources = [p.relative_to(root) for p in (root / "src").rglob("*.rs")]
+    copy_inputs(root, dest / "core", ["Cargo.toml", *sources])
+
+    # Cargo hashes paths outside the workspace even with --remap-path-prefix.
+    # Keep the dependency under this workspace, but retain its own manifest
+    # and the extension's small lockfile by excluding it from membership.
+    manifest = dest / "Cargo.toml"
+    original = manifest.read_text(encoding="utf8")
+    expected = tomllib.loads(original)
+    dep = expected["dependencies"]["custom-serializer"]
+    if dep["path"] != "../.." or "exclude" in expected["workspace"]:
+        raise ValueError("unexpected native workspace configuration")
+    dep["path"] = "core"
+    expected["workspace"]["exclude"] = ["core"]
+    staged = original.replace('path = "../.."', 'path = "core"', 1).replace(
+        "[workspace]", '[workspace]\nexclude = ["core"]', 1
+    )
+    if tomllib.loads(staged) != expected:
+        raise ValueError("could not relocate the native workspace")
+    manifest.write_bytes(staged.encode("utf8"))
+
+
+def build_extension(work, stage, env, offline, root=ROOT):
     # WheelFile verifies Maturin's records and writes the new inventory digest.
     from wheel.wheelfile import WheelFile
 
+    native = work.resolve() / "native"
+    stage_native(root, native)
     rustup = Path(env.get("RUSTUP_HOME", Path.home() / ".rustup"))
     cargo = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
     flags = [
-        f"--remap-path-prefix={ROOT}=/workspace/custom-serializer",
+        f"--remap-path-prefix={native}=/workspace/custom-serializer",
         f"--remap-path-prefix={cargo}=/cargo",
         f"--remap-path-prefix={rustup}=/rustup",
     ]
     if sys.platform == "win32":
         flags += ["-C", "link-arg=/Brepro", "-C", "link-arg=/PDBALTPATH:%_PDB%"]
-    target = env.get("CUSTOM_SERIALIZER_NATIVE_TARGET", ROOT / "target/native-remap")
+    target = env.get("CUSTOM_SERIALIZER_NATIVE_TARGET", root / "target/native-remap")
     build_env = dict(
         env,
         CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
@@ -175,14 +206,14 @@ def build_extension(work, stage, env, offline):
             "--locked",
             "--release",
             "--manifest-path",
-            "bindings/native/Cargo.toml",
+            "Cargo.toml",
             "--interpreter",
             sys.executable,
             "--out",
             work,
             *(["--offline"] if offline else []),
         ],
-        cwd=ROOT,
+        cwd=native,
         env=build_env,
         check=True,
     )
@@ -201,6 +232,29 @@ def build_extension(work, stage, env, offline):
             if name.endswith(".cyclonedx.json"):
                 data = portable_inventory(data)
             writer.writestr(name, data)
+    return stage / original.name
+
+
+def build_environment():
+    # WheelFile reads the current process environment when it writes timestamps.
+    os.environ["SOURCE_DATE_EPOCH"] = "1704067200"
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    env.setdefault("CARGO_BUILD_JOBS", "1")
+    return env
+
+
+def verify_rebuild(source, clients, offline):
+    """Build from an unpacked source ZIP without sharing the previous target."""
+    with tempfile.TemporaryDirectory(prefix="serializer-rebuild-") as tmp:
+        work = Path(tmp).resolve()
+        stage = work / "wheels"
+        stage.mkdir()
+        env = build_environment()
+        env["CUSTOM_SERIALIZER_NATIVE_TARGET"] = str(work / "target")
+        rebuilt = build_extension(work, stage, env, offline, source.resolve())
+        if rebuilt.read_bytes() != (clients / rebuilt.name).read_bytes():
+            raise ValueError("native wheel differs when rebuilt from the source ZIP")
+        print(f"Reproduced {rebuilt.name} byte for byte from the source ZIP")
 
 
 def check_content(name, raw):
@@ -349,9 +403,7 @@ def main():
         return
     if dest.exists():
         p.error("choose a new destination for this build")
-    os.environ["SOURCE_DATE_EPOCH"] = "1704067200"
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    env.setdefault("CARGO_BUILD_JOBS", "1")
+    env = build_environment()
     with tempfile.TemporaryDirectory(prefix="serializer-clients-") as tmp:
         work = Path(tmp)
         stage = work / "stage"
