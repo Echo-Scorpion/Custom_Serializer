@@ -119,40 +119,58 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8, const N: usize>(
     finish(writer, start, N)
 }
 
-pub(crate) fn prepare<'a, R: Record<'a>, const L: u8>(
-    rows: &[R],
+pub(crate) fn prepare<
+    'a,
+    R: Record<'a>,
+    T: core::borrow::Borrow<R>,
+    E: From<Error>,
+    const L: u8,
+>(
+    rows: impl ExactSizeIterator<Item = core::result::Result<T, E>>,
     limits: Limits,
-) -> Result<crate::PreparedBatch> {
-    limits.storage::<u32>(rows.len())?;
+) -> core::result::Result<crate::PreparedBatch, E> {
+    let count = rows.len();
+    limits.storage::<u32>(count)?;
     let mut out = Vec::new();
-    let mut writer = begin::<R, L, 0>(rows.len(), &mut out, limits, &[])?;
+    let mut writer = begin::<R, L, 0>(count, &mut out, limits, &[])?;
     let start = writer.cursor;
     let mut ends = Vec::new();
-    ends.try_reserve_exact(rows.len())?;
-    for row in rows {
-        row.visit(&mut writer)?;
-        ends.push(u32::try_from(writer.cursor - start).map_err(|_| Error::Capacity)?);
-    }
+    ends.try_reserve_exact(count).map_err(Error::from)?;
+    visit_rows::<R, _, _, L>(rows, count, &mut writer, |cursor| {
+        ends.push(u32::try_from(cursor - start).map_err(|_| Error::Capacity)?);
+        Ok(())
+    })?;
     finish(writer, start, 0)?;
     Ok(crate::PreparedBatch::new(out, start, ends, limits))
 }
 
 pub(crate) fn encode_iter<'a, R: Record<'a>, E: From<Error>, const L: u8>(
-    mut rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
+    rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
     out: &mut Vec<u8>,
     limits: Limits,
 ) -> core::result::Result<(), E> {
     let count = rows.len();
     let mut writer = begin::<R, L, 0>(count, out, limits, &[])?;
     let start = writer.cursor;
+    visit_rows::<R, _, _, L>(rows, count, &mut writer, |_| Ok(()))?;
+    finish(writer, start, 0).map_err(E::from)
+}
+
+fn visit_rows<'a, R: Record<'a>, T: core::borrow::Borrow<R>, E: From<Error>, const L: u8>(
+    mut rows: impl Iterator<Item = core::result::Result<T, E>>,
+    count: usize,
+    writer: &mut RowWriter<'_, L>,
+    mut after: impl FnMut(usize) -> Result<()>,
+) -> core::result::Result<(), E> {
     for _ in 0..count {
         let row = rows.next().ok_or(Error::Invalid("iterator length"))??;
-        row.visit(&mut writer)?;
+        row.borrow().visit(writer)?;
+        after(writer.cursor)?;
     }
     if rows.next().transpose()?.is_some() {
         return Err(Error::Invalid("iterator length").into());
     }
-    finish(writer, start, 0).map_err(E::from)
+    Ok(())
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]

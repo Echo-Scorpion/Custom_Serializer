@@ -88,6 +88,95 @@ fn a_bad_size_hint_never_returns_a_partial_frame() {
             Err(Error::Invalid("iterator length"))
         );
         assert!(out.is_empty());
+        assert!(matches!(
+            General::prepare_iter(Miscount { actual, declared }),
+            Err(Error::Invalid("iterator length"))
+        ));
+    }
+}
+
+#[test]
+fn capture_a_fallible_projection_without_a_row_vector() {
+    use std::cell::Cell;
+    #[derive(Debug, PartialEq)]
+    enum Fault {
+        InvalidKey(usize),
+        Wire(Error),
+    }
+    impl From<Error> for Fault {
+        fn from(e: Error) -> Self {
+            Self::Wire(e)
+        }
+    }
+    let calls = Cell::new(0);
+    let values = [("A", 2), ("Ø", 3), ("", 4)];
+    let make = || {
+        values.iter().map(|&(key, quantity)| {
+            calls.set(calls.get() + 1);
+            Row { key, quantity }
+        })
+    };
+    macro_rules! check {
+        ($codec:ident) => {{
+            calls.set(0);
+            let captured = $codec::prepare_iter(make()).unwrap();
+            assert_eq!(calls.get(), 3);
+            assert!(captured.allocated_bytes() >= captured.as_bytes().len() + 4 * captured.len());
+            assert_eq!(captured.as_bytes(), $codec::encode_iter(make()).unwrap());
+            let mut out = Vec::new();
+            captured.copy_selected_into(&[2, 0, 2], &mut out).unwrap();
+            assert_eq!(
+                out,
+                $codec::encode_iter(
+                    [2, 0, 2]
+                        .map(|i| Row {
+                            key: values[i].0,
+                            quantity: values[i].1
+                        })
+                        .into_iter()
+                )
+                .unwrap()
+            );
+            assert!($codec::prepare_iter(make().take(0)).unwrap().is_empty());
+            let projected = make().map(Ok::<_, Fault>);
+            let batch = $codec::try_prepare_iter(projected).unwrap();
+            assert_eq!(batch.as_bytes(), captured.as_bytes());
+
+            calls.set(0);
+            let mut limits = Limits {
+                max_row_storage: 11,
+                ..Limits::portable()
+            };
+            assert!(matches!(
+                $codec::prepare_iter_with_limits(make(), limits),
+                Err(Error::Limit("row storage"))
+            ));
+            assert_eq!(calls.get(), 0);
+            limits.max_row_storage = 12;
+            let incomplete = make().enumerate().map(|(i, r)| {
+                if i == 1 {
+                    Err(Fault::InvalidKey(i))
+                } else {
+                    Ok(r)
+                }
+            });
+            assert!(matches!(
+                $codec::try_prepare_iter_with_limits(incomplete, limits),
+                Err(Fault::InvalidKey(1))
+            ));
+            assert_eq!(calls.get(), 2);
+            limits.max_frame_bytes = captured.as_bytes().len() - 1;
+            assert!(matches!(
+                $codec::try_prepare_iter_with_limits(make().map(Ok::<_, Fault>), limits),
+                Err(Fault::Wire(Error::Limit("frame bytes")))
+            ));
+        }};
+    }
+    check!(General);
+    #[cfg(feature = "compact")]
+    {
+        use custom_serializer::Compact;
+        check!(Compact);
     }
 }
 

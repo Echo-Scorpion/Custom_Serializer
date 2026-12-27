@@ -195,9 +195,31 @@ assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }
 # Ok::<(), custom_serializer::Error>(())
 ```
 
-`General::prepare` and `Compact::prepare` encode every input once. The returned [`PreparedBatch`] owns the entire frame plus four bytes per row for offsets, excluding spare allocation capacity. The frame must fit the byte and dimension limits. Offsets count against the row storage limit. Preparation costs at least one full encode and makes sense when multiple requests reuse the same source. Use `Template::try_prepare` with the `bindings` feature for dynamic General inputs.
+`General::prepare` and `Compact::prepare` encode every input once. The returned [`PreparedBatch`] owns the entire frame plus four bytes per row for offsets. Use `batch.allocated_bytes()` to include spare capacity in both buffers. Budget separately for the batch value, allocator overhead and any external selections. The frame must fit the byte and dimension limits. Offsets count against the row storage limit. Preparation costs at least one full encode and makes sense when multiple requests reuse the same source. Use `Template::try_prepare` with the `bindings` feature for dynamic General inputs.
 
 For an incoming General frame and a trusted dynamic template, `template.prepare_frame(bytes, limits)` checks the descriptors, dimensions, payload length and every cell before returning a [`PreparedBatch`]. It copies the frame once and retains four bytes per row. This avoids building application records for a relay. For borrowed typed inputs use `General::index`. Check the surrounding stream and authorization separately. The frame method only accepts a bare General frame.
+
+To capture a projection in one pass, feed `General::prepare_iter` or `Compact::prepare_iter` an exact-size iterator. This keeps one projected record live at a time. `try_prepare_iter` propagates the first projection error and discards the unfinished batch. Both variants have a `_with_limits` form and reject an iterator that ends early or yields extra records. The offset budget covers the index. Budget the source and any application-owned allocations in the iterator separately.
+
+```rust
+use custom_serializer::{General, Limits, Record};
+#[derive(Record)]
+#[record(id = 40, version = 1)]
+struct Entry<'a> {
+    #[field(id = 1, max_len = 16)]
+    code: &'a str,
+    #[field(id = 2)]
+    count: u32,
+}
+let source = [("A2", 10), ("A9", 5)];
+let rows = source.iter().map(|&(code, count)| Entry { code, count });
+let batch = General::prepare_iter_with_limits(rows, Limits::portable())?;
+let selected = batch.select_range(1..2)?;
+let mut frame = vec![0; selected.byte_len()];
+selected.write_exact(&mut frame)?;
+assert_eq!(General::decode::<Entry>(&frame)?[0].code, "A9");
+# Ok::<(), custom_serializer::Error>(())
+```
 
 Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Check authorization on each request and change streams whenever order, membership or authority changes.
 

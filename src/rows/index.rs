@@ -30,7 +30,39 @@ macro_rules! indexed {
                 rows: &[R],
                 limits: Limits,
             ) -> Result<PreparedBatch> {
-                wire::prepare::<R, { $layout }>(rows, limits)
+                wire::prepare::<R, _, _, { $layout }>(rows.iter().map(Ok), limits)
+            }
+
+            /// Capture an exact-size projection without a temporary row vector.
+            pub fn prepare_iter<'a, R: Record<'a>>(
+                rows: impl ExactSizeIterator<Item = R>,
+            ) -> Result<PreparedBatch> {
+                Self::prepare_iter_with_limits(rows, Limits::default())
+            }
+
+            /// Capture projected records and charge four bytes per row for offsets.
+            pub fn prepare_iter_with_limits<'a, R: Record<'a>>(
+                rows: impl ExactSizeIterator<Item = R>,
+                limits: Limits,
+            ) -> Result<PreparedBatch> {
+                Self::try_prepare_iter_with_limits(rows.map(Ok), limits)
+            }
+
+            /// Keep domain errors from a fallible projection. No partial batch
+            /// escapes on failure or an incorrect iterator length.
+            pub fn try_prepare_iter<'a, R: Record<'a>, E: From<Error>>(
+                rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
+            ) -> core::result::Result<PreparedBatch, E> {
+                Self::try_prepare_iter_with_limits(rows, Limits::default())
+            }
+
+            /// Apply the same frame, dimension, value and offset limits as
+            /// [`Self::prepare_with_limits`]. Stop at the first failed record.
+            pub fn try_prepare_iter_with_limits<'a, R: Record<'a>, E: From<Error>>(
+                rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
+                limits: Limits,
+            ) -> core::result::Result<PreparedBatch, E> {
+                wire::prepare::<R, _, _, { $layout }>(rows, limits)
             }
 
             /// Validate every row and retain a bounded table of offsets.
@@ -206,6 +238,14 @@ impl PreparedBatch {
     /// The ordinary, complete frame. It contains *every* input record.
     pub fn as_bytes(&self) -> &[u8] {
         &self.frame
+    }
+
+    /// Heap capacity of the frame and offset buffers, including unused space.
+    /// Excludes this value itself, allocator overhead and external indices.
+    pub fn allocated_bytes(&self) -> usize {
+        self.frame
+            .capacity()
+            .saturating_add(self.ends.capacity() * std::mem::size_of::<u32>())
     }
 
     /// Create a new batch by replacing whole records at strictly increasing
