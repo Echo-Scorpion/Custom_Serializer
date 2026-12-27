@@ -143,21 +143,110 @@ impl Template {
         count: usize,
         out: &mut Vec<u8>,
         limits: Limits,
-        mut visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<(), E>,
+        visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        self.packet(count, out, limits, |_| Ok(()), visit, |_, _, ()| Ok(()))
+    }
+
+    /// Write a complete General snapshot in one pass over the source.
+    /// The checkpoint declares the number of rows to visit.
+    #[cfg(feature = "delta")]
+    pub fn try_encode_snapshot_into<E: From<Error>>(
+        &self,
+        page: crate::Checkpoint,
+        out: &mut Vec<u8>,
+        limits: Limits,
+        visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        self.packet(
+            page.count,
+            out,
+            limits,
+            |out| {
+                limits.frame(20)?;
+                out.try_reserve(20)?;
+                out.extend_from_slice(&page.snapshot_header());
+                Ok(())
+            },
+            visit,
+            |_, _, ()| Ok(()),
+        )
+    }
+
+    /// Write one sparse replacement per visit. The callback writes every
+    /// field and returns the original row position in strictly increasing
+    /// order. Errors discard the entire message, including the header.
+    #[cfg(feature = "delta")]
+    pub fn try_encode_changes_into<E: From<Error>>(
+        &self,
+        base: crate::Checkpoint,
+        revision: u64,
+        changed: usize,
+        out: &mut Vec<u8>,
+        limits: Limits,
+        visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<usize, E>,
+    ) -> std::result::Result<(), E> {
+        use crate::delta::PREFIX;
+        let mut minimum = 0;
+        self.packet(
+            changed,
+            out,
+            limits,
+            |out| {
+                limits.check(base.count, self.fields.len())?;
+                let header = base.delta_header(revision, changed)?;
+                let size = changed
+                    .checked_mul(4)
+                    .and_then(|n| n.checked_add(PREFIX))
+                    .ok_or(Error::Capacity)?;
+                limits.frame(size)?;
+                out.try_reserve(size)?;
+                out.extend_from_slice(&header);
+                out.resize(size, 0);
+                Ok(())
+            },
+            visit,
+            |out, i, position| {
+                if position < minimum || position >= base.count {
+                    return Err(Error::Invalid("delta index"));
+                }
+                minimum = position + 1;
+                let at = PREFIX + i * 4;
+                out[at..at + 4].copy_from_slice(&len32(position)?);
+                Ok(())
+            },
+        )
+    }
+
+    // Reserve the envelope first. A delta index is filled as soon as its
+    // corresponding row has been written and checked in full.
+    fn packet<E: From<Error>, T>(
+        &self,
+        count: usize,
+        out: &mut Vec<u8>,
+        limits: Limits,
+        start: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+        mut visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<T, E>,
+        mut commit: impl FnMut(&mut [u8], usize, T) -> Result<()>,
     ) -> std::result::Result<(), E> {
         out.clear();
         let result = (|| {
             limits.check(count, self.fields.len())?;
-            limits.frame(self.bytes.len())?;
+            start(out)?;
+            let offset = out.len();
+            let payload = offset
+                .checked_add(self.bytes.len())
+                .ok_or(Error::Capacity)?;
+            limits.frame(payload)?;
             let n = len32(count)?;
-            let capacity = estimate(self.bytes.len(), count, self.fields.len(), limits);
-            out.try_reserve(capacity).map_err(Error::from)?;
+            let capacity = estimate(payload, count, self.fields.len(), limits);
+            out.try_reserve(capacity - offset).map_err(Error::from)?;
             out.extend_from_slice(&self.bytes);
-            out[16..20].copy_from_slice(&n);
+            out[offset + 16..offset + 20].copy_from_slice(&n);
             out.resize(capacity, 0);
             let mut writer = RowWriter::<GENERAL> {
                 out,
-                cursor: self.bytes.len(),
+                cursor: payload,
                 limits,
             };
             for i in 0..count {
@@ -166,17 +255,18 @@ impl Template {
                     pending: &self.fields,
                     failed: None,
                 };
-                visit(i, &mut cells)?;
+                let extra = visit(i, &mut cells)?;
                 if let Some(err) = cells.failed {
                     return Err(err.into());
                 }
                 if !cells.pending.is_empty() {
                     return Err(Error::SchemaMismatch.into());
                 }
+                commit(&mut writer.out[..offset], i, extra)?;
             }
             writer.out.truncate(writer.cursor);
-            let size = len32(writer.cursor - self.bytes.len())?;
-            out[20..24].copy_from_slice(&size);
+            let size = len32(writer.cursor - payload)?;
+            out[offset + 20..offset + 24].copy_from_slice(&size);
             Ok(())
         })();
         if result.is_err() {

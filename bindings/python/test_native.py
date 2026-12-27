@@ -132,6 +132,53 @@ class NativeCodecTests(unittest.TestCase):
             (GOOD, GOOD),
         )
 
+    def test_native_envelopes_match_typed_limits_without_temporary_pages(self):
+        import _custom_serializer_native as native
+        from custom_serializer import Checkpoint
+
+        engine = native.Codec(TEMPLATE, NAMES)
+        portable = NamedCodec(TEMPLATE, NAMES, backend="portable")
+        base = Checkpoint(2**64 - 1, 2**64 - 2, 7)
+        dest = 2**64 - 1
+        rows = [GOOD] * 7
+        for source in (rows, tuple(rows)):
+            self.assertEqual(
+                engine.snapshot(base.stream, base.revision, source),
+                portable.snapshot(base.stream, base.revision, source),
+            )
+        for changes in (
+            [],
+            [(0, GOOD)],
+            ((0, GOOD), (6, GOOD)),
+            [[0, GOOD], [4, GOOD]],
+        ):
+            self.assertEqual(
+                engine.changes(base.stream, base.revision, base.count, dest, changes),
+                portable.changes(base, dest, changes),
+            )
+        codec = portable.with_backend("native")
+        for changes in (
+            [(True, GOOD)],
+            [(-1, GOOD)],
+            [(0, GOOD), (0, GOOD)],
+            [(7, GOOD)],
+            [(3, GOOD), (2, GOOD)],
+            [(1, GOOD, GOOD)],
+            [(0, {"label": 42})],
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                codec.changes(base, dest, changes)
+            self.assertEqual(
+                codec.changes(base, dest, []), portable.changes(base, dest, [])
+            )
+        for bad_id in (-1, True, 2**64):
+            with self.assertRaises(ValueError):
+                codec.snapshot(bad_id, 0, [])
+            with self.assertRaises(ValueError):
+                codec.snapshot(0, bad_id, [])
+        with self.assertRaises(ValueError):
+            codec.snapshot(1, 2, [], True)
+
 
 if __name__ == "__main__":
     unittest.main()

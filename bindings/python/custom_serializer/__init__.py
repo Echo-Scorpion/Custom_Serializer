@@ -475,7 +475,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 1:
+                if getattr(native, "BACKEND_API", None) != 2:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(template, self._names)
 
@@ -521,6 +521,17 @@ class NamedCodec(Generic[_Row]):
         layout: Layout = Layout.GENERAL,
     ) -> bytes:
         """Write a complete snapshot of an authorized selection."""
+        if (
+            self._native is not None
+            and type(layout) in (Layout, int)
+            and layout == Layout.GENERAL
+            and type(stream) is int
+            and type(revision) is int
+        ):
+            try:
+                return self._native.snapshot(stream, revision, rows)
+            except (TypeError, OverflowError) as exc:
+                raise ValueError("invalid snapshot type or range") from exc
         Checkpoint(stream, revision, len(rows))
         frame = self.encode(rows, layout)
         _require(len(frame) + _SNAPSHOT.size <= _LIMIT, "byte limit")
@@ -556,6 +567,13 @@ class NamedCodec(Generic[_Row]):
         _integer(revision, 0, _U64)
         if revision <= base.revision:
             raise SnapshotMismatch("revision must increase")
+        if self._native is not None and type(replacements) in (list, tuple):
+            try:
+                return self._native.changes(
+                    base.stream, base.revision, base.count, revision, replacements
+                )
+            except (TypeError, OverflowError) as exc:
+                raise ValueError("invalid change type or range") from exc
         self._schema.check(base.count, Layout.GENERAL)
         _require(len(replacements) <= base.count, "delta count")
         prefix = bytearray(

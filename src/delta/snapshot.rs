@@ -123,10 +123,7 @@ impl<R> Snapshot<R> {
     where
         R: Record<'a>,
     {
-        let mut prefix = [0u8; 20];
-        prefix[..4].copy_from_slice(b"CSS1");
-        prefix[4..12].copy_from_slice(&self.stream.to_le_bytes());
-        prefix[12..].copy_from_slice(&self.revision.to_le_bytes());
+        let prefix = self.checkpoint().snapshot_header();
         out.clear();
         let result = layout.snapshot(&self.rows, out, limits, &prefix);
         if result.is_err() {

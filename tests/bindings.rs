@@ -241,3 +241,79 @@ fn dynamic_reads_require_the_whole_trusted_general_schema_and_strict_values() {
     )
     .is_err());
 }
+
+#[cfg(all(feature = "bindings", feature = "delta"))]
+#[test]
+fn one_pass_dynamic_snapshots_and_replacements_match_typed_messages() {
+    use custom_serializer::{
+        Cells, Checkpoint, Delta, General, Layout, Limits, Presence, Snapshot, Template, Value,
+    };
+    let template = Template::from_bytes(&General::encode::<Mapping>(&[]).unwrap()).unwrap();
+    let make = || Mapping {
+        sku: "K".into(),
+        available: Some(false),
+        note: Presence::Null,
+        revision: 4,
+        r#type: 7,
+    };
+    let write = |_: usize, cells: &mut Cells<'_, '_>| {
+        cells.push(Value::Text("K"))?;
+        cells.push(Value::Bool(false))?;
+        cells.push(Value::Null)?;
+        cells.push(Value::U64(4))?;
+        cells.push(Value::I32(7))
+    };
+    let limit = Limits::portable();
+    let mut bytes = vec![42];
+    let full = Snapshot::new(99, 11, vec![make(), make()]);
+    template
+        .try_encode_snapshot_into(full.checkpoint(), &mut bytes, limit, write)
+        .unwrap();
+    assert_eq!(bytes, full.encode(Layout::General).unwrap());
+    let expected = Delta::encode_changes(full.checkpoint(), 12, &[(1, make())]).unwrap();
+    template
+        .try_encode_changes_into(full.checkpoint(), 12, 1, &mut bytes, limit, |i, c| {
+            write(i, c).map(|_| 1)
+        })
+        .unwrap();
+    assert_eq!(bytes, expected);
+    for (revision, positions) in [
+        (11, &[0][..]),
+        (12, &[2]),
+        (12, &[1, 1]),
+        (13, &[1, 0]),
+        (12, &[0, 1, 2]),
+    ] {
+        bytes.push(0);
+        assert!(template
+            .try_encode_changes_into(
+                full.checkpoint(),
+                revision,
+                positions.len(),
+                &mut bytes,
+                limit,
+                |i, c| write(i, c).map(|_| positions[i])
+            )
+            .is_err());
+        assert!(bytes.is_empty());
+    }
+    let too_short = Limits {
+        max_frame_bytes: expected.len() - 1,
+        ..limit
+    };
+    assert!(template
+        .try_encode_changes_into(full.checkpoint(), 12, 1, &mut bytes, too_short, |i, c| {
+            write(i, c).map(|_| 1)
+        })
+        .is_err());
+    assert!(bytes.is_empty());
+    let many = Checkpoint {
+        count: 100_001,
+        ..full.checkpoint()
+    };
+    assert!(template
+        .try_encode_changes_into(many, 12, 0, &mut bytes, limit, |i, c| write(i, c)
+            .map(|_| 1))
+        .is_err());
+    assert!(bytes.is_empty());
+}

@@ -7,7 +7,7 @@ use crate::{Error, General, Limits, Record, Result};
 mod snapshot;
 pub use snapshot::Refresh;
 
-const PREFIX: usize = 36;
+pub(crate) const PREFIX: usize = 36;
 
 /// Identifies a known ordered selection without retaining its records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,6 +15,33 @@ pub struct Checkpoint {
     pub stream: u64,
     pub revision: u64,
     pub count: usize,
+}
+
+impl Checkpoint {
+    pub(crate) fn snapshot_header(self) -> [u8; 20] {
+        let mut bytes = [0; 20];
+        bytes[..4].copy_from_slice(b"CSS1");
+        bytes[4..12].copy_from_slice(&self.stream.to_le_bytes());
+        bytes[12..].copy_from_slice(&self.revision.to_le_bytes());
+        bytes
+    }
+
+    pub(crate) fn delta_header(self, revision: u64, changed: usize) -> Result<[u8; PREFIX]> {
+        if revision <= self.revision {
+            return Err(Error::SnapshotMismatch);
+        }
+        if changed > self.count {
+            return Err(Error::Invalid("delta count"));
+        }
+        let mut bytes = [0; PREFIX];
+        bytes[..4].copy_from_slice(b"CSD1");
+        bytes[4..12].copy_from_slice(&self.stream.to_le_bytes());
+        bytes[12..20].copy_from_slice(&self.revision.to_le_bytes());
+        bytes[20..28].copy_from_slice(&revision.to_le_bytes());
+        bytes[28..32].copy_from_slice(&len32(self.count)?);
+        bytes[32..].copy_from_slice(&len32(changed)?);
+        Ok(bytes)
+    }
 }
 
 /// A known base for positional row replacements.
@@ -329,12 +356,7 @@ impl Delta {
         limits.frame(start)?;
         let capacity = estimate(start, changes.len(), fields.len(), limits);
         out.try_reserve(capacity)?;
-        out.extend_from_slice(b"CSD1");
-        for num in [base.stream, base.revision, revision] {
-            out.extend_from_slice(&num.to_le_bytes())
-        }
-        out.extend_from_slice(&len32(base.count)?);
-        out.extend_from_slice(&len32(changes.len())?);
+        out.extend_from_slice(&base.delta_header(revision, changes.len())?);
         for (index, _) in changes.clone() {
             out.extend_from_slice(&len32(index)?)
         }

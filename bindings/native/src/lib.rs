@@ -1,5 +1,5 @@
 //! A schema-driven General codec. The core crate owns the wire format.
-use custom_serializer::{Cells, Error, Kind, Limits, Template, Value};
+use custom_serializer::{Cells, Checkpoint, Error, Kind, Limits, Template, Value};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -57,6 +57,34 @@ struct Codec {
     spare: Mutex<Vec<u8>>,
 }
 
+enum Batch<'a, 'py> {
+    List(&'a Bound<'py, PyList>),
+    Tuple(&'a Bound<'py, PyTuple>),
+}
+impl<'a, 'py> Batch<'a, 'py> {
+    fn new(source: &'a Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(list) = source.cast_exact::<PyList>() {
+            Ok(Self::List(list))
+        } else if let Ok(tuple) = source.cast_exact::<PyTuple>() {
+            Ok(Self::Tuple(tuple))
+        } else {
+            Err(PyTypeError::new_err("expected list or tuple"))
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::List(v) => v.len(),
+            Self::Tuple(v) => v.len(),
+        }
+    }
+    fn get(&self, i: usize) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Self::List(v) => v.get_item(i),
+            Self::Tuple(v) => v.get_item(i),
+        }
+    }
+}
+
 impl Codec {
     fn row(&self, input: &Bound<'_, PyAny>, cells: &mut Cells<'_, '_>) -> PyResult<()> {
         let row = input.cast_exact::<PyDict>()?;
@@ -103,7 +131,7 @@ impl Codec {
     fn write<'py>(
         &self,
         py: Python<'py>,
-        rows: &Bound<'py, PyAny>,
+        build: impl FnOnce(&mut Vec<u8>) -> Result<(), Failure>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         // Never hold a lock while calling into Python. Concurrent calls use
         // independent buffers, and returned bytes never alias retained storage.
@@ -112,36 +140,37 @@ impl Codec {
             .try_lock()
             .map(|mut b| std::mem::take(&mut *b))
             .unwrap_or_default();
-        if let Ok(list) = rows.cast_exact::<PyList>() {
-            self.template.try_encode_into(
-                list.len(),
-                &mut out,
-                Limits::portable(),
-                |i, cells| -> Result<(), Failure> {
-                    self.row(&list.get_item(i)?, cells)?;
-                    Ok(())
-                },
-            )
-        } else if let Ok(tuple) = rows.cast_exact::<PyTuple>() {
-            self.template.try_encode_into(
-                tuple.len(),
-                &mut out,
-                Limits::portable(),
-                |i, cells| -> Result<(), Failure> {
-                    self.row(&tuple.as_slice()[i], cells)?;
-                    Ok(())
-                },
-            )
-        } else {
-            return Err(PyTypeError::new_err("expected list or tuple"));
-        }
-        .map_err(|failure| failure.0)?;
-        let result = PyBytes::new(py, &out);
+        let result = build(&mut out)
+            .map(|()| PyBytes::new(py, &out))
+            .map_err(|failure| failure.0);
         out.clear();
         if let Ok(mut spare) = self.spare.try_lock() {
             *spare = out;
         }
-        Ok(result)
+        result
+    }
+
+    fn replacement(&self, pair: &Bound<'_, PyAny>, cells: &mut Cells<'_, '_>) -> PyResult<usize> {
+        // Common case without a Python iterator or a second list of records.
+        if let Ok(pair) = pair.cast::<PyTuple>() {
+            if let [index, row] = pair.as_slice() {
+                let position = index.cast_exact::<PyInt>()?.extract()?;
+                self.row(row, cells)?;
+                return Ok(position);
+            }
+        } else {
+            let mut it = pair.try_iter()?;
+            if let (Some(index), Some(row), None) = (
+                it.next().transpose()?,
+                it.next().transpose()?,
+                it.next().transpose()?,
+            ) {
+                let position = index.cast_exact::<PyInt>()?.extract()?;
+                self.row(&row, cells)?;
+                return Ok(position);
+            }
+        }
+        Err(PyValueError::new_err("expected position and record"))
     }
 }
 
@@ -175,7 +204,63 @@ impl Codec {
         py: Python<'py>,
         rows: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        self.write(py, rows)
+        let rows = Batch::new(rows)?;
+        self.write(py, |out| {
+            self.template
+                .try_encode_into(rows.len(), out, Limits::portable(), |i, cells| {
+                    self.row(&rows.get(i)?, cells)?;
+                    Ok(())
+                })
+        })
+    }
+
+    fn snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        stream: u64,
+        revision: u64,
+        rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let rows = Batch::new(rows)?;
+        let page = Checkpoint {
+            stream,
+            revision,
+            count: rows.len(),
+        };
+        self.write(py, |out| {
+            self.template
+                .try_encode_snapshot_into(page, out, Limits::portable(), |i, cells| {
+                    self.row(&rows.get(i)?, cells)?;
+                    Ok(())
+                })
+        })
+    }
+
+    fn changes<'py>(
+        &self,
+        py: Python<'py>,
+        stream: u64,
+        base: u64,
+        count: usize,
+        revision: u64,
+        replacements: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let rows = Batch::new(replacements)?;
+        let page = Checkpoint {
+            stream,
+            revision: base,
+            count,
+        };
+        self.write(py, |out| {
+            self.template.try_encode_changes_into(
+                page,
+                revision,
+                rows.len(),
+                out,
+                Limits::portable(),
+                |i, cells| Ok(self.replacement(&rows.get(i)?, cells)?),
+            )
+        })
     }
 
     fn decode<'py>(
@@ -221,6 +306,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 1)?;
+    module.add("BACKEND_API", 2)?;
     module.add_class::<Codec>()
 }
