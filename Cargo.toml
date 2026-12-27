@@ -5,7 +5,7 @@ exclude = ["experiments/tenfold", "fuzz", "bindings/native"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 repository = "https://github.com/Echo-Scorpion/Custom_Serializer"
@@ -60,7 +60,7 @@ serde = ["dep:serde_core"]
 
 [dependencies]
 serde_core = { version = "1.0.228", optional = true }
-custom-serializer-derive = { version = "=0.2.0", path = "crates/derive", optional = true }
+custom-serializer-derive = { version = "=0.3.0", path = "crates/derive", optional = true }
 
 [lints]
 workspace = true

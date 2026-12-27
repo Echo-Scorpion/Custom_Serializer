@@ -93,7 +93,7 @@ For a byte-for-byte check of the portable ZIP, use the same commit, Rust toolcha
 
 The native extension is platform-specific. Use the same OS, ABI, compiler and linker to reproduce it. Keep its wheel with the matching client version.
 
-Add `--tag v0.2.0` to the command above to check the version and run the release gates locally. This flag creates no Git tag. With `--native` the build compiles the extension a second time from the extracted source ZIP with a fresh Cargo target directory. A single byte of difference in the wheel fails the release. To check an existing set of clients independently, use a new output folder for the source archives.
+Add `--tag v0.3.0` to the command above to check the version and run the release gates locally. This flag creates no Git tag. With `--native` the build compiles the extension a second time from the extracted source ZIP with a fresh Cargo target directory. A single byte of difference in the wheel fails the release. To check an existing set of clients independently, use a new output folder for the source archives.
 
 ```sh
 python tools/package.py --offline --output target/rebuilt-source --reproduce-native target/local-release/clients
@@ -118,7 +118,7 @@ The source ZIP uses a stable entry order, timestamp and file mode. It normalizes
 
 ## Verify the release across platforms
 
-The [CI workflow](../.github/workflows/ci.yml) checks supported Rust versions, portable vectors and project quality. The [delivery workflow](../.github/workflows/release.yml) runs on private version tags such as `v0.2.0`. It builds native packages on x64 Windows for CPython 3.13 and 3.14 and on x86-64 Linux for CPython 3.13. Each job installs and tests its own clients, checks the browser demo and rebuilds its native wheel from source.
+The [CI workflow](../.github/workflows/ci.yml) checks supported Rust versions, portable vectors and project quality. The [delivery workflow](../.github/workflows/release.yml) runs on private version tags such as `v0.3.0`. It builds native packages on x64 Windows for CPython 3.13 and 3.14 and on x86-64 Linux for CPython 3.13. Each job installs and tests its own clients, checks the browser demo and rebuilds its native wheel from source.
 
 The assembly job downloads [each artifact into its own directory](https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/README.md#download-all-artifacts). It checks the outer checksum, embedded manifest and native platform of each candidate. Every shared file, including both Rust crates, must match byte for byte across all three builds. The assembly then creates a portable ZIP using only those shared files. It preserves the three original native archives and writes one SHA256SUMS for the four downloads. The resulting private candidate is retained for seven days.
 

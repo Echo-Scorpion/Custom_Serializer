@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "custom-serializer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "custom-serializer-derive",
  "serde_core",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "custom-serializer-derive"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "serializer-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "custom-serializer",
  "postcard",

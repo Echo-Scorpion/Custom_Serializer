@@ -1,5 +1,13 @@
 # Changelog
 
+## Private preview · 0.3.0
+
+This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scorpion/Custom_Serializer/issues/5) for the read pipeline study.
+
+- Prepare General and Compact batches once in Rust and Python. Copy a bounded page or snapshot in caller-specified order, including repeated positions. A checked row index also supports forwarding a selection.
+- Allow selected Python F64 fields to accept exactly representable integers in the interoperable range. The default remains strict. Use matching 0.3 packages for the optional native backend.
+- Reduce conversion and allocation on checked TypeScript reads and writes. Existing generated clients can still use the same schema templates.
+
 ## Private preview · 0.2.0
 
 This preview keeps the v1 frame and delta formats. See [issue #2](https://github.com/Echo-Scorpion/Custom_Serializer/issues/2) for the scope.
