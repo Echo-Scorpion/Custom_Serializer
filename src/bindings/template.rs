@@ -1,6 +1,6 @@
 //! Checked General codec for adapters whose schema arrives at runtime.
 use crate::layout::GENERAL;
-use crate::wire::{estimate, len32, take, word};
+use crate::wire::{estimate, len32, minimum_cell, take, word};
 use crate::{Error, Field, Kind, Limits, Mode, Result, RowWriter, Schema, Value};
 
 /// A trusted, empty General frame compiled for repeated dynamic writes.
@@ -9,6 +9,7 @@ use crate::{Error, Field, Kind, Limits, Mode, Result, RowWriter, Schema, Value};
 pub struct Template {
     bytes: Vec<u8>,
     fields: Vec<Field>,
+    minimum_row: usize,
 }
 
 /// A single row of a dynamic General frame, visited in field-ID order.
@@ -86,6 +87,7 @@ impl Template {
         Schema::check_fields(id, version, &fields)?;
         Ok(Self {
             bytes: bytes.to_vec(),
+            minimum_row: fields.iter().copied().map(minimum_cell::<GENERAL>).sum(),
             fields,
         })
     }
@@ -114,6 +116,9 @@ impl Template {
         limits.check(count, self.fields.len())?;
         if word(&mut dimensions)? as usize != data.len() {
             return Err(Error::Invalid("payload length").into());
+        }
+        if data.len() < self.minimum_row.checked_mul(count).ok_or(Error::Capacity)? {
+            return Err(Error::Truncated.into());
         }
         let mut values = Vec::new();
         if count > 0 {

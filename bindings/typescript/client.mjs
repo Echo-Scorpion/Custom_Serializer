@@ -80,6 +80,7 @@ for (const key of [
   "__proto__",
   "constructor",
   "prototype",
+  ...Object.getOwnPropertyNames(Object.prototype),
   "key\nx",
   "\ud800",
 ]) {

@@ -73,9 +73,16 @@ fn a_name_mapping_cannot_shadow_another_field_or_change_the_object_prototype() {
         #[field(id = 1, client_name = "key\nnext")]
         count: u32,
     }
+    #[derive(Record)]
+    #[record(id = 4, version = 1)]
+    struct Inherited {
+        #[field(id = 1, client_name = "toString")]
+        display: custom_serializer::Presence<String>,
+    }
     assert!(Bindings::for_record::<Duplicate>().is_err());
     assert!(Bindings::for_record::<UnsafeKey>().is_err());
     assert!(Bindings::for_record::<LineBreak>().is_err());
+    assert!(Bindings::for_record::<Inherited>().is_err());
 }
 
 #[cfg(feature = "bindings")]
@@ -165,6 +172,29 @@ fn a_partial_dynamic_row_or_an_ignored_error_never_leaves_sendable_bytes() {
         });
     assert!(matches!(result, Err(Error::Limit(_))));
     assert!(out.is_empty());
+}
+
+#[cfg(feature = "bindings")]
+#[test]
+fn impossible_dynamic_counts_fail_before_visiting_even_a_valid_prefix() {
+    use custom_serializer::{Error, General, Limits, Presence, Template};
+    let template = Template::from_bytes(&General::encode::<Mapping>(&[]).unwrap()).unwrap();
+    let mut frame = General::encode(&[Mapping {
+        sku: String::new(),
+        available: None,
+        note: Presence::Missing,
+        revision: 0,
+        r#type: 0,
+    }])
+    .unwrap();
+    frame[16..20].copy_from_slice(&2_u32.to_le_bytes());
+    let mut visits = 0;
+    let result: Result<(), Error> = template.try_decode(&frame, Limits::portable(), |_| {
+        visits += 1;
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::Truncated));
+    assert_eq!(visits, 0);
 }
 
 #[cfg(feature = "bindings")]

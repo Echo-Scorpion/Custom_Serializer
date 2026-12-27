@@ -663,6 +663,24 @@ function readDelta<T extends object>(
   return { stream, revision, rows };
 }
 
+// Include legacy Object properties even on hosts that disable them.
+const reservedNames = new Set([
+  "",
+  "__proto__",
+  "prototype",
+  "constructor",
+  "toString",
+  "toLocaleString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
 /** Bind a trusted template to client names in increasing field-ID order. */
 export class NamedCodec<T extends object = Record<string, Cell>> {
   readonly #schema: Schema;
@@ -691,8 +709,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     for (const name of names) {
       check(
         typeof name === "string" &&
-          name.length > 0 &&
-          !["__proto__", "prototype", "constructor"].includes(name) &&
+          !reservedNames.has(name) &&
           !/[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]/u.test(name),
         "invalid field name",
       );

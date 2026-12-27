@@ -53,6 +53,12 @@ class NamedClientTests(unittest.TestCase):
             "__proto__",
             "constructor",
             "prototype",
+            "toString",
+            "valueOf",
+            "hasOwnProperty",
+            "__defineSetter__",
+            "__lookupGetter__",
+            "toLocaleString",
             "a\nb",
             "\udfff",
         ):

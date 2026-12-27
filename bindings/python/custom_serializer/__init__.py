@@ -401,6 +401,25 @@ def _apply_delta(schema, stream, revision, rows, delta, keys, native=None):
 
 
 _Row = TypeVar("_Row")
+# Keep portable names consistent with JavaScript's ordinary row objects.
+_RESERVED_NAMES = frozenset(
+    {
+        "",
+        "__proto__",
+        "prototype",
+        "constructor",
+        "toString",
+        "toLocaleString",
+        "valueOf",
+        "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "__defineGetter__",
+        "__defineSetter__",
+        "__lookupGetter__",
+        "__lookupSetter__",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,7 +478,7 @@ class NamedCodec(Generic[_Row]):
         for name in self._names:
             _require(
                 type(name) is str
-                and name not in ("", "__proto__", "prototype", "constructor")
+                and name not in _RESERVED_NAMES
                 and not re.search(
                     r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", name
                 ),

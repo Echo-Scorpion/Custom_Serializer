@@ -42,8 +42,23 @@ impl Bindings {
         let mut assignments = String::new();
         let mut seen = std::collections::BTreeSet::new();
         for (field, &name) in fields.iter().zip(R::FIELD_NAMES) {
-            if matches!(name, "" | "__proto__" | "constructor" | "prototype")
-                || name.contains(char::is_control)
+            // An absent property must never resolve to an inherited JS value.
+            if matches!(
+                name,
+                "" | "__proto__"
+                    | "prototype"
+                    | "constructor"
+                    | "toString"
+                    | "toLocaleString"
+                    | "valueOf"
+                    | "hasOwnProperty"
+                    | "isPrototypeOf"
+                    | "propertyIsEnumerable"
+                    | "__defineGetter__"
+                    | "__defineSetter__"
+                    | "__lookupGetter__"
+                    | "__lookupSetter__"
+            ) || name.contains(char::is_control)
                 || name.contains(['\u{2028}', '\u{2029}'])
                 || !seen.insert(name)
             {

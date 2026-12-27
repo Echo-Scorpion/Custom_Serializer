@@ -6,7 +6,7 @@ Use names with the generated clients or field IDs with the lower-level codecs. A
 
 ## Generate typed imports
 
-Enable the Rust `bindings` feature on the exporting build. A derived record supplies names in ascending field-ID order. Use `#[field(id = 1, client_name = "code")]` to keep a stable client name across a Rust rename. A manual implementation supplies `Record::FIELD_NAMES`. Each name must be unique and nonempty. Control characters, Unicode line and paragraph separators, `__proto__`, `constructor` and `prototype` are reserved. Names are absent from the wire.
+Enable the Rust `bindings` feature on the exporting build. A derived record supplies names in ascending field-ID order. Use `#[field(id = 1, client_name = "code")]` to keep a stable client name across a Rust rename. A manual implementation supplies `Record::FIELD_NAMES`. Each name must be unique and nonempty. Control characters, Unicode line and paragraph separators, `prototype` and all built-in names on JavaScript’s `Object.prototype` (including `__proto__`, `constructor` and `toString`) are reserved. This prevents an omitted key from resolving to an inherited value. Use `client_name` to give such a field a portable alias. Names are absent from the wire.
 
 ```rust
 let files = custom_serializer::Bindings::for_record::<Part>()?;
