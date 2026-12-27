@@ -107,7 +107,13 @@ fn transfer(mut sender: impl Write, mut receiver: impl Read) -> io::Result<()> {
 
 fn relay(python: std::ffi::OsString) -> Result<(), Box<dyn Error>> {
     // Both JSON and binary take the exact same persistently open pipes.
-    let mut child = Command::new(python)
+    let mut producer = Command::new(python);
+    if std::env::var_os("PILOT_EXTRA_JSON").is_none() {
+        // Use only the staged client unless the two optional JSON packages
+        // have explicitly been requested from the benchmark environment.
+        producer.arg("-S");
+    }
+    let mut child = producer
         .args(["-B", "-u", "producer.py"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

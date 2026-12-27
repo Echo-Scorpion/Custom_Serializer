@@ -13,15 +13,17 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from . import client_packages, pilot_results
+    from . import client_packages, demo, pilot_results
 else:
     import client_packages
+    import demo
     import pilot_results
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = (
     "producer.py",
     "test_source.py",
+    "capture.py",
     "json.mjs",
     "transport.mjs",
     "check.mjs",
@@ -83,7 +85,7 @@ def prepare(app, relay, packages, native):
 
 def check(app, relay, env):
     subprocess.run(
-        [sys.executable, "-B", "-s", "-X", "utf8", "test_source.py"],
+        [sys.executable, "-B", "-S", "-X", "utf8", "test_source.py"],
         cwd=app,
         env=env,
         check=True,
@@ -175,6 +177,11 @@ def main():
     )
     p.add_argument("--runs", type=int, default=10)
     p.add_argument("--samples", type=int, default=51)
+    p.add_argument(
+        "--demo",
+        type=Path,
+        help="Export a standalone offline HTML replay to a new file",
+    )
     group = p.add_mutually_exclusive_group()
     group.add_argument(
         "--output", type=Path, help="Measure after the checks into a new directory"
@@ -184,8 +191,12 @@ def main():
     )
     opt = p.parse_args()
     if opt.verify:
+        if opt.demo:
+            p.error("use --demo when running the pilot")
         pilot_results.verify(opt.verify)
         return
+    if opt.demo and (opt.demo.suffix.lower() != ".html" or opt.demo.exists()):
+        p.error("--demo requires a new .html file")
     if not 1 <= opt.runs <= 20 or not 1 <= opt.samples <= 1001:
         p.error("use 1..20 runs and 1..1001 samples")
     if opt.output and opt.output.exists():
@@ -205,11 +216,16 @@ def main():
         "PYTHONNOUSERSITE": "1",
     }
     env.pop("PYTHONPATH", None)
+    env.pop("PILOT_EXTRA_JSON", None)
     with tempfile.TemporaryDirectory(prefix="stock-consumer-") as folder:
         app = Path(folder) / "app"
         prepare(app, relay, opt.packages, opt.native)
         check(app, relay, env)
+        if opt.demo:
+            demo.write(app, opt.demo, env)
         if opt.output:
+            if opt.fast_json:
+                env["PILOT_EXTRA_JSON"] = "1"
             measure(app, relay, env, opt)
 
 

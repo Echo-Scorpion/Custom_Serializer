@@ -1,0 +1,118 @@
+/** Exercise the standalone offline page in a fresh browser profile. */
+import { chromium } from "playwright-core";
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [
+  file,
+  channel = process.platform === "win32" ? "msedge" : "chrome",
+  shots,
+] = process.argv.slice(2);
+if (!file) throw new Error("Pass the path to the generated inventory.html");
+const browser = await chromium.launch({ channel, headless: true });
+try {
+  const ctx = await browser.newContext({
+    offline: true,
+    viewport: { width: 1320, height: 910 },
+  });
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text().slice(0, 240));
+  });
+  page.on("request", (r) => {
+    if (!/^(?:file|data):/.test(r.url()))
+      errors.push("unexpected network request");
+  });
+  const click = (id) => page.locator("#" + id).click();
+  const text = (id) => page.locator("#" + id).innerText();
+  const review = async (name) => {
+    assert.deepEqual(errors, []);
+    assert(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    );
+    if (shots)
+      await page.screenshot({
+        path: resolve(shots, name + ".png"),
+        fullPage: true,
+      });
+  };
+  await page.goto(pathToFileURL(resolve(file)).href);
+  assert.deepEqual(errors, []);
+  assert.equal(await text("event"), "Full page loaded");
+  assert.equal(await text("count"), "1–8 of 200 parts");
+  assert.equal(await text("bytes"), "19,284 B");
+  assert.equal(await text("jsonBytes"), "46,262 B");
+  await review("inventory");
+  await click("next");
+  assert.equal(await text("count"), "9–16 of 200 parts");
+  await click("prev");
+  await page.fill("#find", "P-00127");
+  assert.equal(await text("count"), "1 matching part");
+  await page.fill("#find", "<no match>");
+  assert(await page.isVisible("#empty"));
+  await click("clear");
+  await page.selectOption("#filter", "inactive");
+  assert.equal(await page.locator("td .inactive").count(), 8);
+  await page.selectOption("#filter", "reorder");
+  assert.equal(await page.locator("td .reorder").count(), 8);
+  await click("reset");
+  const sizes = new Set();
+  for (const name of ["General", "Compact", "Columnar", "Fixed"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    sizes.add(await text("bytes"));
+    await click("damage");
+    assert.equal(await text("event"), "Truncated packet rejected");
+    await click("skip");
+    assert.equal(await text("event"), "Missing revision 18");
+    assert(await page.isDisabled("#skip"));
+    await click("damage");
+    await click("advance");
+    assert.equal(await text("event"), "Recovered at revision 19");
+    const final = await text("parts");
+    await click("reset");
+    await click("advance");
+    assert.equal(await text("event"), "Delivery applied");
+    assert.equal(await text("bytes"), "329 B");
+    assert.equal(await text("jsonBytes"), "312 B");
+    assert.match(await text("gain"), /larger/);
+    assert.equal(await page.locator("tr.changed").count(), 1);
+    await click("damage");
+    await click("advance");
+    assert.equal(await text("parts"), final);
+    assert.equal(await page.locator("tr.changed").count(), 8);
+    await page.click("summary");
+    assert.match(await text("meta"), /CSD1 .*Base 18 .*Revision 19/);
+    await page.click("summary");
+    if (name === "Compact") await review("refresh");
+    await click("damage");
+    assert.equal(await text("event"), "Truncated packet rejected");
+    await click("advance");
+  }
+  assert.equal(sizes.size, 4);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await click("skip");
+  await review("mobile");
+  await click("advance");
+  assert.equal(await text("event"), "Recovered at revision 19");
+  await page.setViewportSize({ width: 320, height: 650 });
+  await review("narrow");
+  assert(
+    await page
+      .locator(".scroll")
+      .evaluate((element) => element.scrollWidth <= element.clientWidth),
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    "Offline inventory passed in " +
+      channel +
+      " on desktop and phone widths, including both recovery paths",
+  );
+} finally {
+  await browser.close();
+}

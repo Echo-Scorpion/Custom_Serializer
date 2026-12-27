@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    />
+    <title>Inventory · Custom Serializer</title>
+    <style>
+      /*@@STYLE@@*/
+    </style>
+    <script type="importmap">
+      @@MAP@@
+    </script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap line top">
+        <div class="line">
+          <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M16 1 31 9 16 17 1 9Z" fill="#087961" />
+            <path d="M1 13 16 21 31 13V18L16 26 1 18Z" fill="#0da686" />
+            <path d="M1 21 16 29 31 21V24L16 32 1 24Z" fill="#112b27" />
+          </svg>
+          <strong>Custom Serializer</strong><span class="version">0.2.0</span>
+        </div>
+        <div class="line badge"><i></i> Offline replay</div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="line title">
+        <div>
+          <h1>Inventory</h1>
+          <p>Read-only pilot with 200 synthetic parts</p>
+        </div>
+        <div class="layouts" role="group" aria-label="Snapshot layout">
+          <button aria-pressed="true">General</button
+          ><button aria-pressed="false">Fixed</button>
+          <button aria-pressed="false">Compact</button
+          ><button aria-pressed="false">Columnar</button>
+        </div>
+      </div>
+      <div class="desk">
+        <section class="sheet" aria-label="Inventory records">
+          <div class="bar line">
+            <label class="search">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="10" cy="10" r="6.8" />
+                <path d="m15 15 6 6" />
+              </svg>
+              <input
+                type="search"
+                id="find"
+                autocomplete="off"
+                aria-label="Search by part, SKU or bin"
+                placeholder="Find a part"
+              />
+            </label>
+            <select id="filter" aria-label="Filter inventory">
+              <option value="all">All parts</option>
+              <option value="reorder">Reorder</option>
+              <option value="inactive">Inactive</option>
+              <option value="changed" disabled>Changed</option>
+            </select>
+          </div>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Part / SKU</th>
+                  <th scope="col">Bin</th>
+                  <th scope="col">On hand</th>
+                  <th scope="col">Allocated</th>
+                  <th scope="col">Free</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody id="parts"></tbody>
+            </table>
+          </div>
+          <div id="empty" hidden>
+            <strong>No matching parts</strong
+            ><button id="clear">Clear filters</button>
+          </div>
+          <div class="bar line pages">
+            <span id="count" aria-live="polite"></span>
+            <div class="line">
+              <button id="prev" aria-label="Previous page">‹</button
+              ><span id="page"></span
+              ><button id="next" aria-label="Next page">›</button>
+            </div>
+          </div>
+        </section>
+        <aside aria-label="Packet playback">
+          <section class="play">
+            <div class="line">
+              <h2>Snapshot</h2>
+              <button class="quiet" id="reset">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3 10a9 9 0 1 1 2 8M3 3v7h7" />
+                </svg>
+                Reset
+              </button>
+            </div>
+            <div class="steps" aria-label="Snapshot revision">
+              <span>Rev 17</span><span>Rev 18</span><span>Rev 19</span>
+            </div>
+            <div
+              class="notice"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <strong id="event">Checking inventory…</strong>
+              <p id="detail">Reading embedded packets.</p>
+            </div>
+            <button class="primary line" id="advance" disabled>
+              <span id="action">Load inventory</span
+              ><span aria-hidden="true">→</span>
+            </button>
+            <div class="line faults">
+              <button id="skip">Skip an update</button
+              ><button id="damage">Test truncation</button>
+            </div>
+          </section>
+          <section class="wire">
+            <div class="line">
+              <h2>Packet size</h2>
+              <span id="kind"></span>
+            </div>
+            <div class="size" id="gain"></div>
+            <div class="line caption">
+              <span id="route"></span><b id="bytes"></b>
+            </div>
+            <div class="track"><div id="binary"></div></div>
+            <div class="line caption">
+              <span>Compact JSON</span><b id="jsonBytes"></b>
+            </div>
+            <div class="track"><div id="jsonBar"></div></div>
+            <p id="scope"></p>
+            <details>
+              <summary>Inspect packet header</summary>
+              <pre id="hex"></pre>
+              <p id="meta"></p>
+            </details>
+          </section>
+        </aside>
+      </div>
+      <footer>
+        Python wrote the packets. Rust verified each sequence. Your browser runs
+        the generated TypeScript client. All data stays on this device.
+      </footer>
+      <noscript
+        >Enable JavaScript in a modern browser to run this local demo.</noscript
+      >
+    </main>
+    <script type="application/json" id="capture">
+      @@CAPTURE@@
+    </script>
+    <script type="module">
+      @@APP@@
+    </script>
+  </body>
+</html>

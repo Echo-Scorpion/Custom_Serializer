@@ -13,6 +13,39 @@ from stock import codec
 
 
 class Inventory(unittest.TestCase):
+    def test_demo_records_two_distinct_changes_and_complete_recovery(self):
+        from base64 import b64decode
+
+        from capture import capture
+
+        messages = capture()
+        for layout in ("General", "Fixed", "Compact", "Columnar"):
+            with self.subTest(layout=layout):
+
+                def packet(key, source=messages[layout]):
+                    item = source[key]
+                    self.assertGreater(item["jsonBytes"], 0)
+                    return b64decode(item["data"], validate=True)
+
+                first = codec.open(741, packet("start"))
+                next_page = first.refresh(packet("one"))
+                final = next_page.refresh(packet("eight"))
+                self.assertEqual(first.revision, 17)
+                self.assertEqual(final.revision, 19)
+                self.assertEqual(len(first.rows), 200)
+                self.assertEqual(
+                    next_page.rows[-1]["on_hand"], first.rows[-1]["on_hand"] + 7
+                )
+                self.assertEqual(
+                    sum(
+                        a != b for a, b in zip(next_page.rows, final.rows, strict=True)
+                    ),
+                    8,
+                )
+                self.assertEqual(final.rows, first.refresh(packet("recover")).rows)
+                with self.assertRaises(SnapshotMismatch):
+                    first.refresh(packet("eight"))
+
     def test_known_changes_and_complete_page_describe_the_same_selection(self):
         for size in (1, 16, 200):
             plain = json.loads(response(1, 0, size, 0, 17))
