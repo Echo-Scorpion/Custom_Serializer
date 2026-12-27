@@ -11,6 +11,7 @@ This preview keeps the v1 frame and delta formats. See [issue #2](https://github
 - Generate checked TypeScript row constructors and write native Python snapshots and updates without a temporary page.
 - Index variable-width General and Compact frames and copy a checked row range without re-encoding values. See [issue #3](https://github.com/Echo-Scorpion/Custom_Serializer/issues/3).
 - Play the inventory demo offline, exercise a real cross-language pipeline and verify matched JSON controls and repeated measurements.
+- Compare individual and grouped reads with the same requests for each writer. See [the batching study](docs/batching.md) and [issue #4](https://github.com/Echo-Scorpion/Custom_Serializer/issues/4).
 - Assemble a private distribution with Rust archives, client packages, checksums and a tested inventory replay.
 
 ## Private preview · 0.1.0

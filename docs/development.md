@@ -16,6 +16,7 @@ python tools/bench.py --sweep --runs 5
 python tools/bench.py --single --runs 5
 python tools/bench.py --index --runs 10
 python tools/pilot.py --debug --demo target/inventory.html
+python tools/pilot.py --batch-output target/grouped-reads
 ```
 
 ## Choose a check
@@ -84,9 +85,9 @@ python tools/build.py --offline --output target/local-release --native --stress 
 
 Select `--browser chrome` for installed Chrome. The browser uses a new headless, offline profile. Omit the flag to skip only the real-browser check. The optional native build uses the running CPython interpreter and its local platform. On Linux, install a C linker and Python development files. On Windows, use the matching MSVC build tools. Installations of the staged packages are temporary. The TypeScript compiler, formatter and Playwright driver are development-only dependencies.
 
-The command runs a short pipeline study to catch verification failures. It uses a debug relay for untagged builds and a release relay for tagged builds. Use the [pilot commands](pilot.md) to measure release performance. `--clients-only` exercises the client paths without assembling a source distribution. `--native` adds the native wheel. `--fast-json` expects orjson and msgspec in the build environment.
+The command tests the full and incremental pilot and the [grouped range reader](batching.md) in the same isolated consumer. Both short studies check the reports and all final values. It uses a debug relay for untagged builds and a release relay for tagged builds. Use the [pilot commands](pilot.md) to measure release performance. `--clients-only` exercises the client paths without assembling a source distribution. `--native` adds the native wheel. `--fast-json` expects orjson and msgspec in the build environment.
 
-The output has `clients/`, `source/`, `smoke/`, `inventory.html` and `candidate/`. The candidate directory holds one platform-specific or portable ZIP and an outer SHA256SUMS. Compare that digest against the file from a trusted release location. Then check the embedded inventory and hashes from a trusted checkout with `python tools/candidate.py --verify PATH_TO_ZIP`. The source and client directories retain separate checksum lists. Do not reuse an existing output directory.
+The output has `clients/`, `source/`, `smoke/`, `batch-smoke/`, `inventory.html` and `candidate/`. The candidate directory holds one platform-specific or portable ZIP and an outer SHA256SUMS. Compare that digest against the file from a trusted release location. Then check the embedded inventory and hashes from a trusted checkout with `python tools/candidate.py --verify PATH_TO_ZIP`. The source and client directories retain separate checksum lists. Do not reuse an existing output directory.
 
 For a byte-for-byte check use the same OS, ABI, Rust toolchain, Python packaging tools and npm version. Both build scripts stage explicit file lists. Native builds remap local source paths and normalize the paths in the software bill of materials. The native extension is platform-specific. Keep its wheel with the matching client version.
 
@@ -99,7 +100,7 @@ python tools/package.py --verify
 
 A normal package build requires every distribution input to match HEAD. Files outside the distribution list such as local research are excluded. For a private rehearsal during development pass `--allow-dirty`. Choose a new output path with `--output PATH` to preserve past builds.
 
-The tool checks Cargo's two package archives with a temporary local dependency override and runs the examples from a clean source ZIP. It recreates the eight Rust timing summaries and the two inventory pilot reports from the compressed synthetic samples in that ZIP, comparing each study with its repeat. It emits both crates, the ZIP and SHA256SUMS. The complete source ZIP is the simplest private distribution because it keeps the path dependency intact. A single crate file cannot resolve the unpublished derive dependency on crates.io.
+The tool checks Cargo's two package archives with a temporary local dependency override and runs the examples from a clean source ZIP. It recreates the eight Rust timing summaries, two inventory pilot reports and two request batching reports from the compressed synthetic samples in that ZIP, comparing each study with its repeat. It emits both crates, the ZIP and SHA256SUMS. The complete source ZIP is the simplest private distribution because it keeps the path dependency intact. A single crate file cannot resolve the unpublished derive dependency on crates.io.
 
 The source ZIP uses a stable entry order, timestamp and file mode. It normalizes UTF-8 text to LF and preserves the compressed samples byte for byte. Entries use the ZIP store method so different Deflate implementations can reproduce the same ZIP from identical inputs. This adds some space for source text and avoids compressing files again. Compare source ZIP checksums separately from the two Cargo archives, which also contain Cargo-generated metadata.
 

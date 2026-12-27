@@ -30,7 +30,7 @@ This sensitivity check subtracts the measured Python write and JavaScript read i
 
 Keep the existing route for small messages until an in-application measurement supports changing it. Try native General for prepared pages where checked client decoding matters. On the 200-row page the native Python writer took 146 / 143 µs compared with 85 / 85 µs for orjson. The checked JavaScript reader took 236 / 234 µs for General and 530 / 530 µs for the orjson bytes. Without JSON row checks the complete orjson path took 654 / 643 µs. The portable Python General route took 4,461 / 4,397 µs. It remains useful for compatibility and independent verification.
 
-When a trusted source already knows which rows changed, use replacements and retain a full-page recovery path. If a single request can replace many independent round trips, measure batching with both codecs. Account for the time to assemble the batch and for the slowest user-visible response. Do not extrapolate from this study to installed ERP latency.
+When a trusted source already knows which rows changed, use replacements and retain a full-page recovery path. For known selections, compare [individual requests, grouped ranges and a full page](batching.md) using the same request schedule for each writer. Account for the time to assemble the batch and for the slowest user-visible response. Do not extrapolate from this study to installed ERP latency.
 
 ## Try it on a checkout
 

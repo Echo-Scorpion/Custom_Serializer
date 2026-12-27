@@ -27,7 +27,7 @@ python tools/bench.py --index --runs 10 --output target/index-b
 python tools/bench.py --compare target/index-a target/index-b
 ```
 
-The [inventory pilot](pilot.md) measures Python, Rust relay and JavaScript costs separately from these Rust-only results.
+The [inventory pilot](pilot.md) measures Python, Rust relay and JavaScript costs separately from these Rust-only results. The [batching study](batching.md) measures the same selection under different request sizes and separates the first usable rows from complete page time.
 
 ## Original 0.1 studies on the development laptop
 
