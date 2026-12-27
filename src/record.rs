@@ -42,12 +42,27 @@ pub enum Value<'a> {
 impl Value<'_> {
     /// Equality for change discovery. Signed zeroes differ and a non-finite
     /// number always counts as a change so encoding will reject it.
-    #[inline]
+    // In derived records the variant of each field is usually constant.
+    // Inline these comparisons so the optimizer can remove the enum dispatch
+    // instead of constructing two Values for a separate PartialEq call.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn wire_eq(self, other: Self) -> bool {
         match (self, other) {
             (Self::F32(x), Self::F32(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
             (Self::F64(x), Self::F64(y)) => x.to_bits() == y.to_bits() && x.is_finite(),
-            _ => self == other,
+            (Self::U8(x), Self::U8(y)) => x == y,
+            (Self::U16(x), Self::U16(y)) => x == y,
+            (Self::U32(x), Self::U32(y)) => x == y,
+            (Self::U64(x), Self::U64(y)) => x == y,
+            (Self::I8(x), Self::I8(y)) => x == y,
+            (Self::I16(x), Self::I16(y)) => x == y,
+            (Self::I32(x), Self::I32(y)) => x == y,
+            (Self::I64(x), Self::I64(y)) => x == y,
+            (Self::Bool(x), Self::Bool(y)) => x == y,
+            (Self::Text(x), Self::Text(y)) => crate::wire::equal_bytes(x.as_bytes(), y.as_bytes()),
+            (Self::Bytes(x), Self::Bytes(y)) => crate::wire::equal_bytes(x, y),
+            (Self::Null, Self::Null) | (Self::Missing, Self::Missing) => true,
+            _ => false,
         }
     }
 }

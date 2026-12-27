@@ -58,12 +58,15 @@ fn main() -> custom_serializer::Result<()> {
     );
     // A zero-change budget requests a full response as soon as a row differs.
     assert!(Delta::encode_if_sparse(&page, 2, &updated, 0)?.is_none());
-    assert_eq!(page.apply(&patch)?, 1);
+    // Displaced records can supply storage for the next update on this stream.
+    let mut spare = Vec::new();
+    assert_eq!(page.apply_reusing(&patch, &mut spare)?, 1);
     assert_eq!(page.rows(), updated);
+    assert_eq!(spare.as_slice(), &parts[1..]);
     assert!(page.apply(&patch).is_err()); // stale base
 
     // Borrowed rows must finish using their source bytes before a refill.
-    drop(page);
+    drop((spare, page));
     layout.encode_into(&updated, &mut buffer, Limits::default())?;
     assert_eq!(Columnar::decode::<Part>(&buffer)?, updated);
     println!(

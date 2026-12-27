@@ -38,6 +38,25 @@ When change positions are unavailable, `Delta::encode_if_sparse(&base, revision,
 
 Choose the cutoff with representative measurements of both the writer and the receiver. Fewer changes can still be expensive if finding them requires a scan. A complete, already available list can use `encode_known`. When a full page replaces a snapshot, carry the stream and revision in the application's existing response metadata. The frame itself does not carry snapshot identity. Keep the previous page until success if a failed replacement must leave the old view intact.
 
+Try `python tools/bench.py --sweep` to measure changes near the beginning, across the page and near the end. It checks the full page, automatic discovery, known positions and a capped strategy on the same data. Each row in the summary includes payload size. Measure network cost separately.
+
+### Reuse replacement storage
+
+For a long-lived page with owned strings, keep a second vector for just the changed rows. Start with an empty vector and use it again on the next patch. This saves allocations when repeated patches need similar amounts of storage.
+
+```rust
+// Keep this vector with the page for the lifetime of the stream.
+let mut spare = Vec::new();
+for patch in incoming {
+    let count = page.apply_reusing_with_limits(&patch, &mut spare, limits)?;
+    assert_eq!(count, spare.len());
+}
+```
+
+All replacements are decoded and validated before the first swap. On success the spare vector contains the old rows in increasing position order. On error it is empty and the page retains its rows and revision. A valid empty patch advances the revision and empties the vector. The row storage limit applies to the incoming replacements. Include the page, the spare vector and retained allocations in the application's memory budget.
+
+The spare rows may hold private values. Keep the vector within the original authorization scope and drop it when the stream ends. For borrowed records both the page and the spare rows can retain references into older frames. Use `apply` to release displaced rows immediately.
+
 ## 6. Check impact at the application boundary
 
 Compare equivalent requests against the current route and an optimized alternative. Include model validation, projection, framing, transport, client decoding and the first correct display. Check errors, cancellation, stale pages, supported older clients and peak memory. Collect medians and tail latency across repeated runs. Roll out behind an application-level switch only after equivalence and latency are verified. Keep the existing contract available for clients that cannot negotiate the new route.

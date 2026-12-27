@@ -54,7 +54,7 @@ class Evidence(unittest.TestCase):
         adverse.update(speedup=9.0, runs_ge10=0)
         counts = bench.compare(a, b)
         self.assertEqual(counts["codec", "200"], (56, 55, 55, 56))
-        self.assertEqual(counts["update", "200"], (12, 12, 12, 12))
+        self.assertEqual(counts["update", "200"], (18, 18, 18, 18))
         with self.assertRaises(ValueError):
             bench.compare(a, b[:-1])
         b[0]["bytes"] += 1
@@ -82,8 +82,55 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.report(records)
 
+    def test_delta_reuse_changes_allocation_only(self):
+        for engine in ("known_delta", "delta_reuse", "known_delta_reuse"):
+            records = list(self.samples())
+            for row in records:
+                if row[4] == engine:
+                    row[5] += 1
+            with self.assertRaisesRegex(ValueError, "delta size"):
+                self.report(records)
+
+    def test_update_sweep_covers_the_cutoff_and_all_placements(self):
+        cases = list(bench.sweep_cases())
+        self.assertEqual(len(set(cases)), 59 * 8)
+        for placement in ("first", "last", "spread"):
+            for changed in (25, 26):
+                self.assertIn(
+                    ("update", "200", f"{placement}_{changed}", "capped"), cases
+                )
+
+        def sweep(bad_cutoff):
+            for model, size, action, engine in cases:
+                changes = int(action.split("_")[1])
+                full = engine in ("json", "postcard", "general") or (
+                    engine == "capped" and changes > (26 if bad_cutoff else 25)
+                )
+                for i in range(101):
+                    yield [
+                        1,
+                        model,
+                        size,
+                        action,
+                        engine,
+                        2000 if full else 100,
+                        1,
+                        i,
+                        10,
+                    ]
+
+        self.assertEqual(len(self.report(sweep(False))), 59 * 8)
+        with self.assertRaisesRegex(ValueError, "capped"):
+            self.report(sweep(True))
+
 
 class Distribution(unittest.TestCase):
+    def test_both_comparisons_ship_table_and_raw_samples(self):
+        included = set(package.source_list())
+        for study in ("primary", "repeat", "sweep-primary", "sweep-repeat"):
+            for name in ("summary.csv", "samples.csv.gz"):
+                self.assertIn(f"docs/measurements/{study}/{name}", included)
+
     def test_archive_rejects_a_stray_readme_even_if_cargo_includes_it(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

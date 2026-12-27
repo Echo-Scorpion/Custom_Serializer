@@ -426,7 +426,10 @@ fn main() {
     } else {
         println!("ownership,rows,operation,codec,bytes,median_ns,p95_ns,speedup")
     }
-    if study.quick {
+    if args.iter().any(|s| s == "--sweep") {
+        assert!(!study.quick, "choose either --quick or --sweep");
+        updates::sweep(&study);
+    } else if study.quick {
         measure(&study, 200)
     } else {
         for n in [1, 16, 200, 4096] {

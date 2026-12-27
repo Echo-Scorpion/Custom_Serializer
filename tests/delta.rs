@@ -59,6 +59,77 @@ fn apply_is_atomic_and_checks_stream_revision_and_positions() {
 }
 
 #[test]
+fn consecutive_patches_reuse_displaced_rows_after_validation() {
+    let mut page = Snapshot::new(12, 1, rows());
+    let previous = page.rows()[6].label.as_ptr();
+    let mut next = rows();
+    next[6].label = "new-06".into();
+    next[11].total = 42.0;
+    let first = Delta::encode(&page, 2, &next).unwrap();
+    let mut spare = Vec::new();
+    assert_eq!(page.apply_reusing(&first, &mut spare), Ok(2));
+    assert_eq!(page.rows(), next);
+    assert_eq!(page.revision(), 2);
+    assert_eq!(spare, [rows()[6].clone(), rows()[11].clone()]);
+
+    next[2].label = "next02".into();
+    let second = Delta::encode(&page, 3, &next).unwrap();
+    assert_eq!(page.apply_reusing(&second, &mut spare), Ok(1));
+    assert_eq!(page.rows(), next);
+    assert_eq!(page.rows()[2].label.as_ptr(), previous);
+    assert_eq!(spare, [rows()[2].clone()]);
+
+    let empty = Delta::encode(&page, 4, &next).unwrap();
+    assert_eq!(page.apply_reusing(&empty, &mut spare), Ok(0));
+    assert_eq!(page.revision(), 4);
+    assert!(spare.is_empty());
+}
+
+#[test]
+fn staging_errors_clear_spare_rows_without_touching_the_page() {
+    use custom_serializer::{Error, Limits};
+    let mut page = Snapshot::new(82, 10, rows());
+    let mut next = rows();
+    next[1].label = "first".into();
+    next[17].total = 17.0;
+    let patch = Delta::encode(&page, 11, &next).unwrap();
+    let mut spare = next.clone();
+    let mut broken = patch.clone();
+    // The final value is an f64. The first replacement is already staged
+    // by the time this invalid number is encountered.
+    let tail = broken.len() - 8;
+    broken[tail..].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert_eq!(
+        page.apply_reusing(&broken, &mut spare),
+        Err(Error::Invalid("non-finite number"))
+    );
+    assert!(spare.is_empty());
+    assert_eq!(page.rows(), rows());
+    assert_eq!(page.revision(), 10);
+
+    spare = rows();
+    let limits = Limits {
+        max_row_storage: std::mem::size_of::<State>(),
+        ..Limits::default()
+    };
+    assert_eq!(
+        page.apply_reusing_with_limits(&patch, &mut spare, limits),
+        Err(Error::Limit("row storage"))
+    );
+    assert!(spare.is_empty());
+    assert_eq!(page.rows(), rows());
+    assert_eq!(page.revision(), 10);
+    assert_eq!(page.apply_reusing(&patch, &mut spare), Ok(2));
+    assert_eq!(
+        page.apply_reusing(&patch, &mut spare),
+        Err(Error::SnapshotMismatch)
+    );
+    assert!(spare.is_empty());
+    assert_eq!(page.rows(), next);
+    assert_eq!(page.revision(), 11);
+}
+
+#[test]
 fn wire_comparison_observes_signed_zero_presence_and_invalid_numbers() {
     #[derive(Record)]
     #[record(id = 897, version = 1)]
@@ -102,6 +173,38 @@ fn wire_comparison_observes_signed_zero_presence_and_invalid_numbers() {
         Delta::encode(&base, 66, std::slice::from_ref(&negative)).unwrap(),
         Delta::encode_known(&base, 66, &[negative], &[0]).unwrap(),
     );
+}
+
+#[test]
+fn the_delta_limit_includes_positions_metadata_and_long_replacements() {
+    use custom_serializer::{Error, Limits};
+    let base = Snapshot::new(44, 1, rows());
+    let mut replacement = rows();
+    for (i, value) in replacement.iter_mut().enumerate() {
+        value.label = if i == 3 {
+            "ø".repeat(2048)
+        } else {
+            String::new()
+        };
+    }
+    for count in [0, 1, 3, replacement.len()] {
+        let mut next = rows();
+        next[..count].clone_from_slice(&replacement[..count]);
+        let indices: Vec<_> = (0..count).collect();
+        let expected = Delta::encode(&base, 2, &next).unwrap();
+        let encode = |max_frame_bytes| {
+            let limits = Limits {
+                max_frame_bytes,
+                ..Limits::default()
+            };
+            Delta::encode_with_limits(&base, 2, &next, Some(&indices), limits)
+        };
+        assert_eq!(encode(expected.len() - 1), Err(Error::Limit("frame bytes")));
+        assert_eq!(encode(expected.len()).unwrap(), expected);
+        let mut page = base.clone();
+        assert_eq!(page.apply(&expected).unwrap(), count);
+        assert_eq!(page.rows(), next);
+    }
 }
 
 #[test]

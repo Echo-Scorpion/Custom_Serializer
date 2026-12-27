@@ -12,6 +12,7 @@
 - Use optional Serde support for bounded text and missing, null or supplied values.
 - Select a layout from peer capabilities and upgrade older append-only schemas explicitly.
 - Compare snapshots or supply a sorted list of replacements for atomic delta application.
+- Reuse the owned fields of displaced rows when applying successive deltas.
 - Check independent Python and TypeScript implementations against shared Rust frames.
 - Build, benchmark and verify private source archives with Cargo and the project tools.
 

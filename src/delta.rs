@@ -1,7 +1,7 @@
 //! Contiguous revisions of a stable, ordered selection. A stream ID represents
 //! one selection and authority scope. It is not a credential.
 use crate::layout::GENERAL;
-use crate::wire::{header, len32, take, word};
+use crate::wire::{estimate, header, len32, take, word};
 use crate::{Error, General, Limits, Record, Result};
 
 const PREFIX: usize = 36;
@@ -45,7 +45,48 @@ impl<R> Snapshot<R> {
     }
 
     /// Apply one delta under explicit resource limits.
-    pub fn apply_with_limits<'a>(&mut self, mut bytes: &'a [u8], limits: Limits) -> Result<usize>
+    pub fn apply_with_limits<'a>(&mut self, bytes: &'a [u8], limits: Limits) -> Result<usize>
+    where
+        R: Record<'a>,
+    {
+        self.apply_reusing_with_limits(bytes, &mut Vec::new(), limits)
+    }
+
+    /// Stage replacements in caller-owned storage. On success, `spare` holds
+    /// the displaced rows in position order. Retain it for the next call to
+    /// reuse owned strings and byte buffers. An error leaves the snapshot
+    /// unchanged and clears `spare`. Keep the buffer private to this stream.
+    pub fn apply_reusing<'a>(&mut self, bytes: &'a [u8], spare: &mut Vec<R>) -> Result<usize>
+    where
+        R: Record<'a>,
+    {
+        self.apply_reusing_with_limits(bytes, spare, Limits::default())
+    }
+
+    /// Apply a delta with reusable staging storage and explicit limits.
+    /// The row storage limit applies to the replacement batch.
+    pub fn apply_reusing_with_limits<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        spare: &mut Vec<R>,
+        limits: Limits,
+    ) -> Result<usize>
+    where
+        R: Record<'a>,
+    {
+        let result = self.apply_inner(bytes, spare, limits);
+        if result.is_err() {
+            spare.clear();
+        }
+        result
+    }
+
+    fn apply_inner<'a>(
+        &mut self,
+        mut bytes: &'a [u8],
+        spare: &mut Vec<R>,
+        limits: Limits,
+    ) -> Result<usize>
     where
         R: Record<'a>,
     {
@@ -81,12 +122,13 @@ impl<R> Snapshot<R> {
             max_rows: n,
             ..limits
         };
-        let incoming = General::decode_with_limits::<R>(bytes, inner)?;
-        if incoming.len() != n {
+        General::decode_into_with_limits(bytes, spare, inner)?;
+        if spare.len() != n {
             return Err(Error::Invalid("delta count"));
         }
-        for (i, row) in positions().zip(incoming) {
-            self.rows[i] = row;
+        // All validation and fallible conversions finish before the first swap.
+        for (i, row) in positions().zip(spare) {
+            std::mem::swap(&mut self.rows[i], row);
         }
         self.revision = revision;
         Ok(n)
@@ -207,7 +249,8 @@ impl Delta {
             .ok_or(Error::Capacity)?;
         limits.frame(start)?;
         let mut out = Vec::new();
-        out.try_reserve(start)?;
+        let capacity = estimate(start, indices.len(), fields.len(), limits);
+        out.try_reserve(capacity)?;
         out.extend_from_slice(b"CSD1");
         for num in [base.stream, base.revision, revision] {
             out.extend_from_slice(&num.to_le_bytes())
@@ -218,6 +261,7 @@ impl Delta {
             out.extend_from_slice(&len32(index)?)
         }
         header::<R, GENERAL>(indices.len(), &mut out)?;
+        out.resize(capacity, 0);
         let mut writer = crate::RowWriter::<GENERAL> {
             out: &mut out,
             limits,

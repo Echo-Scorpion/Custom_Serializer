@@ -10,16 +10,44 @@ enum Transfer {
     Json,
     Postcard,
     General,
+    Patch(Changes, Storage),
+}
+
+#[derive(Clone, Copy)]
+enum Changes {
     Discover,
     Known,
     Capped,
 }
+
+#[derive(Clone, Copy)]
+enum Storage {
+    Fresh,
+    Reuse,
+}
+
+const TRANSFERS: [(&str, Transfer); 8] = {
+    use Changes::*;
+    use Storage::*;
+    use Transfer::Patch;
+    [
+        ("json", Transfer::Json),
+        ("postcard", Transfer::Postcard),
+        ("general", Transfer::General),
+        ("delta", Patch(Discover, Fresh)),
+        ("delta_reuse", Patch(Discover, Reuse)),
+        ("known_delta", Patch(Known, Fresh)),
+        ("known_delta_reuse", Patch(Known, Reuse)),
+        ("capped", Patch(Capped, Fresh)),
+    ]
+};
 
 struct Page<'a> {
     source: &'a Snapshot<Owned>,
     target: &'a Snapshot<Owned>,
     changes: &'a [usize],
     client: Vec<Owned>,
+    spare: Vec<Owned>,
 }
 
 fn replace(client: &mut Vec<Owned>, rows: &[Owned]) -> usize {
@@ -50,15 +78,15 @@ impl Page<'_> {
                 message.len()
             }
             Transfer::General => replace(&mut self.client, rows),
-            Transfer::Discover | Transfer::Known | Transfer::Capped => {
+            Transfer::Patch(changes, storage) => {
                 let next = base.revision() + 1;
-                let patch = match how {
-                    Transfer::Known => {
+                let patch = match changes {
+                    Changes::Known => {
                         Delta::encode_known(base, next, rows, black_box(self.changes)).map(Some)
                     }
                     // Illustrative application budget. The library imposes no fraction.
-                    Transfer::Capped => Delta::encode_if_sparse(base, next, rows, rows.len() / 8),
-                    _ => Delta::encode(base, next, rows).map(Some),
+                    Changes::Capped => Delta::encode_if_sparse(base, next, rows, rows.len() / 8),
+                    Changes::Discover => Delta::encode(base, next, rows).map(Some),
                 }
                 .unwrap();
                 if let Some(message) = patch {
@@ -67,7 +95,13 @@ impl Page<'_> {
                         base.revision(),
                         std::mem::take(&mut self.client),
                     );
-                    client.apply(black_box(&message)).unwrap();
+                    match storage {
+                        Storage::Fresh => client.apply(black_box(&message)),
+                        Storage::Reuse => {
+                            client.apply_reusing(black_box(&message), &mut self.spare)
+                        }
+                    }
+                    .unwrap();
                     self.client = client.into_rows();
                     message.len()
                 } else {
@@ -83,7 +117,6 @@ impl Page<'_> {
 
 pub(super) fn measure(study: &Study, rows: &[Owned]) {
     let count = rows.len();
-    let original = Snapshot::new(421, 5, rows.to_vec());
     for scenario in ["unchanged", "one_changed", "all_changed"] {
         let changes: Vec<usize> = match scenario {
             "unchanged" => vec![],
@@ -91,42 +124,71 @@ pub(super) fn measure(study: &Study, rows: &[Owned]) {
             _ if count == 1 => continue,
             _ => (0..count).collect(),
         };
-        let mut next = rows.to_vec();
-        for &i in &changes {
-            next[i].secondary = 1.0;
-        }
-        let replacement = Snapshot::new(421, 5, next);
-        let mut cases = Vec::new();
-        for (name, how) in [
-            ("json", Transfer::Json),
-            ("postcard", Transfer::Postcard),
-            ("general", Transfer::General),
-            ("delta", Transfer::Discover),
-            ("known_delta", Transfer::Known),
-            ("capped", Transfer::Capped),
-        ] {
-            let mut page = Page {
-                source: &original,
-                target: &replacement,
-                changes: &changes,
-                client: rows.to_vec(),
-            };
-            let bytes = page.refresh(how);
-            if matches!(how, Transfer::Capped) {
-                let expected = if changes.len() <= count / 8 {
-                    Delta::encode_known(&original, 6, replacement.rows(), &changes).unwrap()
-                } else {
-                    General::encode(replacement.rows()).unwrap()
-                };
-                assert_eq!(bytes, expected.len());
-            }
-            assert_eq!(page.client, replacement.rows());
-            assert_eq!(bytes, page.refresh(how));
-            assert_eq!(page.client, original.rows());
-            cases.push(case(name, bytes, move || page.refresh(how)));
-        }
-        study.time(count, "update", scenario, cases);
+        compare(study, rows, scenario, &changes);
     }
+}
+
+/// Discovering the first change over budget can cost a partial or full scan.
+/// Use the same cases and preflight checks as the standard update study.
+pub(super) fn sweep(study: &Study) {
+    const N: usize = 200;
+    let input = super::source(N);
+    let json = serde_json::to_vec(&super::project(&input)).unwrap();
+    let rows: Vec<Owned> = serde_json::from_slice(&json).unwrap();
+    let mut counts = [
+        0, 1, 4, 8, 12, 16, 20, 24, 25, 26, 28, 32, 36, 40, 48, 56, 64, 80, 100, 150, N,
+    ];
+    if study.trial % 2 == 0 {
+        counts.reverse();
+    }
+    let offset = study.trial.wrapping_mul(7) % counts.len();
+    counts.rotate_left(offset);
+    for k in counts {
+        // Visit the midpoint of each of k equal intervals. The empty range
+        // never evaluates the division when k is zero.
+        let spread: Vec<_> = (0..k).map(|i| (2 * i + 1) * N / (2 * k)).collect();
+        compare(study, &rows, &format!("spread_{k}"), &spread);
+        if k != 0 && k != N {
+            let first: Vec<_> = (0..k).collect();
+            let last: Vec<_> = (N - k..N).collect();
+            compare(study, &rows, &format!("first_{k}"), &first);
+            compare(study, &rows, &format!("last_{k}"), &last);
+        }
+    }
+}
+
+fn compare(study: &Study, rows: &[Owned], scenario: &str, changes: &[usize]) {
+    let count = rows.len();
+    let original = Snapshot::new(421, 5, rows.to_vec());
+    let mut next = rows.to_vec();
+    for &i in changes {
+        next[i].secondary = 1.0;
+    }
+    let replacement = Snapshot::new(421, 5, next);
+    let mut cases = Vec::new();
+    for (name, how) in TRANSFERS {
+        let mut page = Page {
+            source: &original,
+            target: &replacement,
+            changes,
+            client: rows.to_vec(),
+            spare: Vec::new(),
+        };
+        let bytes = page.refresh(how);
+        if matches!(how, Transfer::Patch(Changes::Capped, _)) {
+            let expected = if changes.len() <= count / 8 {
+                Delta::encode_known(&original, 6, replacement.rows(), changes).unwrap()
+            } else {
+                General::encode(replacement.rows()).unwrap()
+            };
+            assert_eq!(bytes, expected.len());
+        }
+        assert_eq!(page.client, replacement.rows());
+        assert_eq!(bytes, page.refresh(how));
+        assert_eq!(page.client, original.rows());
+        cases.push(case(name, bytes, move || page.refresh(how)));
+    }
+    study.time(count, "update", scenario, cases);
 }
 
 #[test]
@@ -138,19 +200,13 @@ fn refresh_roundtrips_an_independent_client_in_both_directions() {
     changed[7].secondary = 1.0;
     let a = Snapshot::new(7, 1, rows);
     let b = Snapshot::new(7, 1, changed);
-    for how in [
-        Transfer::Json,
-        Transfer::Postcard,
-        Transfer::General,
-        Transfer::Discover,
-        Transfer::Known,
-        Transfer::Capped,
-    ] {
+    for (_, how) in TRANSFERS {
         let mut page = Page {
             source: &a,
             target: &b,
             changes: &[7],
             client: a.rows().to_vec(),
+            spare: Vec::new(),
         };
         let bytes = page.refresh(how);
         assert_eq!(page.client, b.rows());

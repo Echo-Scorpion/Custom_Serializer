@@ -31,6 +31,67 @@ impl<'a> Record<'a> for Count {
 }
 
 #[test]
+fn change_detection_preserves_types_contents_and_presence() {
+    use Value::*;
+    // Distinct types with the same number must never compare equal on the wire.
+    let values = [
+        U8(1),
+        U16(1),
+        U32(1),
+        U64(1),
+        I8(1),
+        I16(1),
+        I32(1),
+        I64(1),
+        F32(1.0),
+        F64(1.0),
+        F32(0.0),
+        F32(-0.0),
+        F64(0.0),
+        F64(-0.0),
+        Bool(true),
+        Bool(false),
+        Text(""),
+        Text("ø"),
+        Text("ö"),
+        Bytes(&[]),
+        Bytes(&[0, 1]),
+        Bytes(&[0, 2]),
+        Missing,
+        Null,
+    ];
+    for (i, a) in values.iter().copied().enumerate() {
+        for (j, b) in values.iter().copied().enumerate() {
+            assert_eq!(a.wire_eq(b), i == j, "{a:?} and {b:?}");
+        }
+    }
+    for value in [F32(f32::INFINITY), F64(f64::NEG_INFINITY), F64(f64::NAN)] {
+        assert!(!value.wire_eq(value));
+    }
+}
+
+#[test]
+fn change_detection_checks_every_byte_in_text_and_binary_values() {
+    for n in (0..=70).chain([127, 128, 129, 1024]) {
+        let original = vec![b'x'; n];
+        let mut changed = original.clone();
+        let bytes = Value::Bytes(&original);
+        let text = Value::Text(std::str::from_utf8(&original).unwrap());
+        assert!(bytes.wire_eq(Value::Bytes(&changed)));
+        assert!(text.wire_eq(Value::Text(std::str::from_utf8(&changed).unwrap())));
+        for i in 0..n {
+            changed[i] = b'y';
+            assert!(!bytes.wire_eq(Value::Bytes(&changed)), "offset {i} in {n}");
+            assert!(!text.wire_eq(Value::Text(std::str::from_utf8(&changed).unwrap())));
+            changed[i] = b'x';
+        }
+        changed.push(b'x');
+        assert!(!bytes.wire_eq(Value::Bytes(&changed)));
+        assert!(!text.wire_eq(Value::Text(std::str::from_utf8(&changed).unwrap())));
+    }
+}
+
+#[test]
 fn manual_record_matches_the_v1_wire_format() {
     let expected = [
         67, 83, 70, 49, 1, 0, 1, 0, 37, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 2, 0, 2, 0, 0,

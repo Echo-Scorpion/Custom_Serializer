@@ -14,6 +14,46 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+TRANSFERS = (
+    "json",
+    "postcard",
+    "general",
+    "delta",
+    "delta_reuse",
+    "known_delta",
+    "known_delta_reuse",
+    "capped",
+)
+
+
+def sweep_cases():
+    # Exercise both sides of the 25-row cutoff, including late discovery.
+    for n in (
+        0,
+        1,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        25,
+        26,
+        28,
+        32,
+        36,
+        40,
+        48,
+        56,
+        64,
+        80,
+        100,
+        150,
+        200,
+    ):
+        for placement in ("spread",) if n in (0, 200) else ("first", "spread", "last"):
+            for codec in TRANSFERS:
+                yield "update", "200", f"{placement}_{n}", codec
 
 
 def expected_cases(sizes):
@@ -33,14 +73,7 @@ def expected_cases(sizes):
         for action in ("unchanged", "one_changed", "all_changed"):
             if action == "all_changed" and rows == "1":
                 continue
-            for codec in (
-                "json",
-                "postcard",
-                "general",
-                "delta",
-                "known_delta",
-                "capped",
-            ):
+            for codec in TRANSFERS:
                 yield "update", rows, action, codec
 
 
@@ -67,14 +100,29 @@ def load_samples(path):
     if not data:
         raise ValueError("empty data")
     counts = {key[1] for key in data}
-    quick = counts == {"200"}
-    if (not quick and counts != {"1", "16", "200", "4096"}) or set(data) != set(
-        expected_cases(counts)
-    ):
+    sweep = all(key[0] == "update" for key in data)
+    quick = counts == {"200"} and not sweep
+    if counts not in ({"200"}, {"1", "16", "200", "4096"}):
+        raise ValueError("unexpected page sizes")
+    if set(data) != set(sweep_cases() if sweep else expected_cases(counts)):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
         if key[3] == "copy_frame" and sizes[key] != sizes[(*key[:3], "general")]:
             raise ValueError("copy control does not match frame size")
+        if key[3] in ("known_delta", "delta_reuse", "known_delta_reuse"):
+            if sizes[key] != sizes[(*key[:3], "delta")]:
+                raise ValueError("delta size differs between equivalent strategies")
+        if key[3] == "capped":
+            count = int(key[1])
+            if sweep:
+                changes = int(key[2].split("_")[1])
+            else:
+                changes = {"unchanged": 0, "one_changed": 1, "all_changed": count}[
+                    key[2]
+                ]
+            selected = "delta" if changes <= count // 8 else "general"
+            if sizes[key] != sizes[(*key[:3], selected)]:
+                raise ValueError("capped strategy selected an unexpected payload size")
         expected = 11 if quick else (51 if key[1] == "4096" else 101)
         if any(len(s) != expected for s in trials.values()):
             raise ValueError("incomplete sample series")
@@ -123,7 +171,7 @@ def summarize(path):
         }
 
 
-def run(folder, runs, quick, offline):
+def run(folder, runs, quick, offline, sweep=False):
     cargo = ["cargo", "build", "--release", "--locked", "-p", "serializer-bench"]
     if offline:
         cargo.append("--offline")
@@ -147,7 +195,11 @@ def run(folder, runs, quick, offline):
         io.TextIOWrapper(raw, encoding="ascii", newline="") as archive,
     ):
         for run_id in range(1, runs + 1):
-            command = [binary, "--raw"] + (["--quick"] if quick else [])
+            command = [binary, "--raw"]
+            if quick:
+                command.append("--quick")
+            if sweep:
+                command.append("--sweep")
             text = subprocess.check_output(
                 command,
                 env={**os.environ, "SERIALIZER_TRIAL": str(run_id)},
@@ -219,7 +271,13 @@ def print_comparison(first, second):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--quick", action="store_true")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--quick", action="store_true")
+    workload.add_argument(
+        "--sweep",
+        action="store_true",
+        help="Compare 59 patterns of changed rows on a 200-row page",
+    )
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--output", type=Path)
     read = parser.add_mutually_exclusive_group()
@@ -249,7 +307,7 @@ def main():
         root.mkdir(exist_ok=True)
         folder = Path(tempfile.mkdtemp(dir=root, prefix="timing-"))
     print(folder, flush=True)
-    path = run(folder, args.runs, args.quick, args.offline)
+    path = run(folder, args.runs, args.quick, args.offline, args.sweep)
     (folder / "summary.csv").write_bytes(
         csv_text(list(summarize(path))).encode("ascii")
     )

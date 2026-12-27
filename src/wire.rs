@@ -50,6 +50,15 @@ pub(crate) fn header<'a, R: Record<'a>, const L: u8>(
     Ok(())
 }
 
+// Share the starting size for row batches and the General frame inside a
+// delta. A short estimate grows on demand and a long one is truncated.
+#[inline]
+pub(crate) fn estimate(start: usize, count: usize, fields: usize, limits: Limits) -> usize {
+    start
+        .saturating_add(count.saturating_mul(fields).saturating_mul(8))
+        .min(limits.max_frame_bytes)
+}
+
 fn begin<'a, R: Record<'a>, const L: u8>(
     count: usize,
     out: &mut Vec<u8>,
@@ -60,7 +69,7 @@ fn begin<'a, R: Record<'a>, const L: u8>(
     limits.check(count, fields.len())?;
     let start = HEADER + 12 * fields.len();
     limits.frame(start)?;
-    let estimate = if L == FIXED {
+    let capacity = if L == FIXED {
         let total = const { R::SCHEMA.fixed_width() }?
             .checked_mul(count)
             .and_then(|n| start.checked_add(n))
@@ -68,11 +77,11 @@ fn begin<'a, R: Record<'a>, const L: u8>(
         limits.frame(total)?;
         total
     } else {
-        start.saturating_add(count.saturating_mul(fields.len()).saturating_mul(8))
+        estimate(start, count, fields.len(), limits)
     };
-    out.try_reserve(estimate.min(limits.max_frame_bytes))?;
+    out.try_reserve(capacity)?;
     header::<R, L>(count, out)?;
-    out.resize(estimate.min(limits.max_frame_bytes), 0);
+    out.resize(capacity, 0);
     Ok(RowWriter {
         out,
         limits,
@@ -135,22 +144,35 @@ pub(crate) fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
 pub(crate) fn word(data: &mut &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
 }
-// The ends of a short slice cover every byte when N <= len <= 2N.
-// Use fixed-size comparisons so the compiler can emit direct loads.
+// The ends cover every byte when N <= len <= 2N. Evaluate both short
+// comparisons so the compiler can use fixed-width loads for common labels.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
+    #[inline(always)]
+    fn ends<const N: usize>(a: &[u8], b: &[u8]) -> bool {
+        let start = a.len() - N;
+        (a[..N] == b[..N]) & (a[start..] == b[start..])
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        0 => true,
+        n @ 1..=3 => (a[0] == b[0]) & (a[n / 2] == b[n / 2]) & (a[n - 1] == b[n - 1]),
+        4..=7 => ends::<4>(a, b),
+        8..=15 => ends::<8>(a, b),
+        16..=31 => ends::<16>(a, b),
+        32..=64 => ends::<32>(a, b),
+        _ => a == b,
+    }
+}
+
 #[inline]
 fn zero_padding(bytes: &[u8]) -> bool {
-    #[inline]
-    fn ends<const N: usize>(s: &[u8]) -> bool {
-        s[..N] == [0; N] && s[s.len() - N..] == [0; N]
-    }
-    match bytes.len() {
-        0 => true,
-        n @ 1..=3 => bytes[0] | bytes[n / 2] | bytes[n - 1] == 0,
-        4..=7 => ends::<4>(bytes),
-        8..=15 => ends::<8>(bytes),
-        16..=31 => ends::<16>(bytes),
-        32..=64 => ends::<32>(bytes),
-        _ => bytes.chunks(64).all(|s| s == &[0; 64][..s.len()]),
+    if bytes.len() <= 64 {
+        equal_bytes(bytes, &[0; 64][..bytes.len()])
+    } else {
+        bytes.chunks(64).all(|s| s == &[0; 64][..s.len()])
     }
 }
 

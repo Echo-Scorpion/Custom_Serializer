@@ -60,6 +60,7 @@ You can export the Rust schema with `General::encode::<Part>(&[])?` and load thi
 - Implement `Wire` for your own types or use `#[field(id = 5, with = AdapterType)]` for a field-specific conversion. Preserve exact amounts as scaled integers or text with a semantic tag. See [a checked conversion](tests/adapters.rs).
 - Normal decoding requires matching versions and descriptors. `decode_compatible` accepts an older descriptor prefix only when all new fields permit omission. See the [compatibility rules](docs/format.md).
 - Keep a `Snapshot` for an ordered selection. `Delta::encode` compares field representations using `Record::wire_eq` and `Delta::encode_known` accepts trusted change positions. `Delta::encode_if_sparse` stops when a caller-set change budget is exceeded so the application can send a complete page. A receiver validates the entire patch before changing the snapshot.
+- For frequent updates to owned records, `page.apply_reusing(&patch, &mut spare)` lets the next patch reuse the strings and byte buffers of displaced rows. Keep the spare vector private to the same stream. See the [adoption guide](docs/adoption.md#reuse-replacement-storage).
 
 ## Build and quality
 
@@ -70,6 +71,7 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Fast local verification | `python tools/check.py --quick` |
 | Full Rust and cross-language verification | `python tools/check.py` |
 | Reproduce timings and retain samples | `python tools/bench.py` |
+| Compare 59 patterns of changed rows | `python tools/bench.py --sweep` |
 | Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
 | Create a private release candidate | `python tools/package.py` |
 

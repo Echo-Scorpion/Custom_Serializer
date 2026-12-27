@@ -21,7 +21,11 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))["works
     "package"
 ]["version"]
 NAMES = ("custom-serializer-derive", "custom-serializer")
-STUDIES = ("docs/measurements/primary", "docs/measurements/repeat")
+COMPARISONS = (
+    ("docs/measurements/primary", "docs/measurements/repeat"),
+    ("docs/measurements/sweep-primary", "docs/measurements/sweep-repeat"),
+)
+STUDIES = tuple(study for pair in COMPARISONS for study in pair)
 TIMINGS = {study + "/samples.csv.gz" for study in STUDIES}
 
 # Ship just the source required to build, test, benchmark and use the library.
@@ -239,12 +243,13 @@ def build(temp, offline, dirty):
                 *cfg,
                 cwd=extracted,
             )
-    subprocess.run(
-        [sys.executable, "-B", "tools/bench.py", "--compare", *STUDIES],
-        cwd=source,
-        env=env,
-        check=True,
-    )
+    for pair in COMPARISONS:
+        subprocess.run(
+            [sys.executable, "-B", "tools/bench.py", "--compare", *pair],
+            cwd=source,
+            env=env,
+            check=True,
+        )
     for command in ("bench", "check", "interop", "package"):
         subprocess.run(
             [sys.executable, "-B", f"tools/{command}.py", "--help"],
