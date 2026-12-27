@@ -6,10 +6,10 @@ These measurements use a synthetic read-only selection and a persistent Python �
 
 | General on 200 rows | Requests | Bytes on client link | First chunk checked | First 16 rendered | Complete | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| One at a time | 200 | 66,284 | 172 / 180 | 2,176 / 2,225 | 25,498 / 25,818 | 34,238 / 33,114 |
-| Up to 16 | 13 | 22,152 | 214 / 212 | 234 / 231 | 2,280 / 2,357 | 3,475 / 3,397 |
-| 16 then 184 | 2 | 19,556 | 210 / 221 | 232 / 236 | 792 / 831 | 1,138 / 1,200 |
-| All 200 | 1 | 19,320 | 577 / 583 | 592 / 601 | 602 / 612 | 903 / 976 |
+| One at a time | 200 | 66,284 | 178 / 170 | 2,197 / 2,113 | 25,754 / 25,059 | 32,381 / 33,324 |
+| Up to 16 | 13 | 22,152 | 210 / 201 | 228 / 219 | 2,342 / 2,322 | 3,327 / 3,173 |
+| 16 then 184 | 2 | 19,556 | 209 / 210 | 228 / 227 | 795 / 773 | 1,195 / 1,146 |
+| All 200 | 1 | 19,320 | 584 / 570 | 601 / 587 | 613 / 598 | 933 / 875 |
 
 The first chunk contains a different number of parts in each plan. Compare the **first 16 rendered** column to hold visible content constant. Rendering here means preparing a string. It excludes browser layout and paint.
 
@@ -19,21 +19,21 @@ Each writer below is compared with its own 200 individual requests. Each cell me
 
 | Writer | Groups of up to 16 | 16 then 184 | All 200 |
 | --- | ---: | ---: | ---: |
-| Native General | 11.09× / 10.80× | 32.15× / 31.03× | 41.25× / 42.24× |
-| Standard JSON | 8.18× / 8.02× | 18.12× / 17.41× | 20.63× / 20.40× |
-| orjson | 9.39× / 9.80× | 23.86× / 23.69× | 28.01× / 28.58× |
-| msgspec | 9.51× / 9.13× | 22.47× / 22.85× | 27.72× / 26.82× |
+| Native General | 11.06× / 11.06× | 31.99× / 32.22× | 41.84× / 41.91× |
+| Standard JSON | 8.03× / 8.00× | 17.88× / 17.34× | 20.21× / 19.79× |
+| orjson | 9.59× / 9.35× | 24.30× / 24.88× | 28.90× / 29.01× |
+| msgspec | 9.15× / 9.17× | 22.84× / 22.78× | 27.72× / 26.83× |
 
-Grouping reached 10× in **nine of 16 comparisons** by median in both studies. Eight cleared 10× in every individual process. Groups of up to 16 with General cleared 10× in 19 of 20 processes. The four comparisons outside this table asked for only 16 parts. Combining those into one General response gave 9.64× / 9.66×. A single part has no grouping opportunity.
+Grouping reached 10× in **nine of 16 comparisons** by median in both studies. Eight cleared 10× in every individual process. Groups of up to 16 with General cleared 10× in 19 of 20 processes. The four comparisons outside this table asked for only 16 parts. Combining those into one General response gave 9.45× / 9.78×. A single part has no grouping opportunity.
 
 ## How much came from the format?
 
-**No equally grouped comparison with standard JSON reached 10×.** For a single 200-part response, General took 602 / 612 µs compared with 931 / 891 µs for orjson, with 19,320 and 46,301 bytes respectively on the client link. General relative to orjson on a single part was 0.93× / 0.92×.
+**No equally grouped comparison with standard JSON reached 10×.** For a single 200-part response, General took 613 / 598 µs compared with 919 / 877 µs for orjson, with 19,320 and 46,301 bytes respectively on the client link. General relative to orjson on a single part was 0.96× / 0.97×.
 
 | General relative to the same request pattern | vs standard JSON | vs orjson | vs msgspec |
 | --- | ---: | ---: | ---: |
-| 16 then 184 | 2.19× / 2.19× | 1.29× / 1.33× | 1.44× / 1.37× |
-| All 200 | 2.49× / 2.55× | 1.46× / 1.46× | 1.53× / 1.58× |
+| 16 then 184 | 2.21× / 2.26× | 1.37× / 1.31× | 1.41× / 1.43× |
+| All 200 | 2.49× / 2.57× | 1.51× / 1.43× | 1.51× / 1.56× |
 
 ## What the test does
 
