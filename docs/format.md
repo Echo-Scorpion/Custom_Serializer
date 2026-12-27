@@ -58,6 +58,19 @@ Check the declared layout, schema identity, version and descriptors before readi
 
 Rust's `decode_compatible` mode accepts older nonzero versions of the same schema when the incoming descriptors are an exact prefix of the requested descriptors. Every additional field must be mode 2. It receives `Presence::Missing`. An older read must never guess the semantics of a field. Newer versions, reordered IDs, changed kinds, new required fields and differing tags fail. Exact mode remains available to all readers. Version declarations are promises by the producer, so changing the meaning of a field must also change its identity or tag.
 
+## Complete snapshots
+
+An optional CSS1 envelope identifies a full snapshot. It leaves the inner frame and all CSD1 messages unchanged. The byte limit applies to the entire message.
+
+| Offset | Width | Meaning |
+| ---: | ---: | --- |
+| 0 | 4 | ASCII `CSS1` |
+| 4 | 8 | Stream ID, unsigned little-endian |
+| 12 | 8 | Revision, unsigned little-endian |
+| 20 | Remaining bytes | One complete CSF1 frame in any agreed layout |
+
+Check the expected stream against an independent source. To refresh a snapshot, require the same stream and row count and a strictly later revision. A complete snapshot can skip revisions. The sender must keep the ordered selection stable. A different membership, order or authorization scope needs a new stream and a new initial snapshot. Opening an initial snapshot alone establishes no freshness guarantee.
+
 ## Changes to a snapshot
 
 A CSD1 message contains a sorted replacement list and a General frame. All offsets below are bytes. Integers are unsigned little-endian.

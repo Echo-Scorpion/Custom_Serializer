@@ -47,3 +47,7 @@ A zero-row General **Frame** distributed as a trusted description of a **Schema*
 **Stream**
 
 An ordered selection with a stable identity and authorization scope. A change to the selection, order or scope starts a new stream.
+
+**Checkpoint**
+
+The **Stream**, revision and row count that identify a **Snapshot** without its records. A producer with an exact change list can describe a **Delta** from this checkpoint.

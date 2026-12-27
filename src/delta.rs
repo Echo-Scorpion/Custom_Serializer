@@ -4,7 +4,18 @@ use crate::layout::GENERAL;
 use crate::wire::{estimate, header, len32, take, word};
 use crate::{Error, General, Limits, Record, Result};
 
+mod snapshot;
+pub use snapshot::Refresh;
+
 const PREFIX: usize = 36;
+
+/// Identifies a known ordered selection without retaining its records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Checkpoint {
+    pub stream: u64,
+    pub revision: u64,
+    pub count: usize,
+}
 
 /// A known base for positional row replacements.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,6 +39,14 @@ impl<R> Snapshot<R> {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    /// Keep only the identity required to write future known replacements.
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            stream: self.stream,
+            revision: self.revision,
+            count: self.rows.len(),
+        }
     }
     pub fn rows(&self) -> &[R] {
         &self.rows
@@ -239,7 +258,67 @@ impl Delta {
             }
             &found
         };
-        let inner = indices
+        let mut out = Vec::new();
+        Self::write(
+            base.checkpoint(),
+            revision,
+            indices.iter().map(|&i| (i, &rows[i])),
+            &mut out,
+            limits,
+        )?;
+        Ok(Some(out))
+    }
+
+    /// Write a complete, sorted set of replacements using only a checkpoint.
+    /// The producer must account for every changed position.
+    pub fn encode_changes<'a, R: Record<'a>>(
+        base: Checkpoint,
+        revision: u64,
+        changes: &[(usize, R)],
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        Self::encode_changes_into(base, revision, changes, &mut out, Limits::default())?;
+        Ok(out)
+    }
+
+    /// Write a sparse update into a reusable buffer. Errors leave it empty.
+    pub fn encode_changes_into<'a, R: Record<'a>>(
+        base: Checkpoint,
+        revision: u64,
+        changes: &[(usize, R)],
+        out: &mut Vec<u8>,
+        limits: Limits,
+    ) -> Result<()> {
+        out.clear();
+        if revision <= base.revision {
+            return Err(Error::SnapshotMismatch);
+        }
+        R::VALIDATION?;
+        limits.check(base.count, R::SCHEMA.fields.len())?;
+        check_indices(changes.iter().map(|pair| pair.0), base.count)?;
+        let result = Self::write(
+            base,
+            revision,
+            changes.iter().map(|(i, row)| (*i, row)),
+            out,
+            limits,
+        );
+        if result.is_err() {
+            out.clear();
+        }
+        result
+    }
+
+    // Both callers verify the checkpoint, schema and positions before writing.
+    fn write<'a, 'row, R: Record<'a> + 'row>(
+        base: Checkpoint,
+        revision: u64,
+        changes: impl ExactSizeIterator<Item = (usize, &'row R)> + Clone,
+        out: &mut Vec<u8>,
+        limits: Limits,
+    ) -> Result<()> {
+        let fields = R::SCHEMA.fields;
+        let inner = changes
             .len()
             .checked_mul(4)
             .and_then(|n| n.checked_add(PREFIX))
@@ -248,31 +327,30 @@ impl Delta {
             .checked_add(crate::wire::HEADER + fields.len() * 12)
             .ok_or(Error::Capacity)?;
         limits.frame(start)?;
-        let mut out = Vec::new();
-        let capacity = estimate(start, indices.len(), fields.len(), limits);
+        let capacity = estimate(start, changes.len(), fields.len(), limits);
         out.try_reserve(capacity)?;
         out.extend_from_slice(b"CSD1");
         for num in [base.stream, base.revision, revision] {
             out.extend_from_slice(&num.to_le_bytes())
         }
-        out.extend_from_slice(&len32(rows.len())?);
-        out.extend_from_slice(&len32(indices.len())?);
-        for &index in indices {
+        out.extend_from_slice(&len32(base.count)?);
+        out.extend_from_slice(&len32(changes.len())?);
+        for (index, _) in changes.clone() {
             out.extend_from_slice(&len32(index)?)
         }
-        header::<R, GENERAL>(indices.len(), &mut out)?;
+        header::<R, GENERAL>(changes.len(), out)?;
         out.resize(capacity, 0);
         let mut writer = crate::RowWriter::<GENERAL> {
-            out: &mut out,
+            out,
             limits,
             cursor: start,
         };
-        for &i in indices {
-            rows[i].visit(&mut writer)?;
+        for (_, row) in changes {
+            row.visit(&mut writer)?;
         }
         writer.out.truncate(writer.cursor);
         let length = len32(out.len() - start)?;
         out[inner + 20..inner + 24].copy_from_slice(&length);
-        Ok(Some(out))
+        Ok(())
     }
 }

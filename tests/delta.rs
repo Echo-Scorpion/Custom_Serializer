@@ -275,3 +275,74 @@ fn sparse_updates_stop_at_the_callers_budget_and_never_mask_a_bad_base() {
     assert_eq!(base.revision(), 2);
     assert_eq!(base.rows(), rows());
 }
+
+#[test]
+fn checkpoint_and_replacements_suffice_without_materializing_a_new_page() {
+    use custom_serializer::{Checkpoint, Limits};
+    let mut page = Snapshot::new(7, 3, rows());
+    let mut next = rows();
+    next[0].label = "β".to_string();
+    next[3].total = -0.0;
+    let changed = [(0usize, next[0].clone()), (3, next[3].clone())];
+    let checkpoint = Checkpoint {
+        stream: 7,
+        revision: 3,
+        count: 20,
+    };
+    assert_eq!(page.checkpoint(), checkpoint);
+    let expected = Delta::encode(&page, 4, &next).unwrap();
+    let mut buf = Vec::with_capacity(512);
+    let allocation = buf.as_ptr();
+    Delta::encode_changes_into(checkpoint, 4, &changed, &mut buf, Limits::default()).unwrap();
+    assert_eq!(buf.as_ptr(), allocation);
+    assert_eq!(buf, expected);
+    assert_eq!(
+        Delta::encode_changes(checkpoint, 4, &changed).unwrap(),
+        expected
+    );
+    assert_eq!(page.apply(&buf), Ok(2));
+    assert_eq!(page.rows(), next);
+    assert!(page.rows()[3].total.is_sign_negative());
+}
+
+#[test]
+fn invalid_replacements_and_limit_errors_clear_any_previous_message() {
+    use custom_serializer::Limits;
+    let base = Snapshot::new(7, 3, rows()).checkpoint();
+    let first = rows().remove(0);
+    let invalid = State {
+        label: "invalid".into(),
+        total: f64::NAN,
+    };
+    let mut out = vec![99];
+    for (revision, changes) in [
+        (3, vec![]),
+        (4, vec![(20, first.clone())]),
+        (4, vec![(1, first.clone()), (1, first.clone())]),
+        (4, vec![(4, first.clone()), (1, first.clone())]),
+        (4, vec![(0, first.clone()), (1, invalid)]),
+    ] {
+        out.push(1);
+        assert!(
+            Delta::encode_changes_into(base, revision, &changes, &mut out, Limits::default())
+                .is_err()
+        );
+        assert!(out.is_empty());
+    }
+    let changes = [(0, first)];
+    let good = Delta::encode_changes(base, 4, &changes).unwrap();
+    for limits in [
+        Limits {
+            max_rows: 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_frame_bytes: good.len() - 1,
+            ..Limits::default()
+        },
+    ] {
+        out.extend_from_slice(&good);
+        assert!(Delta::encode_changes_into(base, 4, &changes, &mut out, limits).is_err());
+        assert!(out.is_empty());
+    }
+}

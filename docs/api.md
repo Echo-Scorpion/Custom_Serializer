@@ -155,3 +155,14 @@ while let Some(mut parts) = input.next_rows::<Part>()? {
 A scan stops on its first error. `finish()` remembers that error and also checks an unread tail. A successful first read alone says nothing about later records. Dropping a scan skips validation of the unread tail. The final row is returned only after checking that all bytes have been consumed. Handle each result or use `finish()` before committing side effects.
 
 `FrameReader` holds one complete CSF1 frame in a reusable buffer. It accepts a blocking `std::io::Read`, including short reads. Clean EOF between frames returns `None`. Truncation, invalid framing or an I/O error ends the stream. A value error in a fully framed message leaves the next frame available. Configure timeouts on the transport. Use `next_frame()` for raw bytes when routing different schemas. This checks lengths and basic framing only. Apply the required typed decoder and limits separately.
+
+## Refresh a stable selection
+
+With the `delta` feature, `Snapshot::encode` adds a stream and revision to a full frame. Use `Snapshot::decode(expected_stream, bytes)` to open it. Authorize the stream independently. A snapshot of a different selection is a new stream even if it happens to have the same number of records.
+
+- A producer that knows all changed positions can retain just `snapshot.checkpoint()` and call `Delta::encode_changes(checkpoint, new_revision, &[(index, row)])`. Positions must be strictly increasing and zero-based. The resulting CSD1 message is identical to the one produced by comparing complete snapshots with these changes. Use `encode_changes_into` to keep the output allocation.
+- A producer with two complete snapshots can call `next.encode_since(&base, budget, layout, limits)`. At or below the change budget this returns a delta. Above the budget it returns a complete CSS1 snapshot. Errors propagate, including when a delta would exceed the specified byte limit. Use the full encoder directly if recovery is needed.
+- On receipt, `snapshot.refresh(&message)` accepts a delta for this exact base or a complete snapshot at a later revision. It returns `Refresh::Delta(count)` or `Refresh::Full`. Failed validation preserves every record and the previous revision. The original `apply` method still accepts only a delta.
+- For repeated updates use `refresh_reusing(message, &mut spare, limits)`. Keep the staging vector private to the same stream. On success it holds displaced records. On failure it is empty. A receiver that misses an update can request a newer full snapshot. Never retry a rejected packet under a different codec.
+
+Stream IDs and revisions are unsigned 64-bit values. Use a new stream before revision overflow. Revisions are monotonic within a stream and need not be consecutive.

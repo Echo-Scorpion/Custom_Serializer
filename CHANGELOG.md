@@ -5,6 +5,7 @@
 This preview keeps the v1 frame and delta formats. See [issue #2](https://github.com/Echo-Scorpion/Custom_Serializer/issues/2) for the scope.
 
 - Read concatenated frames and scan records under a one-record storage budget in all four layouts.
+- Write only changed rows from a checkpoint, bound discovery by a change budget and recover from a skipped delta with a complete snapshot.
 
 ## Private preview · 0.1.0
 

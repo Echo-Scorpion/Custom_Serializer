@@ -104,6 +104,17 @@ impl Layout {
         self.encode_into(rows, &mut out, Limits::default())?;
         Ok(out)
     }
+
+    #[cfg(feature = "delta")]
+    pub(crate) fn snapshot<'a, R: Record<'a>>(
+        self,
+        rows: &[R],
+        out: &mut Vec<u8>,
+        limits: Limits,
+        prefix: &[u8; 20],
+    ) -> Result<()> {
+        dispatch!(self, snapshot, R, rows, out, limits, prefix)
+    }
     /// Replace an output buffer. A failed write leaves the buffer empty.
     pub fn encode_into<'a, R: Record<'a>>(
         self,

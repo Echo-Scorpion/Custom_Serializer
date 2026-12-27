@@ -7,7 +7,7 @@ pub use bounded::BoundedText;
 #[cfg(feature = "delta")]
 mod delta;
 #[cfg(feature = "delta")]
-pub use delta::{Delta, Snapshot};
+pub use delta::{Checkpoint, Delta, Refresh, Snapshot};
 mod layout;
 pub use layout::{
     decode, decode_compatible, decode_compatible_with_limits, decode_into, decode_into_with_limits,
@@ -62,11 +62,18 @@ macro_rules! codec {
                 rows: &[R], out: &mut Vec<u8>, limits: Limits,
             ) -> Result<()> {
                 out.clear();
-                let result = wire::encode::<R, { Layout::$name as u8 }>(rows, out, limits);
+                let result = wire::encode::<R, { Layout::$name as u8 }, 0>(rows, out, limits, &[]);
                 if result.is_err() {
                     out.clear();
                 }
                 result
+            }
+
+            #[cfg(feature = "delta")]
+            pub(crate) fn snapshot<'a, R: Record<'a>>(
+                rows: &[R], out: &mut Vec<u8>, limits: Limits, prefix: &[u8; 20],
+            ) -> Result<()> {
+                wire::encode::<R, { Layout::$name as u8 }, 20>(rows, out, limits, prefix)
             }
 
             /// Decode a frame containing exactly one record without building

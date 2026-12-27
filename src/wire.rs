@@ -59,15 +59,16 @@ pub(crate) fn estimate(start: usize, count: usize, fields: usize, limits: Limits
         .min(limits.max_frame_bytes)
 }
 
-fn begin<'a, R: Record<'a>, const L: u8>(
+fn begin<'a, 'out, R: Record<'a>, const L: u8, const N: usize>(
     count: usize,
-    out: &mut Vec<u8>,
+    out: &'out mut Vec<u8>,
     limits: Limits,
-) -> Result<RowWriter<'_, L>> {
+    prefix: &[u8; N],
+) -> Result<RowWriter<'out, L>> {
     R::VALIDATION?;
     let fields = R::SCHEMA.fields;
     limits.check(count, fields.len())?;
-    let start = HEADER + 12 * fields.len();
+    let start = N + HEADER + 12 * fields.len();
     limits.frame(start)?;
     let capacity = if L == FIXED {
         let total = const { R::SCHEMA.fixed_width() }?
@@ -80,6 +81,7 @@ fn begin<'a, R: Record<'a>, const L: u8>(
         estimate(start, count, fields.len(), limits)
     };
     out.try_reserve(capacity)?;
+    out.extend_from_slice(prefix);
     header::<R, L>(count, out)?;
     out.resize(capacity, 0);
     Ok(RowWriter {
@@ -89,20 +91,21 @@ fn begin<'a, R: Record<'a>, const L: u8>(
     })
 }
 
-fn finish<const L: u8>(writer: RowWriter<'_, L>, start: usize) -> Result<()> {
+fn finish<const L: u8>(writer: RowWriter<'_, L>, start: usize, offset: usize) -> Result<()> {
     let out = writer.out;
     out.truncate(writer.cursor);
     let len = len32(out.len() - start)?;
-    out[20..HEADER].copy_from_slice(&len);
+    out[offset + 20..offset + HEADER].copy_from_slice(&len);
     Ok(())
 }
 
-pub(crate) fn encode<'a, R: Record<'a>, const L: u8>(
+pub(crate) fn encode<'a, R: Record<'a>, const L: u8, const N: usize>(
     rows: &[R],
     out: &mut Vec<u8>,
     limits: Limits,
+    prefix: &[u8; N],
 ) -> Result<()> {
-    let mut writer = begin::<R, L>(rows.len(), out, limits)?;
+    let mut writer = begin::<R, L, N>(rows.len(), out, limits, prefix)?;
     let start = writer.cursor;
     #[cfg(feature = "columnar")]
     if L == COLUMNAR {
@@ -113,7 +116,7 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8>(
             row.visit(&mut writer)?;
         }
     }
-    finish(writer, start)
+    finish(writer, start, N)
 }
 
 pub(crate) fn encode_iter<'a, R: Record<'a>, E: From<Error>, const L: u8>(
@@ -122,7 +125,7 @@ pub(crate) fn encode_iter<'a, R: Record<'a>, E: From<Error>, const L: u8>(
     limits: Limits,
 ) -> core::result::Result<(), E> {
     let count = rows.len();
-    let mut writer = begin::<R, L>(count, out, limits)?;
+    let mut writer = begin::<R, L, 0>(count, out, limits, &[])?;
     let start = writer.cursor;
     for _ in 0..count {
         let row = rows.next().ok_or(Error::Invalid("iterator length"))??;
@@ -131,7 +134,7 @@ pub(crate) fn encode_iter<'a, R: Record<'a>, E: From<Error>, const L: u8>(
     if rows.next().transpose()?.is_some() {
         return Err(Error::Invalid("iterator length").into());
     }
-    finish(writer, start).map_err(E::from)
+    finish(writer, start, 0).map_err(E::from)
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
