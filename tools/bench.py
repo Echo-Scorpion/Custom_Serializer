@@ -56,6 +56,17 @@ def page_cases():
                     yield "pages", n, f"{op}_{fraction}", codec
 
 
+def exclusive_cases():
+    for n in ("1", "200", "500", "4096"):
+        changes = ("all",) if n == "1" else ("sparse", "tenth", "all")
+        widths = ("same",) if n == "1" else ("same", "shift")
+        for codec in ("json", "postcard", "general", "compact"):
+            for fraction in changes:
+                for width in widths:
+                    for op in ("copy", "mutate", "staged", "apply"):
+                        yield "exclusive", n, f"{op}_{fraction}_{width}", codec
+
+
 def revision_cases():
     for n in ("1", "200", "500", "4096"):
         changes = ("none", "all") if n == "1" else ("none", "sparse", "tenth", "all")
@@ -66,10 +77,17 @@ def revision_cases():
 
 
 def fresh_page(operation):
-    return operation.replace("select_", "fresh_").replace("replace_", "rebuild_")
+    return (
+        operation.replace("select_", "fresh_")
+        .replace("replace_", "rebuild_")
+        .replace("mutate_", "copy_")
+        .replace("apply_", "staged_")
+    )
 
 
 def calls(key):
+    if key[0] == "exclusive" and key[1] != "1":
+        return {"sparse": 8, "tenth": 4, "all": 1}[key[2].split("_")[1]]
     if key[0] == "revisions" and key[1] != "1":
         return {"none": 96, "sparse": 16, "tenth": 8, "all": 1}[key[2].split("_")[1]]
     if key[0] == "index" and key[2] in ("lookup", "page", "serialize_page"):
@@ -164,6 +182,8 @@ def load_samples(path):
         cases = index_cases()
     elif all(key[0] == "pages" for key in data):
         cases = page_cases()
+    elif all(key[0] == "exclusive" for key in data):
+        cases = exclusive_cases()
     elif all(key[0] == "revisions" for key in data):
         cases = revision_cases()
     elif counts == {"1"}:
@@ -177,10 +197,16 @@ def load_samples(path):
     if set(data) != set(cases):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
-        if key[0] in ("pages", "revisions"):
+        if key[0] in ("pages", "revisions", "exclusive"):
             fresh = fresh_page(key[2])
             if sizes[key] != sizes[(*key[:2], fresh, key[3])]:
                 raise ValueError("prepared page length differs from fresh output")
+            if (
+                key[0] == "exclusive"
+                and sizes[key]
+                != sizes[(*key[:2], "copy_" + key[2].split("_", 1)[1], key[3])]
+            ):
+                raise ValueError("prepared patch length differs from a fresh patch")
             if (
                 fresh in ("fresh_sorted", "fresh_shuffled")
                 and sizes[key] != sizes[(*key[:2], "capture", key[3])]
@@ -257,7 +283,7 @@ def summarize(path, *, seen=None):
         post = medians.get((*key[:3], "postcard"))
         post_gain = median(post[t] / medians[key][t] for t in trials) if post else None
         extra = {}
-        if key[0] in ("pages", "revisions"):
+        if key[0] in ("pages", "revisions", "exclusive"):
             ref = (*key[:2], fresh_page(key[2]))
 
             def relative(times, codec, ref=ref, key=key):
@@ -266,12 +292,20 @@ def summarize(path, *, seen=None):
                 ]
                 return round(float(median(ratios)), 4)
 
-            extra = dict(
-                same_codec_x=relative(medians, key[3]),
-                same_codec_p95_x=relative(highs, key[3]),
-                fresh_json_x=relative(medians, "json"),
-                fresh_postcard_x=relative(medians, "postcard"),
-            )
+            if key[0] == "exclusive":
+                extra = dict(
+                    copy_x=relative(medians, key[3]),
+                    copy_p95_x=relative(highs, key[3]),
+                    copy_json_x=relative(medians, "json"),
+                    copy_postcard_x=relative(medians, "postcard"),
+                )
+            else:
+                extra = dict(
+                    same_codec_x=relative(medians, key[3]),
+                    same_codec_p95_x=relative(highs, key[3]),
+                    fresh_json_x=relative(medians, "json"),
+                    fresh_postcard_x=relative(medians, "postcard"),
+                )
         yield {
             "ownership": key[0],
             "rows": key[1],
@@ -297,6 +331,7 @@ def run(folder, runs, workload, offline):
         "--index": "serializer-index",
         "--pages": "serializer-pages",
         "--revisions": "serializer-pages",
+        "--exclusive": "serializer-pages",
     }.get(workload, "serializer-bench")
     cargo = [
         "cargo",
@@ -382,7 +417,7 @@ def compare(first, second):
         if codec in ("json", "postcard", "copy_frame", "clone_rows", "decoded"):
             continue
         group = model if model in ("update", "index") else "codec"
-        if model in ("pages", "revisions"):
+        if model in ("pages", "revisions", "exclusive"):
             group = model + "_" + operation.split("_")[0]
         if operation.startswith(("direct_", "vector_")):
             group = operation.split("_")[0]
@@ -413,6 +448,10 @@ def print_comparison(first, second):
         "pages_replace",
         "revisions_fresh",
         "revisions_select",
+        "exclusive_copy",
+        "exclusive_mutate",
+        "exclusive_staged",
+        "exclusive_apply",
     ):
         for size in ("1", "16", "200", "500", "4096", "all"):
             if (group, size) in counts:
@@ -423,6 +462,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--exclusive",
+        dest="workload",
+        action="store_const",
+        const="--exclusive",
+        help="Measure immutable and exclusive edits with equal or changing row widths",
+    )
     workload.add_argument(
         "--revisions",
         dest="workload",

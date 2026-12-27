@@ -1,5 +1,6 @@
 //! Preparing, selecting and replacing rows with equally prepared controls.
 //! All frames are compared to the corresponding ordinary writer before timing.
+mod exclusive;
 mod revisions;
 mod shared;
 
@@ -287,9 +288,12 @@ fn exercise(study: &Study, n: usize) {
 fn main() {
     let raw = std::env::args().skip(1).any(|s| s == "--raw");
     let changes = std::env::args().skip(1).any(|s| s == "--revisions");
+    let exclusive = std::env::args().skip(1).any(|s| s == "--exclusive");
     let study = Study::new(false, raw);
     for n in [1, 200, 500, 4096] {
-        if changes {
+        if exclusive {
+            exclusive::exercise(&study, n);
+        } else if changes {
             revisions::exercise(&study, n);
         } else {
             exercise(&study, n);

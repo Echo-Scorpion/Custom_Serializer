@@ -9,7 +9,7 @@ macro_rules! item {
         #[record(id=55,version=1)]
         pub(super) struct $name $(<$lt>)? {
             #[field(id=1,max_len=16)] code:$code,
-            #[field(id=2,max_len=48)] description:$description,
+            #[field(id=2,max_len=48)] pub(super) description:$description,
             #[field(id=3,max_len=16)] category:$category,
             #[field(id=4,max_len=8)] location:$location,
             #[field(id=5)] on_hand:f64,
@@ -78,6 +78,8 @@ impl Study {
 
     pub(super) fn time(&self, count: usize, ownership: &str, op: &str, mut cases: Vec<Timed<'_>>) {
         let batch = match count {
+            _ if ownership == "exclusive" && op.contains("_sparse_") => 8,
+            _ if ownership == "exclusive" && op.contains("_tenth_") => 4,
             _ if ownership == "revisions" && op.ends_with("_none") => 96,
             _ if ownership == "revisions" && op.ends_with("_sparse") => 16,
             _ if ownership == "revisions" && op.ends_with("_tenth") => 8,

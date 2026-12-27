@@ -491,6 +491,34 @@ class Conformance(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_exclusive_gates_distinguish_prepared_patches_and_row_width_changes(self):
+        records = []
+        for key in bench.exclusive_cases():
+            model, count, op, codec = key
+            for index in range(51 if count == "4096" else 101):
+                ns = 250 if codec == "json" else 200
+                if op.startswith(("mutate_", "apply_")):
+                    ns //= 10
+                records.append(
+                    [1, model, count, op, codec, 61, bench.calls(key), index, ns]
+                )
+        rows = self.report(records)
+        self.assertEqual(len(rows), 304)
+        paired = bench.compare(rows, rows)
+        self.assertEqual(paired["exclusive_apply", "all"], (38, 0, 0, 0))
+        self.assertEqual(paired["exclusive_mutate", "1"], (2, 0, 0, 0))
+        for r in rows:
+            if r["operation"].startswith(("mutate_", "apply_")):
+                self.assertEqual(r["copy_x"], 10)
+                self.assertEqual(r["copy_p95_x"], 10)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.report(records[:-1])
+        for r in records:
+            if r[3] == "apply_sparse_shift" and r[4] == "postcard":
+                r[5] += 2
+        with self.assertRaisesRegex(ValueError, "prepared"):
+            self.report(records)
+
     def test_revision_evidence_requires_all_matching_delta_writers(self):
         records = []
         for key in bench.revision_cases():

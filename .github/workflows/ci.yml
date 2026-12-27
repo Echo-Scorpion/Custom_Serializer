@@ -92,6 +92,8 @@ jobs:
           python tools/bench.py --verify target/pages-smoke
           python tools/bench.py --revisions --runs 1 --output target/revisions-smoke
           python tools/bench.py --verify target/revisions-smoke
+          python tools/bench.py --exclusive --runs 1 --output target/exclusive-smoke
+          python tools/bench.py --verify target/exclusive-smoke
       - run: python tools/interop.py --typecheck
       - name: Rehearse a portable distribution
         run: python tools/build.py --fast-json --browser chrome --output target/portable

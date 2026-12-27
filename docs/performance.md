@@ -2,6 +2,17 @@
 
 The target is at least 10× for each operation against a named baseline. Track each size and ownership model separately. Faster serialization alone cannot establish the time to query, transfer and display a page.
 
+## Measuring exclusive updates
+
+Use `python tools/bench.py --exclusive --runs 10 --output target/edits` and verify with `python tools/bench.py --verify target/edits`. Repeat with a new directory and use `--compare` on both. The benchmark alternates two revisions and checks all bytes in both directions against ordinary encoding. JSON and Postcard keep their own encoded rows and offsets and can also overwrite equal-width rows. The operation excludes discovery of changed positions, transfer and rendering.
+
+| Preparation charged | Immutable version | Exclusive version |
+|---|---|---|
+| Encode the changed records each call | `copy` | `mutate` |
+| Apply an existing encoded patch | `staged` | `apply` |
+
+In `same`, every changed row keeps its length. In `shift`, lengths change in pairs while the total stays constant. The byte count is the size of the final encoded batch. `speedup` and `postcard_x` compare matching ownership and preparation. `copy_x` compares with the immutable operation in the same format. Read these separately to identify gains from exclusive ownership.
+
 ## Prepared selections and replacements in 0.3
 
 Prepare a batch when several requests can reuse it. In two separate studies a shuffled 200-row General selection took **2.55 / 2.70 µs**. It was 43.14 / 43.07× as fast as writing fresh JSON. Against an equally prepared JSON producer it ran at **0.98 / 0.96×**. Reuse accounts for most of the first comparison. A caller serving one small page still has to pay the initial capture cost.
