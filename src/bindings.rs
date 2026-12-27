@@ -39,6 +39,7 @@ impl Bindings {
              export type Row = {\n",
         );
         let mut names = String::new();
+        let mut assignments = String::new();
         let mut seen = std::collections::BTreeSet::new();
         for (field, &name) in fields.iter().zip(R::FIELD_NAMES) {
             if matches!(name, "" | "__proto__" | "constructor" | "prototype")
@@ -70,6 +71,18 @@ impl Bindings {
             };
             writeln!(python, "    {quoted}: {start}{py}{none}{end},").unwrap();
             writeln!(typescript, "  {quoted}{optional}: {ts}{null};").unwrap();
+            // Literal property stores avoid a dictionary lookup per field.
+            // The runtime still checks every cell against the trusted schema.
+            if field.mode == Mode::Optional {
+                writeln!(assignments, "  {{\n    const value = next();").unwrap();
+                writeln!(
+                    assignments,
+                    "    if (value !== undefined) row[{quoted}] = value as {ts} | null;\n  }}"
+                )
+                .unwrap();
+            } else {
+                writeln!(assignments, "  row[{quoted}] = next() as {ts}{null};").unwrap();
+            }
         }
         python.push_str("})\n\ncodec: NamedCodec[Row] = NamedCodec(bytes.fromhex(\n");
         typescript.push_str("};\n\nexport const codec = new NamedCodec<Row>(new Uint8Array([\n");
@@ -87,7 +100,7 @@ impl Bindings {
             typescript.push('\n');
         }
         writeln!(python, "), (\n{names}))").unwrap();
-        writeln!(typescript, "]), [\n{names}]);").unwrap();
+        writeln!(typescript, "]), [\n{names}], (next) => {{\n  const row = {{}} as Row;\n{assignments}  return row;\n}});").unwrap();
         Ok(Self {
             template,
             python,

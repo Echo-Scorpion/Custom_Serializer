@@ -88,13 +88,16 @@ function minimum(f: Field, layout: number) {
     return 1;
   return f.kind >= Kind.Text ? 4 : size(f);
 }
+function counts(s: Schema, n: number) {
+  uint(n, 100000);
+  check(n * s.fields.length <= 1_000_000, "cell limit");
+}
 function limits(s: Schema, n: number, layout: number) {
   uint(layout, 4, 1);
   uint(s.id, 0xffffffff, 1);
   uint(s.version, 0xffffffff, 1);
   uint(s.fields.length, 1024, 1);
-  uint(n, 100000);
-  check(n * s.fields.length <= 1_000_000, "cell limit");
+  counts(s, n);
   let prev = 0,
     width = 0;
   for (const f of s.fields) {
@@ -159,13 +162,43 @@ class Reader {
     }
     throw new RangeError("varint");
   }
+  // Short ASCII keys and codes need no per-string view or decoder call.
+  // A high bit anywhere takes the same fatal UTF-8 path as long strings.
+  text(n: number): string {
+    const p = this.skip(n),
+      end = p + n;
+    const b = this.b;
+    if (n <= 32) {
+      let i = p,
+        mask = 0;
+      for (; i + 4 <= end; i += 4) mask |= this.dv.getUint32(i, true);
+      for (; i < end; ++i) mask |= b[i];
+      if ((mask & 0x80808080) === 0) {
+        let s = "";
+        i = p;
+        for (; i + 8 <= end; i += 8)
+          s += String.fromCharCode(
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+          );
+        for (; i < end; i++) s += String.fromCharCode(b[i]);
+        return s;
+      }
+    }
+    return utf8.decode(b.subarray(p, end));
+  }
   value(f: Field, layout: number): Cell {
     const k = f.kind;
     if (k >= 12) {
       const n = layout === 4 ? Number(this.variable()) : this.word();
       check(n <= maxValue && (!f.maxLen || n <= f.maxLen), "value length");
-      const b = this.take(n);
-      return k === 12 ? utf8.decode(b) : Uint8Array.from(b);
+      return k === 12 ? this.text(n) : Uint8Array.from(this.take(n));
     }
     if (k <= 8 && layout === 4) {
       const encoded = this.variable();
@@ -253,10 +286,45 @@ export function decode(s: Schema, input: Uint8Array): Row[] {
   return decodeRows(s, input);
 }
 
+type BuildRow<T> = (next: () => Cell | undefined) => T;
+interface GeneralPlan {
+  template: DataView;
+  minimum: number;
+  build?: BuildRow<object> | undefined;
+}
+
+function plannedRows(
+  s: Schema,
+  body: Reader,
+  n: number,
+  build: BuildRow<object>,
+) {
+  const rows: Record<string, Cell>[] = [];
+  const fields = s.fields;
+  let index = -1;
+  const next = () => {
+    const i = index;
+    index = -1; // A failed read cannot be caught and skipped by the constructor.
+    check(i >= 0 && i < fields.length, "extra cell");
+    const value = body.cell(fields[i], Layout.General);
+    index = i + 1;
+    return value;
+  };
+  for (let i = 0; i < n; i++) {
+    index = 0;
+    rows.push(build(next) as Record<string, Cell>);
+    check(index === fields.length, "incomplete row");
+    index = -1;
+  }
+  body.end();
+  return rows;
+}
+
 function decodeRows(
   s: Schema,
   input: Uint8Array,
   names?: readonly string[],
+  plan?: GeneralPlan,
 ): Record<string, Cell>[] {
   check(input.length <= maxBytes, "byte limit");
   const r = new Reader(input);
@@ -271,22 +339,40 @@ function decodeRows(
   );
   const n = r.word(),
     len = r.word();
-  const fixedSize = limits(s, n, layout);
-  if (layout === Layout.Fixed) check(len === fixedSize, "fixed payload length");
-  for (const f of s.fields) {
+  if (plan && layout === Layout.General) {
+    counts(s, n);
+    const end = plan.template.byteLength;
     check(
-      r.short() === f.id &&
-        r.byte() === f.kind &&
-        r.byte() === (f.mode ?? 0) &&
-        r.word() === (f.maxLen ?? 0) &&
-        r.word() === (f.tag ?? 0),
-      "descriptor",
+      end + len === input.length && len >= n * plan.minimum,
+      "frame length",
+    );
+    for (let offset = 24; offset < end; offset += 4) {
+      check(
+        r.dv.getUint32(offset, true) === plan.template.getUint32(offset, true),
+        "descriptor",
+      );
+    }
+    r.at = end;
+    if (plan.build) return plannedRows(s, r, n, plan.build);
+  } else {
+    const fixedSize = limits(s, n, layout);
+    if (layout === Layout.Fixed)
+      check(len === fixedSize, "fixed payload length");
+    for (const f of s.fields) {
+      check(
+        r.short() === f.id &&
+          r.byte() === f.kind &&
+          r.byte() === (f.mode ?? 0) &&
+          r.word() === (f.maxLen ?? 0) &&
+          r.word() === (f.tag ?? 0),
+        "descriptor",
+      );
+    }
+    check(
+      len >= n * s.fields.reduce((sum, f) => sum + minimum(f, layout), 0),
+      "cell count",
     );
   }
-  check(
-    len >= n * s.fields.reduce((sum, f) => sum + minimum(f, layout), 0),
-    "cell count",
-  );
   const body = new Reader(r.take(len));
   r.end();
   const cols: Reader[] = [];
@@ -537,6 +623,7 @@ function readDelta<T extends object>(
   snapshot: Snapshot<T>,
   bytes: Uint8Array,
   names?: readonly string[],
+  plan?: GeneralPlan,
 ): Snapshot<T> {
   check(bytes.length <= maxBytes, "byte limit");
   const r = new Reader(bytes);
@@ -555,7 +642,8 @@ function readDelta<T extends object>(
     throw new SnapshotMismatch("incompatible delta");
   }
   check(n <= count, "delta count");
-  limits(schema, count, 1);
+  if (plan) counts(schema, count);
+  else limits(schema, count, 1);
   const indices: number[] = [];
   for (let i = 0; i < n; i++) {
     const index = r.word();
@@ -569,7 +657,7 @@ function readDelta<T extends object>(
       view(frame).getUint32(16, true) === n,
     "delta layout",
   );
-  const changes = decodeRows(schema, frame, names) as T[];
+  const changes = decodeRows(schema, frame, names, plan) as T[];
   const rows = snapshot.rows.slice();
   for (const [i, index] of indices.entries()) rows[index] = changes[i];
   return { stream, revision, rows };
@@ -579,8 +667,23 @@ function readDelta<T extends object>(
 export class NamedCodec<T extends object = Record<string, Cell>> {
   readonly #schema: Schema;
   readonly #names: readonly string[];
-  constructor(template: Uint8Array, names: readonly string[]) {
+  readonly #plan: GeneralPlan;
+  /** The optional trusted constructor is emitted by Rust for General reads.
+   * It consumes every checked cell in ID order synchronously, once per row. */
+  constructor(
+    template: Uint8Array,
+    names: readonly string[],
+    build?: BuildRow<T>,
+  ) {
     this.#schema = schemaFromTemplate(template);
+    this.#plan = {
+      template: view(Uint8Array.from(template)),
+      minimum: this.#schema.fields.reduce(
+        (n, f) => n + minimum(f, Layout.General),
+        0,
+      ),
+      build,
+    };
     check(
       Array.isArray(names) && names.length === this.#schema.fields.length,
       "name count",
@@ -603,7 +706,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   }
 
   decode(frame: Uint8Array): T[] {
-    return decodeRows(this.#schema, frame, this.#names) as T[];
+    return decodeRows(this.#schema, frame, this.#names, this.#plan) as T[];
   }
 
   /** Send a complete page. Stream membership and ordering must stay stable. */
@@ -689,7 +792,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       refresh: (data: Uint8Array) => {
         if (data.length >= 4 && view(data).getUint32(0, true) === 0x31445343) {
           return this.#page(
-            readDelta(this.#schema, snapshot, data, this.#names),
+            readDelta(this.#schema, snapshot, data, this.#names, this.#plan),
           );
         }
         return this.#full(stream, data, checkpoint);

@@ -31,6 +31,48 @@ for (const layout of Object.values(Layout)) {
 }
 console.log("Named records match ID records in every layout");
 
+// A generated row constructor only receives checked cells. Replacing it with
+// stale code that reads too many or too few cells must fail at the row boundary.
+let built = 0;
+const mapped = new NamedCodec(template, names, (next) => {
+  built++;
+  const row = { sku: next(), stock: next(), ready: next() };
+  const raw = next();
+  if (raw !== undefined) row.raw = raw;
+  return row;
+});
+const strings = [
+  "",
+  "\0a\x7f",
+  "\ufeff",
+  "最高",
+  "é",
+  "😀",
+  "01234567",
+  "A🔥x",
+];
+const textRows = strings.map((sku) => ({ ...records[0], sku }));
+const wire = codec.encode(textRows);
+assert.deepEqual(mapped.decode(wire), textRows);
+assert.equal(built, textRows.length);
+for (const consume of [0, 3, 5]) {
+  const stale = new NamedCodec(template, names, (next) => {
+    for (let i = 0; i < consume; i++) next();
+    return {};
+  });
+  assert.throws(() => stale.decode(wire), RangeError);
+}
+const badText = codec.encode([{ ...records[0], sku: "abc" }]);
+badText[24 + 4 * 12 + 4 + 2] = 0x80;
+assert.throws(() => mapped.decode(badText));
+const badDescriptor = wire.slice();
+badDescriptor[24 + 12 + 8] ^= 1;
+assert.throws(() => mapped.decode(badDescriptor), RangeError);
+const original = Buffer.from(template);
+const strict = new NamedCodec(original, names);
+original.fill(0);
+assert.deepEqual(strict.decode(wire), textRows);
+
 for (const key of [
   "",
   1,

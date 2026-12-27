@@ -38,6 +38,13 @@ fn generated_modules_expose_named_types_for_the_same_portable_template() {
     assert!(files.python.contains("\"available\": bool | None"));
     assert!(files.typescript.contains("\"note\"?: Uint8Array | null"));
     assert!(files.typescript.contains("\"revision\": bigint"));
+    assert!(files.typescript.contains("row[\"partNumber\"] = next()"));
+    assert!(files
+        .typescript
+        .contains("row[\"available\"] = next() as boolean | null;"));
+    assert!(files
+        .typescript
+        .contains("if (value !== undefined) row[\"note\"]"));
     assert!(!files.typescript.contains("sku"));
     assert_eq!(files, Bindings::for_record::<Mapping>().unwrap());
 }
