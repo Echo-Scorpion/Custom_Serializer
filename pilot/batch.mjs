@@ -16,20 +16,29 @@ const shuffle = shuffler(run);
 const service = relay(process.argv[2], process.argv[3]);
 try {
   const cases = [];
-  for (const [n, width] of scenarios) {
+  for (const [n, initial, width] of scenarios) {
     const ref = await service.request(Writer.JSON, Workload.OPEN, n, 0, 17);
     const { rows } = openJson(ref.body, n);
     const first = render(rows, 0);
     const last = render(rows);
     for (const [name, writer] of Object.entries(routes)) {
-      cases.push({ n, width, writer, name, rows, first, last });
+      cases.push({ n, initial, width, writer, name, rows, first, last });
     }
   }
   const batch = [];
   for (let index = -warmups; index < samples; index++) {
     shuffle(cases);
-    for (const { n, width, writer, name, rows, first, last } of cases) {
-      const result = await collect(service, writer, n, width);
+    for (const {
+      n,
+      initial,
+      width,
+      writer,
+      name,
+      rows,
+      first,
+      last,
+    } of cases) {
+      const result = await collect(service, writer, n, width, initial);
       if (
         result.firstHtml !== first ||
         result.lastHtml !== last ||
@@ -42,6 +51,7 @@ try {
           [
             run,
             n,
+            initial,
             width,
             name,
             index,

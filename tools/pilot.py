@@ -99,12 +99,12 @@ def check(app, relay, env):
     )
 
 
-def measure(app, relay, env, opt):
+def measure(app, relay, env, opt, output, *, batch):
     design = dict(
         runs=opt.runs, samples=opt.samples, native=opt.native, fast=opt.fast_json
     )
-    study = batch_results if opt.batch else pilot_results
-    program = "batch.mjs" if opt.batch else "bench.mjs"
+    study = batch_results if batch else pilot_results
+    program = "batch.mjs" if batch else "bench.mjs"
     plan = dict(
         scenarios=study.scenarios(),
         routes=study.routes(opt.native, opt.fast_json),
@@ -132,10 +132,9 @@ def measure(app, relay, env, opt):
         else None,
         extra=extra,
     )
-    if opt.batch:
+    if batch:
         info["study"] = "batch"
-    output = opt.output.resolve()
-    staged = app.parent / "measured"
+    staged = app.parent / ("grouped" if batch else "measured")
     staged.mkdir()
     with (
         (staged / "samples.csv.gz").open("wb") as raw,
@@ -186,9 +185,9 @@ def main():
     p.add_argument("--runs", type=int, default=10)
     p.add_argument("--samples", type=int, default=51)
     p.add_argument(
-        "--batch",
-        action="store_true",
-        help="Compare serial and grouped range requests when measuring",
+        "--batch-output",
+        type=Path,
+        help="Compare serial and grouped range requests in a new directory",
     )
     p.add_argument(
         "--demo",
@@ -209,11 +208,9 @@ def main():
         "--verify", type=Path, help="Recompute an existing study without building"
     )
     opt = p.parse_args()
-    if opt.batch and not opt.output:
-        p.error("--batch requires --output")
     if opt.verify or opt.compare:
-        if opt.demo:
-            p.error("use --demo when running the pilot")
+        if opt.demo or opt.batch_output:
+            p.error("choose either verification or a new pilot run")
         if opt.verify:
             pilot_results.verify(opt.verify)
         else:
@@ -223,12 +220,17 @@ def main():
         p.error("--demo requires a new .html file")
     if not 1 <= opt.runs <= 20 or not 1 <= opt.samples <= 1001:
         p.error("use 1..20 runs and 1..1001 samples")
-    if opt.output and opt.output.exists():
-        p.error("choose a new output directory")
+    destinations = [p.resolve() for p in (opt.output, opt.batch_output, opt.demo) if p]
+    for i, path in enumerate(destinations):
+        if path.exists() or any(
+            path.is_relative_to(other) or other.is_relative_to(path)
+            for other in destinations[:i]
+        ):
+            p.error("choose separate, new paths for each output")
     if opt.native and not opt.packages:
         p.error("--native requires --packages")
-    if opt.fast_json and not opt.output:
-        p.error("--fast-json requires --output")
+    if opt.fast_json and not (opt.output or opt.batch_output):
+        p.error("--fast-json requires --output or --batch-output")
     os.environ.setdefault("CARGO_BUILD_JOBS", "1")
     relay = build_relay(opt.debug, opt.offline)
     env = {
@@ -247,10 +249,12 @@ def main():
         check(app, relay, env)
         if opt.demo:
             demo.write(app, opt.demo, env)
+        if opt.fast_json:
+            env["PILOT_EXTRA_JSON"] = "1"
         if opt.output:
-            if opt.fast_json:
-                env["PILOT_EXTRA_JSON"] = "1"
-            measure(app, relay, env, opt)
+            measure(app, relay, env, opt, opt.output.resolve(), batch=False)
+        if opt.batch_output:
+            measure(app, relay, env, opt, opt.batch_output.resolve(), batch=True)
 
 
 if __name__ == "__main__":

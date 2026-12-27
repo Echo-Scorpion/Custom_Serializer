@@ -28,7 +28,11 @@ COMPARISONS = (
     ("docs/measurements/index-primary", "docs/measurements/index-repeat"),
 )
 STUDIES = tuple(study for pair in COMPARISONS for study in pair)
-PILOTS = ("docs/measurements/pilot-primary", "docs/measurements/pilot-repeat")
+PILOT_COMPARISONS = (
+    ("docs/measurements/pilot-primary", "docs/measurements/pilot-repeat"),
+    ("docs/measurements/batch-primary", "docs/measurements/batch-repeat"),
+)
+PILOTS = tuple(study for pair in PILOT_COMPARISONS for study in pair)
 TIMINGS = {study + "/samples.csv.gz" for study in (*STUDIES, *PILOTS)}
 
 # Ship just the source required to build, test, benchmark and use the library.
@@ -57,6 +61,7 @@ FILES = (
         "docs/format.md",
         "docs/performance.md",
         "docs/pilot.md",
+        "docs/batching.md",
         "docs/development.md",
         "docs/verification.md",
         "bindings/README.md",
@@ -64,6 +69,9 @@ FILES = (
         "bindings/tests/consumer.mjs",
         "bindings/tests/shapes.ts",
         "pilot/bench.mjs",
+        "pilot/batch.mjs",
+        "pilot/ranges.mjs",
+        "pilot/sampling.mjs",
         "pilot/capture.py",
         "pilot/inventory.html",
         "pilot/inventory.css",
@@ -286,12 +294,13 @@ def build(temp, offline, dirty):
             env=env,
             check=True,
         )
-    subprocess.run(
-        [sys.executable, "-B", "tools/pilot.py", "--compare", *PILOTS],
-        cwd=source,
-        env=env,
-        check=True,
-    )
+    for pair in PILOT_COMPARISONS:
+        subprocess.run(
+            [sys.executable, "-B", "tools/pilot.py", "--compare", *pair],
+            cwd=source,
+            env=env,
+            check=True,
+        )
     for command in (
         "bench",
         "build",

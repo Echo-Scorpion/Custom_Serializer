@@ -179,15 +179,16 @@ class BatchingEvidence(unittest.TestCase):
         from tools import batch_results
 
         rows = []
-        for count, width in (
-            (1, 1),
-            (16, 1),
-            (16, 16),
-            (200, 1),
-            (200, 16),
-            (200, 200),
+        for count, initial, width in (
+            (1, 1, 1),
+            (16, 1, 1),
+            (16, 16, 16),
+            (200, 1, 1),
+            (200, 16, 16),
+            (200, 16, 184),
+            (200, 200, 200),
         ):
-            calls = (count + width - 1) // width
+            calls = 1 + (count - initial + width - 1) // width
             for name, cost in (("json", 20), ("general", 10)):
                 for i in range(3):
                     size = count * 100 + 200 * calls
@@ -196,6 +197,7 @@ class BatchingEvidence(unittest.TestCase):
                         (
                             1,
                             count,
+                            initial,
                             width,
                             name,
                             i,
@@ -214,7 +216,9 @@ class BatchingEvidence(unittest.TestCase):
             )
 
         summary = report(rows)
-        self.assertEqual(len(summary), 12)
+        self.assertEqual(len(summary), 14)
+        split = next(x for x in summary if x["chunk"] == 184)
+        self.assertEqual((split["initial"], split["calls"]), (16, 2))
         last = next(
             x
             for x in summary
@@ -229,7 +233,15 @@ class BatchingEvidence(unittest.TestCase):
         for damaged in (rows[:-1], [*rows, rows[0]]):
             with self.assertRaises(ValueError):
                 report(damaged)
-        for index, value in ((5, 2), (6, -1), (7, 4), (8, 9), (9, 500), (10, 1)):
+        for index, value in (
+            (2, 0),
+            (6, 2),
+            (7, -1),
+            (8, 4),
+            (9, 9),
+            (10, 500),
+            (11, 1),
+        ):
             changed = list(rows[0])
             changed[index] = value
             with self.subTest(index=index), self.assertRaises(ValueError):
@@ -499,10 +511,13 @@ class Distribution(unittest.TestCase):
 
     def test_all_comparisons_ship_table_and_raw_samples(self):
         included = set(package.source_list())
-        for study in ("pilot-primary", "pilot-repeat"):
+        for study in ("pilot-primary", "pilot-repeat", "batch-primary", "batch-repeat"):
             for name in ("summary.csv", "study.json", "samples.csv.gz"):
                 self.assertIn(f"docs/measurements/{study}/{name}", included)
         self.assertIn("bindings/python/stress_vectors.py", included)
+        for name in ("batch.mjs", "sampling.mjs", "ranges.mjs"):
+            self.assertIn(f"pilot/{name}", included)
+        self.assertIn("docs/batching.md", included)
         for study in (
             "primary",
             "repeat",

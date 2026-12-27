@@ -10,11 +10,21 @@ else:
     from evidence import check_design, record_run, typical
     from pilot_protocol import STREAMS, Writer
 
-HEADER = "run rows chunk route sample calls bytes wire_bytes first_ns viewport_ns total_ns".split()
+HEADER = "run rows initial chunk route sample calls bytes wire_bytes first_ns viewport_ns total_ns".split()
 
 
 def scenarios():
-    return [(count, width) for count in STREAMS for width in STREAMS if width <= count]
+    regular = [
+        (count, width, width)
+        for count in STREAMS
+        for width in STREAMS
+        if width <= count
+    ]
+    return [*regular, (200, 16, 184)]
+
+
+def requests(count, initial, width):
+    return 1 + (count - initial + width - 1) // width
 
 
 def routes(native, fast):
@@ -28,22 +38,35 @@ def routes(native, fast):
 def summarize(rows, *, runs, samples, native, fast, seen=None):
     check_design(runs, samples, native, fast)
     writers = routes(native, fast)
-    expected = {(n, width, name) for n, width in scenarios() for name in writers}
+    expected = {(*case, name) for case in scenarios() for name in writers}
     series = defaultdict(dict)
     sizes = {}
-    for run, n, width, name, i, calls, size, wire, first, viewport, total in rows:
-        key = (n, width, name)
+    for (
+        run,
+        n,
+        initial,
+        width,
+        name,
+        i,
+        calls,
+        size,
+        wire,
+        first,
+        viewport,
+        total,
+    ) in rows:
+        key = (n, initial, width, name)
         if (
             key not in expected
             or not 1 <= run <= runs
             or not 0 <= i < samples
-            or calls != (n + width - 1) // width
+            or calls != requests(n, initial, width)
             or not calls <= size <= calls * (1 << 20)
             or wire != size + 36 * calls
             or not 0 < first <= viewport <= total
         ):
             raise ValueError(f"invalid range sample {key}")
-        if sizes.setdefault((n, width, name == "general"), size) != size:
+        if sizes.setdefault((n, calls, name == "general"), size) != size:
             raise ValueError("changed range payload size")
         group = series[run, key]
         if i in group:
@@ -66,10 +89,10 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
 
     summary = []
     for key in sorted(expected):
-        n, width, name = key
-        size = sizes[n, width, name == "general"]
-        calls = (n + width - 1) // width
-        if width > 1 and size >= sizes[n, 1, name == "general"]:
+        n, initial, width, name = key
+        calls = requests(n, initial, width)
+        size = sizes[n, calls, name == "general"]
+        if calls < n and size >= sizes[n, n, name == "general"]:
             raise ValueError("grouped ranges should remove repeated headers")
         observed = [stats[run, key] for run in trials]
         times = {
@@ -81,20 +104,22 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
             )
         }
 
-        def gains(control, chunk, metric=2, n=n, observed=observed):
+        def gains(control, metric=2, *, plan=key[:3], observed=observed):
             return [
-                stats[run, (n, chunk, control)][metric] / observed[run - 1][metric]
+                stats[run, (*plan, control)][metric] / observed[run - 1][metric]
                 for run in trials
             ]
 
         def ratio(values):
             return f"{float(typical(values)):.4f}"
 
-        serial = gains(name, 1)
-        json = gains("json", width)
+        individual = (n, 1, 1)
+        serial = gains(name, plan=individual)
+        json = gains("json")
         summary.append(
             dict(
                 rows=n,
+                initial=initial,
                 chunk=width,
                 route=name,
                 calls=calls,
@@ -102,12 +127,12 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
                 wire_bytes=size + 36 * calls,
                 **times,
                 vs_serial=ratio(serial),
-                p95_vs_serial=ratio(gains(name, 1, 3)),
-                first_vs_serial=ratio(gains(name, 1, 0)),
-                viewport_vs_serial=ratio(gains(name, 1, 1)),
+                p95_vs_serial=ratio(gains(name, 3, plan=individual)),
+                first_vs_serial=ratio(gains(name, 0, plan=individual)),
+                viewport_vs_serial=ratio(gains(name, 1, plan=individual)),
                 vs_json=ratio(json),
-                vs_orjson=ratio(gains("orjson", width)) if fast else "",
-                vs_msgspec=ratio(gains("msgspec", width)) if fast else "",
+                vs_orjson=ratio(gains("orjson")) if fast else "",
+                vs_msgspec=ratio(gains("msgspec")) if fast else "",
                 serial_ge10_runs=sum(g >= 10 for g in serial),
                 serial_ge10=int(typical(serial) >= 10),
                 median_ge10=int(typical(json) >= 10),
@@ -119,7 +144,10 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
 def compare(left, right):
     pairs = list(zip(left, right, strict=True))
     for a, b in pairs:
-        if any(a[k] != b[k] for k in ("rows", "chunk", "route", "bytes", "wire_bytes")):
+        if any(
+            a[k] != b[k]
+            for k in ("rows", "initial", "chunk", "route", "bytes", "wire_bytes")
+        ):
             raise ValueError("different range workloads")
     for label, eligible, flag in (
         (

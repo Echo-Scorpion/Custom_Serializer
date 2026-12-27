@@ -18,6 +18,24 @@ try {
     ) => service.request(writer, mode, count, changed, revision);
     const initial = openJson((await request(Writer.JSON)).body, count);
     for (const writer of [Writer.JSON, Writer.GENERAL]) {
+      if (count === 200) {
+        const chunks = [];
+        const observed = {
+          request(route, mode, size, start, revision) {
+            chunks.push([start, size]);
+            return service.request(route, mode, size, start, revision);
+          },
+        };
+        const split = await collect(observed, writer, count, 184, 16);
+        assert.deepEqual(chunks, [
+          [0, 16],
+          [16, 184],
+        ]);
+        assert.equal(split.calls, 2);
+        assert.deepEqual(split.rows, initial.rows);
+        assert.equal(split.firstHtml, render(initial.rows, 0));
+        assert.equal(split.lastHtml, render(initial.rows));
+      }
       for (const width of [1, 16, 200].filter((n) => n <= count)) {
         const result = await collect(service, writer, count, width);
         assert.equal(result.calls, Math.ceil(count / width));

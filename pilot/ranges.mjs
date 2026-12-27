@@ -6,13 +6,16 @@ import { render } from "./view.mjs";
 
 const now = process.hrtime.bigint;
 
-export async function collect(service, writer, count, width) {
+export async function collect(service, writer, count, width, initial = width) {
   if (
     !Number.isInteger(count) ||
     !Object.hasOwn(streams, count) ||
     !Number.isInteger(width) ||
     width < 1 ||
-    width > count
+    width > count ||
+    !Number.isInteger(initial) ||
+    initial < 1 ||
+    initial > count
   )
     throw new RangeError("Invalid range plan");
   const revision = 17;
@@ -21,8 +24,8 @@ export async function collect(service, writer, count, width) {
   let first, viewport, firstHtml;
   let bytes = 0,
     calls = 0;
-  for (let start = 0; start < count; start += width) {
-    const size = Math.min(width, count - start);
+  for (let start = 0; start < count; ) {
+    const size = Math.min(start === 0 ? initial : width, count - start);
     const expected = rangeBase + (start << 8) + size;
     const { body } = await service.request(
       writer,
@@ -45,6 +48,7 @@ export async function collect(service, writer, count, width) {
       firstHtml = render(rows, 0);
       viewport = now() - began;
     }
+    start += size;
   }
   // No partially loaded page escapes when a later range fails.
   const lastHtml = count > 16 ? render(rows) : firstHtml;
