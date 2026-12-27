@@ -27,6 +27,21 @@ next_page = current.refresh(update)
 assert next_page.rows[0]["quantity"] == 9
 ```
 
+For repeated selections the Python producer can retain a General frame and row offsets. Capture the entire source once. Positions are zero-based and follow the application's authorized order.
+
+```python
+batch = codec.prepare(rows)
+assert batch.select([0]) == codec.encode(rows)
+pages = batch.pages([0])
+assert pages.frame(0, 1) == batch.select([0])
+packet = pages.snapshot(884, 7, 0, 1)
+assert packet == batch.snapshot(884, 7, [0])
+```
+
+Pass a list, tuple or range of positions. Descending positions and repeats are valid. Page bounds are strict half-open intervals. A page with `start > stop`, a negative position, a boolean or an out-of-bounds index raises `ValueError`. Keep inputs stable during preparation. Changing the original dictionaries afterwards has no effect on captured values. Invalidate the capture on a source change, recheck authorization before serving any page and assign each distinct page or authority its own stream. Avoid caching many selections without a memory budget.
+
+Preparation visits all records even for a one-record request. Keep the ordinary encoder for one-off requests. The capture retains the encoded bytes and one four-byte offset per record, plus an initial offset in portable Python. The native writer may keep spare capacity. Each reusable order also holds one machine word per position in the extension or a tuple of Python integer references in the portable client. Both paths enforce the portable frame limits and produce ordinary frames and snapshots readable by the existing TypeScript consumer.
+
 ```ts
 import { codec } from "./part.ts";
 

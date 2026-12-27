@@ -29,6 +29,9 @@ def main():
         assert codec.snapshot(915, 17, original, layout) == prefix + frames[name]
         assert codec.open(915, prefix + frames[name]).rows == tuple(original)
     first = codec.open(915, prefix + frames["General"])
+    batch = codec.prepare(original)
+    assert batch.select([2, 0, 2]) == codec.encode([original[i] for i in (2, 0, 2)])
+    Path("prepared.bin").write_bytes(batch.snapshot(916, 2**64 - 1, (2, 0, 2)))
     updated = {**original[1], "note": "Revised"}
     assert codec.changes(first.checkpoint, 19, [(1, updated)]) == frames["Delta"]
     assert first.refresh(frames["Delta"]).rows[1] == updated

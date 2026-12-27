@@ -25,6 +25,20 @@ GOOD = {
 
 
 class NativeCodecTests(unittest.TestCase):
+    def test_prepared_copies_match_both_clients_and_preserve_the_original(self):
+        native = NamedCodec(TEMPLATE, NAMES, backend="native")
+        portable = native.with_backend("portable")
+        rows = [GOOD, {**GOOD, "bytes": None}, {**GOOD, "bytes": b"test"}]
+        batch = native.prepare(rows)
+        order = [2, 2, 1, 0]
+        selected = [rows[i] for i in order]
+        self.assertEqual(batch.select(order), portable.encode(selected))
+        self.assertEqual(
+            batch.snapshot(2**64 - 1, 9, order),
+            portable.snapshot(2**64 - 1, 9, selected),
+        )
+        self.assertEqual(batch.select(range(3)), native.encode(rows))
+
     def test_optional_backend_preserves_all_values_and_returns_owned_bytes(self):
         portable = NamedCodec(TEMPLATE, NAMES, backend="portable")
         native = NamedCodec(TEMPLATE, NAMES, backend="native")

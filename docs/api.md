@@ -155,6 +155,30 @@ assert_eq!(page, General::encode(&batch[1..])?);
 
 Both `copy_range` and `copy_range_into` produce a complete frame with the same schema and layout. The half-open interval may be empty. A reversed or out-of-bounds range fails and clears the destination. The caller must still authorize every record in the result. A different selection needs a different stream. For one pass use `rows`. When enough memory is available, a vector of already decoded records usually wins on subsequent access.
 
+## Prepare once and serve a page
+
+```rust
+use custom_serializer::{General, Limits, Record};
+
+#[derive(Record, Debug, PartialEq)]
+#[record(id = 611, version = 1)]
+struct Line {
+    #[field(id = 1)]
+    key: u32,
+}
+
+let lines = [Line { key: 7 }, Line { key: 18 }, Line { key: 6 }];
+let batch = General::prepare_with_limits(&lines, Limits::portable())?;
+let mut page = Vec::new();
+batch.copy_selected_into(&[2, 0], &mut page)?;
+assert_eq!(General::decode::<Line>(&page)?, [Line { key: 6 }, Line { key: 7 }]);
+# Ok::<(), custom_serializer::Error>(())
+```
+
+`General::prepare` and `Compact::prepare` encode every input once. The returned [`PreparedBatch`] owns the entire frame plus four bytes per row for offsets, excluding spare allocation capacity. The frame must fit the byte and dimension limits. Offsets count against the row storage limit. Preparation costs at least one full encode and makes sense when multiple requests reuse the same source. Use `Template::try_prepare` with the `bindings` feature for dynamic General inputs.
+
+Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Changing the source requires a new batch. Check authorization on each request and change streams whenever order, membership or authority changes.
+
 ## Read large responses a row at a time
 
 `rows::<T>(&frame)` validates the envelope first. It then decodes one record per call and borrows text or bytes from the frame. General, Fixed and Compact need no row vector. Columnar keeps one cursor per field. Use `rows_with_limits` to bound the whole frame while allowing just one record's worth of row storage. If you keep every result, your collection will still need memory for those records.

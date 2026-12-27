@@ -108,6 +108,7 @@ def run_consumers(
         "TypeScript": (["node", "consumer.mjs"], app),
         "Rust": ([*cmd, "--updates"], ROOT),
     }
+    # The Python producer writes a prepared selection for the TypeScript reader.
     readers = {
         name: io.BytesIO(subprocess.check_output(args, input=wire, cwd=folder, env=env))
         for name, (args, folder) in commands.items()

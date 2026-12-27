@@ -150,7 +150,39 @@ impl Template {
         limits: Limits,
         visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.packet(count, out, limits, |_| Ok(()), visit, |_, _, ()| Ok(()))
+        self.packet(count, out, limits, |_| Ok(()), visit, |_, _, _, ()| Ok(()))
+    }
+
+    /// Validate and capture a General batch in one visit per input record.
+    /// Row offsets use four bytes of the row storage budget per record.
+    pub fn try_prepare<E: From<Error>>(
+        &self,
+        count: usize,
+        limits: Limits,
+        visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<crate::PreparedBatch, E> {
+        let mut out = Vec::new();
+        let mut ends = Vec::new();
+        limits.check(count, self.fields.len())?;
+        limits.storage::<u32>(count)?;
+        ends.try_reserve_exact(count).map_err(Error::from)?;
+        self.packet(
+            count,
+            &mut out,
+            limits,
+            |_| Ok(()),
+            visit,
+            |_, _, end, ()| {
+                ends.push(u32::try_from(end).map_err(|_| Error::Capacity)?);
+                Ok(())
+            },
+        )?;
+        Ok(crate::PreparedBatch::new(
+            out,
+            self.bytes.len(),
+            ends,
+            limits,
+        ))
     }
 
     /// Write a complete General snapshot in one pass over the source.
@@ -174,7 +206,7 @@ impl Template {
                 Ok(())
             },
             visit,
-            |_, _, ()| Ok(()),
+            |_, _, _, ()| Ok(()),
         )
     }
 
@@ -211,7 +243,7 @@ impl Template {
                 Ok(())
             },
             visit,
-            |out, i, position| {
+            |out, i, _, position| {
                 if position < minimum || position >= base.count {
                     return Err(Error::Invalid("delta index"));
                 }
@@ -232,7 +264,7 @@ impl Template {
         limits: Limits,
         start: impl FnOnce(&mut Vec<u8>) -> Result<()>,
         mut visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<T, E>,
-        mut commit: impl FnMut(&mut [u8], usize, T) -> Result<()>,
+        mut commit: impl FnMut(&mut [u8], usize, usize, T) -> Result<()>,
     ) -> std::result::Result<(), E> {
         out.clear();
         let result = (|| {
@@ -267,7 +299,7 @@ impl Template {
                 if !cells.pending.is_empty() {
                     return Err(Error::SchemaMismatch.into());
                 }
-                commit(&mut writer.out[..offset], i, extra)?;
+                commit(&mut writer.out[..offset], i, writer.cursor - payload, extra)?;
             }
             writer.out.truncate(writer.cursor);
             let size = len32(writer.cursor - payload)?;

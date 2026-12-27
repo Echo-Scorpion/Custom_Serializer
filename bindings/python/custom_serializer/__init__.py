@@ -2,6 +2,7 @@
 
 import re
 import struct
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
@@ -318,9 +319,20 @@ def encode(schema: Schema, rows, layout: Layout = Layout.GENERAL) -> bytes:
     return _encode(schema, rows, layout, keys, int)
 
 
-def _encode(schema, rows, layout, keys, key_type):
+def _bounded_input(schema, values, layout):
+    schema.check(len(values), layout)
+    if type(values) is list:
+        # Another thread may change the list between the preflight check and
+        # capture. Bound the copy, then use only the frozen length and items.
+        maximum = min(100_000, 1_000_000 // len(schema.fields))
+        values = tuple(values[: maximum + 1])
+        schema.check(len(values), layout)
+    return values
+
+
+def _encode(schema, rows, layout, keys, key_type, *, offsets=None):
     _integer(layout, 1, 4)
-    schema.check(len(rows), layout)
+    rows = _bounded_input(schema, rows, layout)
     ids = set(keys)
     for row in rows:
         if key_type is str:
@@ -350,9 +362,13 @@ def _encode(schema, rows, layout, keys, key_type):
                 _cell(out, f, row.get(key, _MISSING), layout)
             _WORD.pack_into(out, start + 4 * i, len(out) - base)
     else:
+        if offsets is not None:
+            offsets.append(start)
         for row in rows:
             for f, key in plan:
                 _cell(out, f, row.get(key, _MISSING), layout)
+            if offsets is not None:
+                offsets.append(len(out))
     _WORD.pack_into(out, 20, len(out) - start)
     return bytes(out)
 
@@ -454,6 +470,125 @@ class Snapshot(Generic[_Row]):
         return self._codec._refresh(self, data)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PortableBatch:
+    frame: bytes
+    offsets: memoryview
+
+    def __len__(self):
+        return len(self.offsets) - 1
+
+    def _copy(self, positions, prefix):
+        offsets = self.offsets
+        start = offsets[0]
+        size = 0
+        for i in self.order(positions):
+            size += offsets[i + 1] - offsets[i]
+        _require(len(prefix) + start + size <= _LIMIT, "byte limit")
+        src = memoryview(self.frame)
+        out = bytearray(prefix)
+        out.extend(src[:start])
+        struct.pack_into("<II", out, len(prefix) + 16, len(positions), size)
+        for i in positions:
+            out.extend(src[offsets[i] : offsets[i + 1]])
+        return bytes(out)
+
+    def select(self, positions):
+        return self._copy(positions, b"")
+
+    def snapshot(self, stream, revision, positions):
+        return self._copy(positions, _SNAPSHOT.pack(b"CSS1", stream, revision))
+
+    def order(self, positions):
+        for i in positions:
+            _require(type(i) is int and 0 <= i < len(self), "row position")
+        return positions
+
+    def page(self, order, start, stop, identity):
+        prefix = b"" if identity is None else _SNAPSHOT.pack(b"CSS1", *identity)
+        return self._copy(order[start:stop], prefix)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedPages:
+    """A frozen order over one prepared batch. Pages use strict half-open ranges."""
+
+    _batch: _PortableBatch
+    _order: tuple[int, ...]
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    def _page(self, start, stop, identity):
+        _require(
+            type(start) is int
+            and type(stop) is int
+            and 0 <= start <= stop <= len(self),
+            "page bounds",
+        )
+        return self._batch.page(self._order, start, stop, identity)
+
+    def frame(self, start: int, stop: int) -> bytes:
+        """Write [start, stop) as a General frame."""
+        return self._page(start, stop, None)
+
+    def snapshot(self, stream: int, revision: int, start: int, stop: int) -> bytes:
+        """Write [start, stop) as a snapshot using a stream specific to that page."""
+        _integer(stream, 0, _U64)
+        _integer(revision, 0, _U64)
+        return self._page(start, stop, (stream, revision))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedBatch:
+    """Immutable General records. Rebuild after the source changes."""
+
+    _schema: Schema
+    _batch: _PortableBatch
+
+    def __len__(self) -> int:
+        return len(self._batch)
+
+    def _positions(self, positions):
+        _require(
+            type(positions) in (list, tuple, range), "expected list, tuple or range"
+        )
+        try:
+            positions = _bounded_input(self._schema, positions, Layout.GENERAL)
+        except OverflowError as exc:
+            raise ValueError("row limit") from exc
+        if type(positions) is range and positions:
+            _require(
+                0 <= positions[0] < len(self) and 0 <= positions[-1] < len(self),
+                "row position",
+            )
+        return tuple(positions)
+
+    def select(self, positions: Sequence[int]) -> bytes:
+        """Write a General frame of authorized positions, in order with repeats."""
+        try:
+            return self._batch.select(self._positions(positions))
+        except (TypeError, OverflowError) as exc:
+            raise ValueError("row position") from exc
+
+    def pages(self, positions: Sequence[int]) -> PreparedPages:
+        """Freeze an authorized selection once for repeated pages in this order."""
+        try:
+            order = self._batch.order(self._positions(positions))
+        except (TypeError, OverflowError) as exc:
+            raise ValueError("row position") from exc
+        return PreparedPages(self._batch, order)
+
+    def snapshot(self, stream: int, revision: int, positions: Sequence[int]) -> bytes:
+        """Write a snapshot. Change the stream when membership, order or scope changes."""
+        _integer(stream, 0, _U64)
+        _integer(revision, 0, _U64)
+        try:
+            return self._batch.snapshot(stream, revision, self._positions(positions))
+        except (TypeError, OverflowError) as exc:
+            raise ValueError("invalid snapshot type or range") from exc
+
+
 class NamedCodec(Generic[_Row]):
     """Bind a trusted schema template to names in ascending field ID order."""
 
@@ -483,7 +618,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 2:
+                if getattr(native, "BACKEND_API", None) != 3:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(template, self._names)
 
@@ -495,6 +630,21 @@ class NamedCodec(Generic[_Row]):
     def with_backend(self, backend: str) -> "NamedCodec[_Row]":
         """Bind the same trusted schema using auto, native or portable codecs."""
         return NamedCodec(self._template, self._names, backend=backend)
+
+    def prepare(self, rows: Sequence[_Row]) -> PreparedBatch:
+        """Capture every record once, including records outside the first page."""
+        _require(type(rows) in (list, tuple), "expected list or tuple")
+        if self._native is not None:
+            try:
+                return PreparedBatch(self._schema, self._native.prepare(rows))
+            except (TypeError, OverflowError) as exc:
+                raise ValueError("invalid field type or range") from exc
+        offsets = array("I")
+        frame = _encode(
+            self._schema, rows, Layout.GENERAL, self._names, str, offsets=offsets
+        )
+        batch = _PortableBatch(frame, memoryview(offsets.tobytes()).cast("I"))
+        return PreparedBatch(self._schema, batch)
 
     def encode(self, rows: Sequence[_Row], layout: Layout = Layout.GENERAL) -> bytes:
         """Write named records in the requested layout."""

@@ -119,6 +119,24 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8, const N: usize>(
     finish(writer, start, N)
 }
 
+pub(crate) fn prepare<'a, R: Record<'a>, const L: u8>(
+    rows: &[R],
+    limits: Limits,
+) -> Result<crate::PreparedBatch> {
+    limits.storage::<u32>(rows.len())?;
+    let mut out = Vec::new();
+    let mut writer = begin::<R, L, 0>(rows.len(), &mut out, limits, &[])?;
+    let start = writer.cursor;
+    let mut ends = Vec::new();
+    ends.try_reserve_exact(rows.len())?;
+    for row in rows {
+        row.visit(&mut writer)?;
+        ends.push(u32::try_from(writer.cursor - start).map_err(|_| Error::Capacity)?);
+    }
+    finish(writer, start, 0)?;
+    Ok(crate::PreparedBatch::new(out, start, ends, limits))
+}
+
 pub(crate) fn encode_iter<'a, R: Record<'a>, E: From<Error>, const L: u8>(
     mut rows: impl ExactSizeIterator<Item = core::result::Result<R, E>>,
     out: &mut Vec<u8>,

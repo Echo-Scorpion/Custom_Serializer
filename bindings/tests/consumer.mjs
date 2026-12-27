@@ -38,6 +38,9 @@ for (const [i, name] of layouts.entries()) {
   assert.deepEqual(codec.open(915n, packet(frames[name])).rows, original);
 }
 const first = codec.open(915n, packet(frames.General));
+const selected = codec.open(916n, new Uint8Array(readFileSync("prepared.bin")));
+assert.equal(selected.revision, 2n ** 64n - 1n);
+assert.deepEqual(selected.rows, [original[2], original[0], original[2]]);
 const replacement = { ...original[1], note: "Revised" };
 assert.deepEqual(
   codec.changes(first.checkpoint, 19n, [[1, replacement]]),

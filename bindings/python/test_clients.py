@@ -32,6 +32,73 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_prepared_pages_keep_source_values_and_exact_snapshot_bytes(self):
+        codec = NamedCodec(TEMPLATE, NAMES)
+        rows = [row.copy() for row in ROWS]
+        batch = codec.prepare(rows)
+        rows[1]["sku"] = "changed"
+        rows.clear()
+        self.assertEqual(len(batch), 3)
+        for positions in ([], [2, 0, 1, 2, 1], (0,), range(2, -1, -1)):
+            selected = [ROWS[i] for i in positions]
+            with self.subTest(positions=positions):
+                self.assertEqual(batch.select(positions), codec.encode(selected))
+                message = batch.snapshot(27, 2**64 - 1, positions)
+                self.assertEqual(message, codec.snapshot(27, 2**64 - 1, selected))
+                self.assertEqual(codec.open(27, message).rows, tuple(selected))
+        self.assertEqual(codec.prepare([]).select([]), TEMPLATE)
+
+    def test_preparation_and_selection_enforce_limits_before_returning_a_page(self):
+        codec = NamedCodec(TEMPLATE, NAMES)
+        with self.assertRaises(ValueError):
+            codec.prepare([*ROWS, {"sku": "bad"}])
+        with self.assertRaises(ValueError):
+            codec.prepare([ROWS[0]] * 100_001)
+        batch = codec.prepare(ROWS)
+        for positions in (
+            [1, 3],
+            [-1],
+            [2**64],
+            [True],
+            [1.0],
+            {0},
+            "0",
+            iter([1]),
+            [0] * 100_001,
+            range(2**100),
+        ):
+            with self.subTest(kind=type(positions)), self.assertRaises(ValueError):
+                batch.select(positions)
+        for stream, revision in ((0, -1), (2**64, 0), (True, 0), (1, 3.0)):
+            with self.assertRaises(ValueError):
+                batch.snapshot(stream, revision, [0])
+        self.assertEqual(batch.select([1]), codec.encode(ROWS[1:2]))
+
+    def test_reusable_page_order_is_frozen_and_page_boundaries_are_strict(self):
+        codec = NamedCodec(TEMPLATE, NAMES)
+        batch = codec.prepare(ROWS)
+        positions = [1, 0, 2, 1]
+        pages = batch.pages(positions)
+        positions.reverse()
+        del batch
+        self.assertEqual(len(pages), 4)
+        expected = [ROWS[i] for i in (1, 0, 2, 1)]
+        for start in range(5):
+            for stop in range(start, 5):
+                self.assertEqual(
+                    pages.frame(start, stop), codec.encode(expected[start:stop])
+                )
+                self.assertEqual(
+                    pages.snapshot(1, 2, start, stop),
+                    codec.snapshot(1, 2, expected[start:stop]),
+                )
+        for bounds in [(-1, 2), (3, 2), (4, 5), (1, 2.0), (False, 1)]:
+            with self.assertRaises(ValueError):
+                pages.frame(*bounds)
+        for positions in ([0, 3], [0, True], [1, -1]):
+            with self.assertRaises(ValueError):
+                codec.prepare(ROWS).pages(positions)
+
     def test_named_rows_are_equivalent_to_checked_id_rows(self):
         codec = NamedCodec(TEMPLATE, NAMES, backend="portable")
         expected = [

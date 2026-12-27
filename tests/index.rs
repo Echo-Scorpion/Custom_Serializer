@@ -51,6 +51,20 @@ fn check<'a>(
 ) {
     let rows = fixture();
     let mut spare = Vec::with_capacity(raw.len());
+    for positions in [&[][..], &[2, 0, 1, 2, 0], &[3, 2, 1, 0], &[0, 1, 3]] {
+        index.copy_selected_into(positions, &mut spare).unwrap();
+        let expected = positions
+            .iter()
+            .map(|&i| fixture().remove(i))
+            .collect::<Vec<_>>();
+        assert_eq!(spare, encode(&expected));
+    }
+    for invalid in [rows.len(), usize::MAX] {
+        assert!(index.copy_selected_into(&[0, invalid], &mut spare).is_err());
+        assert!(spare.is_empty());
+        index.copy_selected_into(&[2], &mut spare).unwrap();
+        assert_eq!(spare, encode(&rows[2..3]));
+    }
     for i in 0..=rows.len() {
         for j in i..=rows.len() {
             index.copy_range_into(i..j, &mut spare).unwrap();
@@ -69,6 +83,25 @@ macro_rules! exercise {
         #[test]
         fn $name() {
             let mut raw = <$codec>::encode(&fixture()).unwrap();
+            let batch = <$codec>::prepare(&fixture()).unwrap();
+            assert_eq!(batch.as_bytes(), raw);
+            assert_eq!(batch.len(), 4);
+            let mut out = Vec::new();
+            batch.copy_selected_into(&[3, 1, 1], &mut out).unwrap();
+            let expected = [
+                fixture().remove(3),
+                fixture().remove(1),
+                fixture().remove(1),
+            ];
+            assert_eq!(out, <$codec>::encode(&expected).unwrap());
+            batch.copy_range_into(1..3, &mut out).unwrap();
+            assert_eq!(out, <$codec>::encode(&fixture()[1..3]).unwrap());
+            let tiny = Limits {
+                max_row_storage: 15,
+                ..Limits::default()
+            };
+            assert!(<$codec>::prepare_with_limits(&fixture(), tiny).is_err());
+            assert!(<$codec>::prepare::<Part>(&[]).unwrap().is_empty());
             check(&raw, <$codec>::index::<Part>(&raw).unwrap(), |rows| {
                 <$codec>::encode(rows).unwrap()
             });
@@ -86,5 +119,97 @@ macro_rules! exercise {
     };
 }
 exercise!(General, general);
+
+#[cfg(all(feature = "bindings", feature = "delta"))]
+#[test]
+fn template_can_prepare_and_relay_an_owned_checked_snapshot() {
+    use custom_serializer::{Error, Layout, Snapshot, Template, Value};
+    let schema = General::encode::<Part>(&[]).unwrap();
+    let template = Template::from_bytes(&schema).unwrap();
+    let parts = fixture();
+    let prepared = template
+        .try_prepare(parts.len(), Limits::portable(), |i, cells| {
+            let part = &parts[i];
+            cells.push(Value::Text(part.code))?;
+            cells.push(Value::I64(part.qty))?;
+            cells.push(match part.label {
+                Presence::Missing => Value::Missing,
+                Presence::Null => Value::Null,
+                Presence::Value(text) => Value::Text(text),
+            })?;
+            cells.push(Value::Bool(part.ready))
+        })
+        .unwrap();
+    drop(parts);
+    let mut out = Vec::new();
+    prepared
+        .copy_snapshot_into(4, 2, &[3, 0], &mut out)
+        .unwrap();
+    let expected = Snapshot::new(4, 2, vec![fixture().remove(3), fixture().remove(0)]);
+    assert_eq!(out, expected.encode(Layout::General).unwrap());
+    assert!(template
+        .try_prepare(1, Limits::default(), |_, _| Ok::<_, Error>(()))
+        .is_err());
+    assert!(template
+        .try_prepare(usize::MAX, Limits::default(), |_, _| Ok::<_, Error>(()))
+        .is_err());
+}
 #[cfg(feature = "compact")]
 exercise!(custom_serializer::Compact, compact);
+
+#[cfg(feature = "delta")]
+#[test]
+fn selection_charges_repeated_rows_and_the_complete_snapshot_to_the_source_limits() {
+    use custom_serializer::{Error, Layout, Snapshot};
+
+    let rows = fixture();
+    let frame = General::encode(&rows).unwrap();
+    let expected = Snapshot::new(
+        11,
+        u64::MAX,
+        vec![
+            fixture().remove(3),
+            fixture().remove(2),
+            fixture().remove(1),
+        ],
+    )
+    .encode(Layout::General)
+    .unwrap();
+    let mut out = vec![9];
+    let open = |max_frame_bytes| {
+        General::index_with_limits::<Part>(
+            &frame,
+            Limits {
+                max_frame_bytes,
+                max_rows: 5,
+                max_cells: 16,
+                ..Limits::default()
+            },
+        )
+        .unwrap()
+    };
+    let index = open(expected.len());
+    index
+        .copy_snapshot_into(11, u64::MAX, &[3, 2, 1], &mut out)
+        .unwrap();
+    assert_eq!(out, expected);
+    let limited = open(expected.len() - 1);
+    assert_eq!(
+        limited.copy_snapshot_into(11, 2, &[3, 2, 1], &mut out),
+        Err(Error::Limit("frame bytes"))
+    );
+    assert!(out.is_empty());
+    assert_eq!(
+        index.copy_selected_into(&[1; 5], &mut out),
+        Err(Error::Limit("cell count"))
+    );
+    assert_eq!(
+        index.copy_selected_into(&[0; 6], &mut out),
+        Err(Error::Limit("row count"))
+    );
+    assert_eq!(
+        open(frame.len()).copy_selected_into(&[3; 4], &mut out),
+        Err(Error::Limit("frame bytes"))
+    );
+    assert!(out.is_empty());
+}

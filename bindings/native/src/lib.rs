@@ -1,6 +1,6 @@
 //! A schema-driven General codec. The core crate owns the wire format.
-use custom_serializer::{Cells, Checkpoint, Error, Kind, Limits, Template, Value};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use custom_serializer::{Cells, Checkpoint, Error, Kind, Limits, PreparedBatch, Template, Value};
+use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::sync::Mutex;
@@ -55,6 +55,107 @@ struct Codec {
     template: Template,
     names: Vec<Py<PyString>>,
     spare: Mutex<Vec<u8>>,
+}
+
+#[pyclass(frozen)]
+struct Prepared {
+    batch: PreparedBatch,
+}
+
+#[pyclass(frozen)]
+struct Order {
+    positions: Vec<usize>,
+}
+
+#[pymethods]
+impl Order {
+    fn __len__(&self) -> usize {
+        self.positions.len()
+    }
+}
+
+impl Prepared {
+    fn positions(positions: &Bound<'_, PyTuple>) -> PyResult<Vec<usize>> {
+        if positions.len() > Limits::portable().max_rows {
+            return Err(PyValueError::new_err("row limit"));
+        }
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(positions.len())
+            .map_err(|_| PyMemoryError::new_err("position storage"))?;
+        for position in positions.as_slice() {
+            indices.push(position.cast_exact::<PyInt>()?.extract()?);
+        }
+        Ok(indices)
+    }
+
+    fn send<'py>(
+        &self,
+        py: Python<'py>,
+        indices: &[usize],
+        identity: Option<(u64, u64)>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let mut out = Vec::new();
+        match identity {
+            Some((stream, revision)) => self
+                .batch
+                .copy_snapshot_into(stream, revision, indices, &mut out),
+            None => self.batch.copy_selected_into(indices, &mut out),
+        }
+        .map_err(invalid)?;
+        PyBytes::new_with(py, out.len(), |bytes| {
+            bytes.copy_from_slice(&out);
+            Ok(())
+        })
+    }
+}
+
+#[pymethods]
+impl Prepared {
+    fn __len__(&self) -> usize {
+        self.batch.len()
+    }
+
+    fn select<'py>(
+        &self,
+        py: Python<'py>,
+        positions: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.send(py, &Self::positions(positions)?, None)
+    }
+
+    fn snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        stream: u64,
+        revision: u64,
+        positions: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.send(py, &Self::positions(positions)?, Some((stream, revision)))
+    }
+
+    fn order(&self, positions: &Bound<'_, PyTuple>) -> PyResult<Order> {
+        let positions = Self::positions(positions)?;
+        if positions.iter().any(|&i| i >= self.batch.len()) {
+            return Err(PyValueError::new_err("row position"));
+        }
+        Ok(Order { positions })
+    }
+
+    fn page<'py>(
+        &self,
+        py: Python<'py>,
+        order: &Order,
+        start: usize,
+        stop: usize,
+        identity: Option<(u64, u64)>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let indices = order
+            .positions
+            .get(start..stop)
+            .ok_or_else(|| PyValueError::new_err("page bounds"))?;
+        self.send(py, indices, identity)
+    }
 }
 
 enum Batch<'a, 'py> {
@@ -194,6 +295,22 @@ impl Codec {
         })
     }
 
+    fn prepare(&self, rows: &Bound<'_, PyAny>) -> PyResult<Prepared> {
+        let rows = Batch::new(rows)?;
+        let batch = self
+            .template
+            .try_prepare(
+                rows.len(),
+                Limits::portable(),
+                |i, cells| -> Result<(), Failure> {
+                    self.row(&rows.get(i)?, cells)?;
+                    Ok(())
+                },
+            )
+            .map_err(|failure| failure.0)?;
+        Ok(Prepared { batch })
+    }
+
     fn encode<'py>(
         &self,
         py: Python<'py>,
@@ -301,6 +418,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 2)?;
+    module.add("BACKEND_API", 3)?;
     module.add_class::<Codec>()
 }
