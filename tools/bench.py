@@ -30,6 +30,20 @@ TRANSFERS = (
 )
 
 
+def index_cases():
+    for count in ("1", "16", "200", "4096"):
+        for op in ("build", "vector", "scan", "lookup", "page", "serialize_page"):
+            for codec in ("json", "general", "compact"):
+                yield "index", count, op, codec
+        yield "index", count, "lookup", "decoded"
+
+
+def calls(key):
+    if key[0] == "index" and key[2] in ("lookup", "page", "serialize_page"):
+        return 96
+    return CALLS_PER_SAMPLE.get(key[1], 1)
+
+
 def sweep_cases():
     # Exercise both sides of the 25-row cutoff, including late discovery.
     for n in (
@@ -99,7 +113,7 @@ def load_samples(path):
             batch = int(row["batch"])
             if ns <= 0 or batch <= 0 or len(data[key][trial]) != int(row["iteration"]):
                 raise ValueError("invalid sample or duplicate iteration")
-            expected_batch = CALLS_PER_SAMPLE.get(key[1], 1)
+            expected_batch = calls(key)
             length = int(row["bytes"])
             if batch != expected_batch or (
                 length != 0 if key[3] == "clone_rows" else length <= 0
@@ -113,7 +127,9 @@ def load_samples(path):
     counts = {key[1] for key in data}
     sweep = all(key[0] == "update" for key in data)
     quick = counts == {"200"} and not sweep
-    if counts == {"1"}:
+    if all(key[0] == "index" for key in data):
+        cases = index_cases()
+    elif counts == {"1"}:
         cases = single_cases()
     elif sweep:
         cases = sweep_cases()
@@ -124,6 +140,16 @@ def load_samples(path):
     if set(data) != set(cases):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
+        if key[0] == "index" and key[3] != "decoded":
+            page = key[2] in ("page", "serialize_page")
+            full = sizes[("index", key[1], "build", key[3])]
+            target = sizes[("index", key[1], "page", key[3])] if page else full
+            if (
+                sizes[key] != target
+                or target > full
+                or (int(key[1]) <= 16 and full != target)
+            ):
+                raise ValueError("inconsistent index frame size")
         if key[2].startswith("direct_"):
             vector = (*key[:2], key[2].replace("direct_", "vector_"), key[3])
             if sizes[key] != sizes[vector]:
@@ -174,7 +200,7 @@ def summarize(path):
             highs[key][trial] = values[math.ceil(len(values) * 0.95) - 1]
 
     for key in data:
-        batch = CALLS_PER_SAMPLE.get(key[1], 1)
+        batch = calls(key)
         control = (*key[:3], "json")
         gains = [Fraction(medians[control][t], medians[key][t]) for t in trials]
         tails = [Fraction(highs[control][t], highs[key][t]) for t in trials]
@@ -199,7 +225,9 @@ def summarize(path):
 
 
 def run(folder, runs, workload, offline):
-    name = "serializer-single" if workload == "--single" else "serializer-bench"
+    name = {"--single": "serializer-single", "--index": "serializer-index"}.get(
+        workload, "serializer-bench"
+    )
     cargo = [
         "cargo",
         "build",
@@ -229,7 +257,7 @@ def run(folder, runs, workload, offline):
     ):
         for run_id in range(1, runs + 1):
             command = [binary, "--raw"]
-            if workload and workload != "--single":
+            if workload and workload not in ("--single", "--index"):
                 command.append(workload)
             text = subprocess.check_output(
                 command,
@@ -277,9 +305,9 @@ def compare(first, second):
         model, size, operation, codec = key
         if left["bytes"] != right["bytes"]:
             raise ValueError("different payload sizes in the two studies")
-        if codec in ("json", "postcard", "copy_frame", "clone_rows"):
+        if codec in ("json", "postcard", "copy_frame", "clone_rows", "decoded"):
             continue
-        group = "update" if model == "update" else "codec"
+        group = model if model in ("update", "index") else "codec"
         if operation.startswith(("direct_", "vector_")):
             group = operation.split("_")[0]
         pair = (left, right)
@@ -295,7 +323,7 @@ def compare(first, second):
 def print_comparison(first, second):
     counts = compare(verified(first), verified(second))
     print("group,rows,cases,both_medians_ge10,all_run_medians_ge10,all_run_p95_ge10")
-    for group in ("codec", "update", "direct", "vector"):
+    for group in ("codec", "update", "direct", "vector", "index"):
         for size in ("1", "16", "200", "4096", "all"):
             if (group, size) in counts:
                 print(group, size, *counts[group, size], sep=",")
@@ -305,6 +333,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--index",
+        dest="workload",
+        action="store_const",
+        const="--index",
+        help="Compare building a row index, decoded storage, scans, point reads and page copies",
+    )
     workload.add_argument(
         "--quick", dest="workload", action="store_const", const="--quick"
     )

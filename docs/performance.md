@@ -2,7 +2,34 @@
 
 The target is at least 10× for each operation against a named baseline. Track each size and ownership model separately. Faster serialization alone cannot establish the time to query, transfer and display a page.
 
-## Results on the development laptop
+## Repeated Rust lookups in 0.2
+
+In 20 fresh processes on the development laptop, an indexed General lookup in a 200-row frame took about **76–78 ns** per record, compared with **777–811 ns** for similarly indexed JSON. A fully decoded vector returned a borrowed copy in **15–16 ns**. Choose a vector when that extra memory is worthwhile. The new index stores 800 bytes of offsets for this frame, compared with 27,200 bytes of borrowed records in the vector. Both keep the source frame alive. These are logical storage sizes on this 64-bit build, excluding container headers and allocator capacity.
+
+| Source rows | General lookup vs indexed JSON | Compact lookup vs indexed JSON |
+| ---: | ---: | ---: |
+| 1 | 13.81× / 13.85× | 11.62× / 11.57× |
+| 16 | 12.74× / 12.79× | 11.04× / 10.57× |
+| 200 | 10.74× / 10.85× | 8.85× / 9.09× |
+| 4,096 | 6.93× / 6.73× | 5.27× / 4.99× |
+
+The ratios are medians of paired process ratios in the primary and repeat studies. The cost of building a 200-row General index was **12.35 / 12.15 µs**, compared with **10.70 / 10.70 µs** for an ordinary General vector. Retaining an index mainly saves space. A single lookup still pays for an initial scan unless a validated index already exists.
+
+The [index benchmark](../benchmarks/src/index.rs) times six operations. It builds an index, decodes a vector, scans through the last record, looks up rotating positions, copies the last 16 rows or fewer into a standalone frame, and separately serializes the same page from records. The JSON control uses the same borrowed type, a real Serde parser and four-byte offsets. It gets the row count for reservation and assumes the fixture's compact JSON array. Both copies use the contiguous bytes between row boundaries and a reusable buffer. On a 200-row source the General copy was **1.50× / 1.50×** as fast as the JSON copy. Both avoided per-cell work.
+
+Each study has ten processes and 67,260 measured samples. The short lookup, copy and page write cases batch 96 calls per sample at every size. Lookup positions start from zero and advance by 37 modulo the count. The decoded-vector control reports the memory occupied by records in its bytes column and is excluded from serializer totals. Across both studies, 24 of the 48 binary cases met 10× by paired median. Seventeen did so in every process and nine did so by p95 in every process.
+
+[Primary table](measurements/index-primary/summary.csv) · [Repeat table](measurements/index-repeat/summary.csv) · [Primary samples](measurements/index-primary/samples.csv.gz) · [Repeat samples](measurements/index-repeat/samples.csv.gz)
+
+```sh
+python tools/bench.py --index --runs 10 --output target/index-a
+python tools/bench.py --index --runs 10 --output target/index-b
+python tools/bench.py --compare target/index-a target/index-b
+```
+
+The [inventory pilot](pilot.md) measures Python, Rust relay and JavaScript costs separately from these Rust-only results.
+
+## Original 0.1 studies on the development laptop
 
 **The across-the-board 10× goal remains open.** On the synthetic 200-row page, General wrote fresh frames **10.68× / 10.61×** as fast as Serde JSON and decoded borrowed rows **12.95× / 13.17×** as fast. Decoding into fresh strings reached 4.23× / 4.24×. Refreshing existing strings reached 11.76× / 11.44×. The two figures in each pair are from the **primary / repeat** studies.
 

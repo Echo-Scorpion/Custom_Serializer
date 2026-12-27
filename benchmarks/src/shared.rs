@@ -1,4 +1,4 @@
-//! The same records, clock and sample order for both benchmark executables.
+//! The same records, clock and sample order across benchmark executables.
 use custom_serializer::{BoundedText, Record};
 use serde::{Deserialize, Serialize};
 use std::{hint::black_box, time::Instant};
@@ -78,6 +78,7 @@ impl Study {
 
     pub(super) fn time(&self, count: usize, ownership: &str, op: &str, mut cases: Vec<Timed<'_>>) {
         let batch = match count {
+            _ if ownership == "index" && matches!(op, "lookup" | "page" | "serialize_page") => 96,
             0..=1 => 96,
             2..=16 => 8,
             _ => 1,
