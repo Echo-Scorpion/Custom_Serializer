@@ -192,6 +192,42 @@ class NamedClientTests(unittest.TestCase):
                 batch.snapshot(stream, revision, [0])
         self.assertEqual(batch.select([1]), codec.encode(ROWS[1:2]))
 
+    def test_range_orders_match_strict_pages_on_both_writers(self):
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            batch = codec.prepare(ROWS)
+            for positions in (
+                range(3),
+                range(1, 3),
+                range(2, 3),
+                range(3, 3),
+                range(1 << 80, 0),
+                range(2, -1, -1),
+                range(0, 3, 2),
+            ):
+                selected = [ROWS[i] for i in positions]
+                self.assertEqual(batch.select(positions), codec.encode(selected))
+                self.assertEqual(
+                    batch.snapshot(17, 31, positions), codec.snapshot(17, 31, selected)
+                )
+                pages = batch.pages(positions)
+                for start in range(len(selected) + 1):
+                    for end in range(start, len(selected) + 1):
+                        rows = selected[start:end]
+                        self.assertEqual(pages.frame(start, end), codec.encode(rows))
+                        self.assertEqual(
+                            pages.snapshot(17, 31, start, end),
+                            codec.snapshot(17, 31, rows),
+                        )
+            for positions in (range(-1, 2), range(1, 4), range(1 << 80)):
+                for method in (batch.pages, batch.select):
+                    with self.assertRaises(ValueError):
+                        method(positions)
+            revised = batch.replaced(range(1, 3), codec.prepare(ROWS[:2]))
+            self.assertEqual(
+                revised.select(range(3)), codec.encode(ROWS[:1] + ROWS[:2])
+            )
+
     def test_reusable_page_order_is_frozen_and_page_boundaries_are_strict(self):
         codec = NamedCodec(TEMPLATE, NAMES)
         batch = codec.prepare(ROWS)

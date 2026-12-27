@@ -499,6 +499,24 @@ class _PortableBatch:
             out.extend(src[offsets[i] : offsets[i + 1]])
         return bytes(out)
 
+    def span(self, start, stop, identity):
+        _require(0 <= start <= stop <= len(self), "page bounds")
+        prefix = b"" if identity is None else _SNAPSHOT.pack(b"CSS1", *identity)
+        begin = self.offsets[start]
+        end = self.offsets[stop]
+        header = self.offsets[0]
+        _require(len(prefix) + header + end - begin <= _LIMIT, "byte limit")
+        source = memoryview(self.frame)
+        return b"".join(
+            (
+                prefix,
+                source[:16],
+                struct.pack("<II", stop - start, end - begin),
+                source[24:header],
+                source[begin:end],
+            )
+        )
+
     def select(self, positions):
         return self._copy(positions, b"")
 
@@ -548,7 +566,7 @@ class PreparedPages:
     """A frozen order over one prepared batch. Pages use strict half-open ranges."""
 
     _batch: _PortableBatch
-    _order: tuple[int, ...]
+    _order: tuple[int, ...] | range
 
     def __len__(self) -> int:
         return len(self._order)
@@ -560,6 +578,9 @@ class PreparedPages:
             and 0 <= start <= stop <= len(self),
             "page bounds",
         )
+        if type(self._order) is range:
+            base = self._order.start
+            return self._batch.span(base + start, base + stop, identity)
         return self._batch.page(self._order, start, stop, identity)
 
     def frame(self, start: int, stop: int) -> bytes:
@@ -591,17 +612,24 @@ class PreparedBatch:
             positions = _bounded_input(self._schema, positions, Layout.GENERAL)
         except OverflowError as exc:
             raise ValueError("row limit") from exc
-        if type(positions) is range and positions:
+        if type(positions) is range:
+            if not positions:
+                return range(0)
             _require(
                 0 <= positions[0] < len(self) and 0 <= positions[-1] < len(self),
                 "row position",
             )
+            if positions.step == 1:
+                return positions
         return tuple(positions)
 
     def select(self, positions: Sequence[int]) -> bytes:
         """Write a General frame of authorized positions, in order with repeats."""
         try:
-            return self._batch.select(self._positions(positions))
+            indices = self._positions(positions)
+            if type(indices) is range:
+                return self._batch.span(indices.start, indices.stop, None)
+            return self._batch.select(indices)
         except (TypeError, OverflowError) as exc:
             raise ValueError("row position") from exc
 
@@ -618,7 +646,7 @@ class PreparedBatch:
         indices = self._positions(positions)
         _require(len(indices) == len(patch), "replacement count")
         try:
-            batch = self._batch.replaced(indices, patch._batch)
+            batch = self._batch.replaced(tuple(indices), patch._batch)
         except (TypeError, OverflowError) as exc:
             raise ValueError("replacement position") from exc
         return PreparedBatch(self._schema, batch)
@@ -626,7 +654,8 @@ class PreparedBatch:
     def pages(self, positions: Sequence[int]) -> PreparedPages:
         """Freeze an authorized selection once for repeated pages in this order."""
         try:
-            order = self._batch.order(self._positions(positions))
+            indices = self._positions(positions)
+            order = indices if type(indices) is range else self._batch.order(indices)
         except (TypeError, OverflowError) as exc:
             raise ValueError("row position") from exc
         return PreparedPages(self._batch, order)
@@ -636,7 +665,10 @@ class PreparedBatch:
         _integer(stream, 0, _U64)
         _integer(revision, 0, _U64)
         try:
-            return self._batch.snapshot(stream, revision, self._positions(positions))
+            indices = self._positions(positions)
+            if type(indices) is range:
+                return self._batch.span(indices.start, indices.stop, (stream, revision))
+            return self._batch.snapshot(stream, revision, indices)
         except (TypeError, OverflowError) as exc:
             raise ValueError("invalid snapshot type or range") from exc
 
@@ -692,7 +724,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 4:
+                if getattr(native, "BACKEND_API", None) != 5:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,

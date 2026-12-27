@@ -1,5 +1,7 @@
 //! A schema-driven General codec. The core crate owns the wire format.
-use custom_serializer::{Cells, Checkpoint, Error, Kind, Limits, PreparedBatch, Template, Value};
+use custom_serializer::{
+    Cells, Checkpoint, Error, Kind, Limits, PreparedBatch, RowSelection, Template, Value,
+};
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -109,6 +111,14 @@ impl Prepared {
         identity: Option<(u64, u64)>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let page = self.batch.select(indices).map_err(invalid)?;
+        Self::write_page(py, page, identity)
+    }
+
+    fn write_page<'py>(
+        py: Python<'py>,
+        page: RowSelection<'_>,
+        identity: Option<(u64, u64)>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let page = match identity {
             Some((stream, revision)) => page.snapshot(stream, revision).map_err(invalid)?,
             None => page,
@@ -151,6 +161,17 @@ impl Prepared {
         positions: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         self.send(py, &Self::positions(positions)?, Some((stream, revision)))
+    }
+
+    fn span<'py>(
+        &self,
+        py: Python<'py>,
+        start: usize,
+        stop: usize,
+        identity: Option<(u64, u64)>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let page = self.batch.select_range(start..stop).map_err(invalid)?;
+        Self::write_page(py, page, identity)
     }
 
     fn order(&self, positions: &Bound<'_, PyTuple>) -> PyResult<Order> {
@@ -457,6 +478,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 4)?;
+    module.add("BACKEND_API", 5)?;
     module.add_class::<Codec>()
 }
