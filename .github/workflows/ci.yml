@@ -1,0 +1,58 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: Rust ${{ matrix.channel }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            channel: stable
+          - os: ubuntu-latest
+            channel: '1.85.0'
+          - os: windows-latest
+            channel: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.channel }} --profile minimal --no-self-update
+      - run: cargo +${{ matrix.channel }} test --locked --workspace --all-features
+
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.93.0 --profile minimal --component clippy,rustfmt --no-self-update
+      - run: cargo +1.93.0 fmt --all --check
+      - run: cargo +1.93.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo +1.93.0 clippy --no-default-features --lib --locked -- -D warnings
+      - run: cargo +1.93.0 doc --no-deps --all-features --workspace --locked
+      - name: Check optional layouts individually
+        run: |
+          for features in derive derive,fixed derive,columnar derive,compact derive,delta; do
+            cargo +1.93.0 check --locked --no-default-features --features "$features" --tests
+          done

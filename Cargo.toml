@@ -1,0 +1,51 @@
+[workspace]
+members = ["crates/derive"]
+exclude = ["experiments/tenfold", "fuzz"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/Echo-Scorpion/Custom_Serializer"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[package]
+name = "custom-serializer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Checked binary layouts for typed record batches"
+readme = "README.md"
+include = ["src/**", "tests/**", "examples/**", "README.md", "Cargo.toml", "docs/format.md"]
+
+[[example]]
+name = "parts"
+required-features = ["derive"]
+
+[features]
+default = ["derive", "fixed", "columnar", "compact", "delta"]
+derive = ["dep:custom-serializer-derive"]
+fixed = []
+columnar = []
+compact = []
+delta = []
+
+[dependencies]
+custom-serializer-derive = { version = "=0.1.0", path = "crates/derive", optional = true }
+
+[lints]
+workspace = true
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
