@@ -4,25 +4,31 @@ One [Rust record](../examples/inventory.rs) defines 13 fields. Python constructs
 
 ## What we measured
 
-**The matched end-to-end comparison did not reach 10× in any of the 36 cases in both studies.** The clearest use for this path was sending complete prepared pages. The native General route beat checked standard JSON in 35 of 36 cases in the primary study and 36 of 36 in the repeat. It beat checked orjson in 17 and 18 cases respectively. Tiny requests were often faster with an optimized JSON writer.
+**None of the 36 end-to-end cases reached 10× against matched JSON in either study.** The native General route beat checked standard JSON in all 36 cases in both studies. It beat checked orjson in 17 and 20 cases and checked msgspec in 20 and 20. Complete prepared pages benefited most. Tiny requests were often faster with an optimized JSON writer.
 
 These results come from two 147,390-response studies on one Windows x64 laptop, with Rust 1.93.0, CPython 3.13.5, Node 24.11.0, orjson 3.13.0 and msgspec 0.23.0. Each pair below is **primary / repeat**. A gain below one means the named JSON route finished first.
 
-| Task | Native General median in µs | p95 in µs | Gain vs standard JSON | Gain vs orjson |
-| --- | ---: | ---: | ---: | ---: |
-| Open one part | 196 / 172 | 346 / 354 | 1.13× / 1.14× | 0.95× / 0.94× |
-| Open 16 parts | 251 / 218 | 475 / 393 | 1.45× / 1.44× | 1.06× / 1.03× |
-| Open 200 parts | 650 / 584 | 918 / 910 | 2.60× / 2.62× | 1.49× / 1.46× |
-| Construct and open 200 | 1,420 / 1,241 | 1,884 / 1,720 | 1.54× / 1.66× | 1.21× / 1.22× |
-| One known replacement in 200 | 215 / 179 | 380 / 333 | 1.12× / 1.11× | 0.92× / 0.93× |
-| Discover and send one in 200 | 326 / 280 | 515 / 484 | 1.00× / 1.07× | 0.91× / 0.94× |
-| Eight known replacements in 200 | 248 / 210 | 415 / 388 | 1.28× / 1.31× | 0.99× / 0.99× |
+| Task | Native General median in µs | p95 in µs | Gain vs standard JSON | Gain vs orjson | Gain vs msgspec |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open one part | 188 / 188 | 334 / 335 | 1.08× / 1.10× | 0.96× / 0.89× | 0.94× / 0.89× |
+| Open 16 parts | 240 / 230 | 418 / 390 | 1.43× / 1.45× | 1.03× / 1.11× | 1.11× / 1.11× |
+| Open 200 parts | 586 / 600 | 909 / 881 | 2.53× / 2.50× | 1.44× / 1.43× | 1.57× / 1.55× |
+| Construct and open 200 | 1,335 / 1,275 | 1,846 / 1,839 | 1.61× / 1.66× | 1.26× / 1.24× | 1.28× / 1.26× |
+| One known replacement in 200 | 211 / 203 | 408 / 360 | 1.06× / 1.04× | 0.91× / 0.92× | 0.93× / 0.93× |
+| Discover and send one in 200 | 299 / 287 | 470 / 496 | 1.07× / 1.02× | 0.94× / 0.93× | 0.98× / 0.94× |
+| Eight known replacements in 200 | 241 / 224 | 392 / 421 | 1.35× / 1.26× | 1.00× / 1.01× | 1.01× / 1.01× |
 
-The empty exchange alone took 134 / 120 µs. That explains how much of the time for a small request is outside the codec. A known single-row replacement was **7.60× / 7.85×** faster than resending the entire 200-row standard JSON page. Sending the equivalent JSON patch closed most of that gap.
+The empty exchange alone took 134 / 125 µs. Sending one known replacement was **7.32× / 7.12×** faster than resending the entire 200-row standard JSON page. Sending the equivalent JSON patch closed most of that gap.
+
+### What would a 10× response require?
+
+For a prepared 200-row page, standard JSON took 1,508 / 1,459 µs. Tenfold improvement would require about 151 / 146 µs in total. Even with zero time for the binary writer and reader, the remaining measured work took 206 / 204 µs. Opening a single part left 153 / 152 µs of other work for a budget of about 20 µs.
+
+This sensitivity check subtracts the measured Python write and JavaScript read intervals from the same individual response. The `other_us` column summarizes the remaining time. It includes preparation, dispatch, transfers and HTML. The `zero_codec_ge10_runs` column counts process medians that would fit one tenth of checked standard JSON time with everything else held fixed. **None of 720 General process medians** fit that budget across both studies. These estimates assume unchanged message sizes and scheduling. They do not predict a different transport or replace the measured gains.
 
 ### What to deploy first
 
-Start with the existing route for small messages. Try the native General writer for a well-defined page when repeated schema validation and client decoding are material costs. Measure in the actual client. On a prepared 200-row page the Python native writer itself took 157 / 128 µs compared with 102 / 81 µs for orjson. The checked JavaScript reader took 261 / 232 µs for General and 583 / 521 µs for the orjson bytes. Without JSON row checks the complete orjson path took 712 / 627 µs. The portable Python General route took 4,721 / 4,291 µs. Keep it for compatibility and independent verification when speed matters.
+Keep the existing route for small messages until an in-application measurement supports changing it. Try native General for prepared pages where checked client decoding matters. On the 200-row page the native Python writer took 146 / 143 µs compared with 85 / 85 µs for orjson. The checked JavaScript reader took 236 / 234 µs for General and 530 / 530 µs for the orjson bytes. Without JSON row checks the complete orjson path took 654 / 643 µs. The portable Python General route took 4,461 / 4,397 µs. It remains useful for compatibility and independent verification.
 
 When a trusted source already knows which rows changed, use replacements and retain a full-page recovery path. If a single request can replace many independent round trips, measure batching with both codecs. Account for the time to assemble the batch and for the slowest user-visible response. Do not extrapolate from this study to installed ERP latency.
 

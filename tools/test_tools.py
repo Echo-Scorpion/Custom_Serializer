@@ -129,6 +129,25 @@ class PilotEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "same samples"):
                 pilot_results.compare(*pair)
 
+    def test_tenfold_budget_pairs_stage_costs_with_the_original_sample(self):
+        # Removing the median writer and reader from the median total would
+        # incorrectly give 19 ns. Paired residuals are 8, 9 and 19 ns.
+        stages = [(0, 12, 12, 1, 0, 21), (0, 1, 1, 11, 0, 21), (0, 1, 1, 1, 0, 21)]
+        rows = [
+            (*row[:7], *stages[row[5]]) if row[4] == "general" else row
+            for row in self.samples()
+        ]
+        result = pilot_results.summarize(
+            rows, runs=1, samples=3, native=False, fast=False
+        )
+        for row in result:
+            if row["route"] == "general":
+                self.assertEqual(row["other_us"], "0.0090")
+                self.assertEqual(row["zero_codec_ge10_runs"], 1)
+                self.assertEqual(row["at_least_10x_runs"], 0)
+            elif row["route"] == "pipe":
+                self.assertEqual(row["zero_codec_ge10_runs"], "")
+
     def test_same_state_results_require_every_route_and_consistent_stage_times(self):
         rows = self.samples()
         cases = pilot_results.scenarios()

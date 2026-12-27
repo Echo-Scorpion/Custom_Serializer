@@ -121,7 +121,17 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
     for key, group in groups.items():
         columns = tuple(zip(*group.values(), strict=True))
         p95 = sorted(columns[-1])[(95 * samples + 99) // 100 - 1]
-        stats[key] = [*(typical(c) for c in columns), Fraction(p95)]
+        # Pair timings within each response. The relay already includes writing.
+        # This sensitivity check does not change any measured speedup.
+        other = typical(
+            [total - write - read for _, write, _, read, _, total in group.values()]
+        )
+        stats[key] = [
+            *(typical(c) for c in columns[:-1]),
+            other,
+            typical(columns[-1]),
+            Fraction(p95),
+        ]
     summary = []
     for n, task, k, name in sorted(expected):
         trial = [stats[(run, n, task, k, name)] for run in range(1, runs + 1)]
@@ -136,6 +146,7 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
                     "relay_us",
                     "read_us",
                     "html_us",
+                    "other_us",
                     "median_us",
                     "p95_us",
                 ),
@@ -175,6 +186,12 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
                 vs_json_full=ratio(full),
                 full_median_ge10=int(typical(full) >= 10) if full else "",
                 at_least_10x_runs=sum(g >= 10 for g in matched) if matched else "",
+                zero_codec_ge10_runs=sum(
+                    10 * result[-3] <= stats[(run, n, task, k, "json")][-2]
+                    for run, result in enumerate(trial, 1)
+                )
+                if matched
+                else "",
                 median_ge10=int(typical(matched) >= 10) if matched else "",
             )
         )
@@ -232,6 +249,12 @@ def compare(first, second):
         eligible = [pair for pair in pairs if pair[0][key] != ""]
         hits = sum(all(row[key] for row in pair) for pair in eligible)
         print(f"{label} reached 10x in {hits}/{len(eligible)} cases in both studies")
+    within = sum(row["zero_codec_ge10_runs"] for pair in pairs for row in pair)
+    total = 2 * len(pairs) * a["design"]["runs"]
+    print(
+        f"With zero write and read time and other times held fixed, "
+        f"{within}/{total} process medians would fit one tenth of matched JSON time."
+    )
 
 
 def verify(directory, *, seen=None):
