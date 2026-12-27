@@ -15,6 +15,106 @@ struct Part<'a> {
     ready: bool,
 }
 
+#[cfg(feature = "delta")]
+#[test]
+fn prepared_deltas_map_authorized_source_rows_to_distinct_targets() {
+    use custom_serializer::{Checkpoint, Delta, Snapshot};
+
+    let source = fixture();
+    let batch = General::prepare(&source).unwrap();
+    let index = General::index::<Part>(batch.as_bytes()).unwrap();
+    let base = Checkpoint {
+        stream: u64::MAX,
+        revision: u64::MAX - 1,
+        count: 4,
+    };
+    let mut storage = vec![0xfe; 1024];
+    for (from, to) in [
+        (&[][..], &[][..]),
+        (&[2], &[1]),
+        (&[2, 0, 2], &[0, 1, 3]),
+        (&[3, 2, 1, 0], &[0, 1, 2, 3]),
+    ] {
+        let changes = from
+            .iter()
+            .zip(to)
+            .map(|(&i, &j)| (j, fixture().remove(i)))
+            .collect::<Vec<_>>();
+        let expected = Delta::encode_changes(base, u64::MAX, &changes).unwrap();
+        for selected in [batch.select(from).unwrap(), index.select(from).unwrap()] {
+            let delta = selected.delta(base, u64::MAX, to).unwrap();
+            assert_eq!(delta.byte_len(), expected.len());
+            let mut exact = vec![0xee; expected.len() + 1];
+            assert!(delta.write_exact(&mut exact).is_err());
+            assert!(delta.write_exact(&mut exact[2..]).is_err());
+            assert!(exact.iter().all(|&b| b == 0xee));
+            delta.write_exact(&mut exact[1..]).unwrap();
+            assert_eq!(&exact[1..], expected);
+            delta.write_into(&mut storage).unwrap();
+            assert_eq!(storage, expected);
+            let mut prior = Snapshot::new(base.stream, base.revision, fixture());
+            assert_eq!(prior.apply(&storage).unwrap(), from.len());
+            for &(pos, ref row) in &changes {
+                assert_eq!(&prior.rows()[pos], row);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "delta")]
+#[test]
+fn prepared_deltas_preflight_the_entire_message() {
+    use custom_serializer::Checkpoint;
+    let source = fixture();
+    let batch = General::prepare(&source).unwrap();
+    let base = Checkpoint {
+        stream: 111,
+        revision: 7,
+        count: 4,
+    };
+    let patch = || batch.select_range(1..3).unwrap();
+    for bad in [
+        &[][..],
+        &[0],
+        &[0, 1, 2],
+        &[1, 1],
+        &[1, 0],
+        &[0, 4],
+        &[0, usize::MAX],
+    ] {
+        assert!(patch().delta(base, 8, bad).is_err());
+    }
+    assert!(patch().delta(base, 7, &[0, 3]).is_err());
+    assert!(patch().delta(base, 5, &[0, 3]).is_err());
+    assert!(patch()
+        .snapshot(111, 8)
+        .unwrap()
+        .delta(base, 9, &[0, 3])
+        .is_err());
+    #[cfg(feature = "compact")]
+    assert!(custom_serializer::Compact::prepare(&source)
+        .unwrap()
+        .select_range(1..3)
+        .unwrap()
+        .delta(base, 8, &[0, 3])
+        .is_err());
+    let n = patch().delta(base, 8, &[0, 3]).unwrap().byte_len();
+    for bytes in [n - 1, n] {
+        let limits = Limits {
+            max_rows: 4,
+            max_cells: 16,
+            max_frame_bytes: bytes,
+            ..Limits::default()
+        };
+        let subset = General::prepare_with_limits(&source[1..3], limits).unwrap();
+        let get = || subset.select_range(0..2).unwrap();
+        assert_eq!(get().delta(base, 8, &[0, 3]).is_ok(), bytes == n);
+        assert!(get()
+            .delta(Checkpoint { count: 5, ..base }, 8, &[0, 3])
+            .is_err());
+    }
+}
+
 fn fixture() -> Vec<Part<'static>> {
     vec![
         Part {

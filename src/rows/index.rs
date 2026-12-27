@@ -439,7 +439,91 @@ pub struct RowSegment<'a> {
     pub frame_offset: Option<usize>,
 }
 
+/// A preflighted General delta. The caller provides the complete set of
+/// destination positions for this authorized stream. The selected rows may
+/// come from a different ordering or a smaller batch.
+#[cfg(feature = "delta")]
+pub struct PreparedDelta<'a> {
+    rows: RowSelection<'a>,
+    header: [u8; crate::delta::PREFIX],
+    positions: &'a [usize],
+    len: usize,
+}
+
+#[cfg(feature = "delta")]
+impl PreparedDelta<'_> {
+    /// Exact size including checkpoint, positions and frame.
+    pub fn byte_len(&self) -> usize {
+        self.len
+    }
+
+    /// Fill a caller-owned buffer. An incorrect size leaves it untouched.
+    pub fn write_exact(&self, out: &mut [u8]) -> Result<()> {
+        if out.len() != self.len {
+            return Err(Error::Invalid("delta buffer size"));
+        }
+        let (header, rest) = out.split_at_mut(self.header.len());
+        header.copy_from_slice(&self.header);
+        let (indices, body) = rest.split_at_mut(self.positions.len() * 4);
+        for (dst, &i) in indices.chunks_exact_mut(4).zip(self.positions) {
+            dst.copy_from_slice(&(i as u32).to_le_bytes());
+        }
+        self.rows.write_exact(body)
+    }
+
+    /// Replace the contents of a reusable vector. An allocation error leaves it empty.
+    pub fn write_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        out.try_reserve(self.len)?;
+        out.extend_from_slice(&self.header);
+        for &i in self.positions {
+            out.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        self.rows.emit(|chunk| out.extend_from_slice(chunk));
+        Ok(())
+    }
+}
+
 impl<'a> RowSelection<'a> {
+    /// Turn a General selection into a delta for an authorized checkpoint.
+    /// Each selected row replaces the corresponding position in `base`. Supply
+    /// every changed position exactly once, in increasing destination order.
+    /// The caller is responsible for stable membership, order and schema.
+    /// A selection with a snapshot prefix is rejected.
+    #[cfg(feature = "delta")]
+    pub fn delta(
+        self,
+        base: crate::Checkpoint,
+        revision: u64,
+        positions: &'a [usize],
+    ) -> Result<PreparedDelta<'a>> {
+        if self.source.header[4] != crate::layout::GENERAL {
+            return Err(Error::LayoutMismatch);
+        }
+        if self.prefix.is_some() || positions.len() != u32::from_le_bytes(self.count) as usize {
+            return Err(Error::Invalid("delta selection"));
+        }
+        let header = base.delta_header(revision, positions.len())?;
+        let fields = u16::from_le_bytes([self.source.header[6], self.source.header[7]]);
+        self.source.limits.check(base.count, fields as usize)?;
+        // The header validated the count fits in u32. All accepted positions
+        // therefore fit the four-byte entries emitted by either writer.
+        crate::delta::check_indices(positions.iter().copied(), base.count)?;
+        let len = positions
+            .len()
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(header.len()))
+            .and_then(|n| n.checked_add(self.frame_len))
+            .ok_or(Error::Capacity)?;
+        self.source.limits.frame(len)?;
+        Ok(PreparedDelta {
+            rows: self,
+            header,
+            positions,
+            len,
+        })
+    }
+
     /// Attach or replace the complete snapshot header. The limit covers both
     /// the header and the frame. Authority and stream assignment belong to the caller.
     #[cfg(feature = "delta")]

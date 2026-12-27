@@ -38,6 +38,13 @@ def main():
     assert revised.select(range(3)) == codec.encode([original[0], updated, original[2]])
     Path("revised.bin").write_bytes(revised.snapshot(915, 19, range(3)))
     assert codec.changes(first.checkpoint, 19, [(1, updated)]) == frames["Delta"]
+    assert revised.changes(first.checkpoint, 19, [1]) == frames["Delta"]
+    assert (
+        codec.prepare([updated]).changes(
+            first.checkpoint, 19, [1], source_positions=[0]
+        )
+        == frames["Delta"]
+    )
     assert first.refresh(frames["Delta"]).rows[1] == updated
     stream = sys.stdin.buffer
     while length := stream.read(4):

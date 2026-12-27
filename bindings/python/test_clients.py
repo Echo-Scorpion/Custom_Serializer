@@ -32,6 +32,40 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_send_prepared_changes_preserves_mapping_and_checkpoint(self):
+        from custom_serializer import Checkpoint, SnapshotMismatch
+
+        end = 2**64 - 1
+        base = Checkpoint(end, end - 1, 3)
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            pages = codec.prepare(ROWS)
+            for positions in ((), [1], (0, 2), range(3)):
+                expected = codec.changes(base, end, [(i, ROWS[i]) for i in positions])
+                self.assertEqual(pages.changes(base, end, positions), expected)
+            patch = codec.prepare(ROWS[:2])
+            expected = codec.changes(
+                base, end, [(0, ROWS[1]), (1, ROWS[0]), (2, ROWS[1])]
+            )
+            packet = patch.changes(base, end, range(3), source_positions=(1, 0, 1))
+            self.assertEqual(packet, expected)
+            prior = codec.open(end, codec.snapshot(end, end - 1, ROWS))
+            self.assertEqual(prior.refresh(packet).rows, (ROWS[1], ROWS[0], ROWS[1]))
+            with self.assertRaises(SnapshotMismatch):
+                pages.changes(base, end - 1, ())
+            with self.assertRaises(SnapshotMismatch):
+                patch.changes(base, end, (0,))
+            for bad in ([2, 1], [2, 2], [-1], [3], [True], [1.0], range(10**60), "0"):
+                with self.assertRaises(ValueError):
+                    pages.changes(base, end, bad)
+            for source in ([0], [2, 0], [], [0, False], range(1, 3), range(10**60)):
+                with self.assertRaises(ValueError):
+                    patch.changes(base, end, [0, 2], source_positions=source)
+            for bad in (True, -1, 2**64):
+                with self.assertRaises(ValueError):
+                    pages.changes(base, bad, ())
+            self.assertEqual(pages.select(range(3)), codec.encode(ROWS))
+
     def test_receiver_rejects_reentry_and_can_retry_after_a_decode_error(self):
         class ReentrantCodec(NamedCodec):
             attempt = True

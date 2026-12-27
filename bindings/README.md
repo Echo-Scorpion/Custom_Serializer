@@ -42,7 +42,12 @@ patch = codec.prepare([{**rows[0], "quantity": 9}])
 updated = batch.replaced([0], patch)
 assert codec.open(884, updated.snapshot(884, 8, [0])).rows[0]["quantity"] == 9
 assert pages.snapshot(884, 7, 0, 1) == packet
+current = codec.open(884, packet)
+delta = patch.changes(current.checkpoint, 8, [0], source_positions=[0])
+assert current.refresh(delta).rows[0]["quantity"] == 9
 ```
+
+For an already prepared new revision with the same row count, `updated.changes(base, revision, positions)` reads the same positions it replaces. With a separate patch or reordered source, pass `source_positions` explicitly. For example, `[2, 0, 2]` identifies source values for destinations `[1, 3, 7]`. The targets must be strictly increasing. This copies the checked General records straight into the ordinary delta message. The sender must verify stream identity, schema, row keys, authorization and the complete change list.
 
 `replaced` requires the same schema and backend and one strictly increasing position per patch record. It allocates a new batch and copies all output bytes. Old pages stay attached to the old batch. Verify that the changed records still have the expected identities, update any derived totals and rebuild affected selections before serving the new revision. Prefer preparing the complete input when most records change.
 

@@ -19,6 +19,8 @@ pub use layout::{
 };
 mod record;
 mod rows;
+#[cfg(feature = "delta")]
+pub use rows::PreparedDelta;
 pub use rows::{PreparedBatch, RowIndex, RowSegment, RowSelection, Rows};
 #[cfg(feature = "serde")]
 mod serde_support;

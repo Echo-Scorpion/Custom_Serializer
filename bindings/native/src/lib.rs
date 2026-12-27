@@ -135,6 +135,34 @@ impl Prepared {
         self.batch.len()
     }
 
+    fn changes<'py>(
+        &self,
+        py: Python<'py>,
+        base: (u64, u64, usize),
+        revision: u64,
+        positions: &Bound<'_, PyTuple>,
+        source: Option<&Bound<'_, PyTuple>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let base = Checkpoint {
+            stream: base.0,
+            revision: base.1,
+            count: base.2,
+        };
+        if source.is_none() && base.count != self.batch.len() {
+            return Err(invalid(Error::SnapshotMismatch));
+        }
+        let targets = Self::positions(positions)?;
+        let indices = source.map(Self::positions).transpose()?;
+        let rows = self
+            .batch
+            .select(indices.as_deref().unwrap_or(&targets))
+            .map_err(invalid)?;
+        let delta = rows.delta(base, revision, &targets).map_err(invalid)?;
+        PyBytes::new_with(py, delta.byte_len(), |bytes| {
+            delta.write_exact(bytes).map_err(invalid)
+        })
+    }
+
     fn replaced(&self, positions: &Bound<'_, PyTuple>, patch: &Self) -> PyResult<Self> {
         let positions = Self::positions(positions)?;
         Ok(Self {
@@ -478,6 +506,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 5)?;
+    module.add("BACKEND_API", 6)?;
     module.add_class::<Codec>()
 }

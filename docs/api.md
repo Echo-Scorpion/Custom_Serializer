@@ -174,6 +174,15 @@ batch.copy_selected_into(&[2, 0], &mut page)?;
 assert_eq!(General::decode::<Line>(&page)?, [Line { key: 6 }, Line { key: 7 }]);
 let changed = General::prepare_with_limits(&[Line { key: 20 }], Limits::portable())?;
 let updated = batch.replaced(&[1], &changed)?;
+# #[cfg(feature = "delta")]
+{
+    let mut original = custom_serializer::Snapshot::new(42, 3, Vec::from(lines));
+    let message = changed.select_range(0..1)?.delta(original.checkpoint(), 4, &[1])?;
+    let mut delta = Vec::new();
+    message.write_into(&mut delta)?;
+    original.apply(&delta)?;
+    assert_eq!(original.rows()[1].key, 20);
+}
 let selected = updated.select(&[1, 0])?;
 let mut packet = vec![0; selected.byte_len()];
 selected.write_exact(&mut packet)?;
@@ -191,6 +200,8 @@ assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }
 Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Changing the source requires a new batch. Check authorization on each request and change streams whenever order, membership or authority changes.
 
 When a destination needs an exact allocation, use `select(positions)` to check the order and calculate the result size. This borrows the source and positions without allocating. With the `delta` feature, call `selected.snapshot(stream, revision)?` before asking for `byte_len()` to include the envelope. `write_exact` fills a slice of exactly that length. A size error leaves that slice untouched.
+
+With the same feature, `selected.delta(checkpoint, revision, targets)?` sends just the changes from checked General rows. Select source rows in the order of their **destination** positions. The targets must increase strictly and fit the checkpoint. For example, source positions `[2, 0, 2]` can replace destinations `[1, 3, 7]`. Confirm that the mapping preserves record identities and covers every change. The wire count, envelope, positions and row bytes are checked before writing. Use `write_into` to reuse a vector, or `byte_len` and `write_exact` for a preallocated destination. This path also works from a checked General row index. Compact data and selections already wrapped as snapshots are rejected. When membership, order or authority changes, start a new stream.
 
 For consecutive rows, `select_range(start..end)` checks two endpoints in constant time. Empty ranges through the end of the source are valid. Reversed or out-of-bounds ranges fail. Writing the bytes still costs time proportional to their length.
 

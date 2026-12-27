@@ -552,6 +552,18 @@ class _PortableBatch:
     def snapshot(self, stream, revision, positions):
         return self._copy(positions, _SNAPSHOT.pack(b"CSS1", stream, revision))
 
+    def changes(self, base, revision, positions, source):
+        stream, prior, count = base
+        prefix = bytearray(
+            _DELTA.pack(b"CSD1", stream, prior, revision, count, len(positions))
+        )
+        previous = -1
+        for i in positions:
+            _require(type(i) is int and previous < i < count, "delta index")
+            prefix.extend(_WORD.pack(i))
+            previous = i
+        return self._copy(positions if source is None else source, prefix)
+
     def order(self, positions):
         for i in positions:
             _require(type(i) is int and 0 <= i < len(self), "row position")
@@ -605,7 +617,7 @@ class PreparedBatch:
     def __len__(self) -> int:
         return len(self._batch)
 
-    def _positions(self, positions):
+    def _positions(self, positions, *, bound=None):
         _require(
             type(positions) in (list, tuple, range), "expected list, tuple or range"
         )
@@ -616,8 +628,9 @@ class PreparedBatch:
         if type(positions) is range:
             if not positions:
                 return range(0)
+            bound = len(self) if bound is None else bound
             _require(
-                0 <= positions[0] < len(self) and 0 <= positions[-1] < len(self),
+                0 <= positions[0] < bound and 0 <= positions[-1] < bound,
                 "row position",
             )
             if positions.step == 1:
@@ -633,6 +646,38 @@ class PreparedBatch:
             return self._batch.select(indices)
         except (TypeError, OverflowError) as exc:
             raise ValueError("row position") from exc
+
+    def changes(
+        self,
+        base: Checkpoint,
+        revision: int,
+        positions: Sequence[int],
+        *,
+        source_positions: Sequence[int] | None = None,
+    ) -> bytes:
+        """Replace increasing positions from this revision or a mapped selection."""
+        _require(type(base) is Checkpoint, "expected checkpoint")
+        _integer(revision, 0, _U64)
+        if revision <= base.revision:
+            raise SnapshotMismatch("revision must increase")
+        if source_positions is None and len(self) != base.count:
+            raise SnapshotMismatch("row count")
+        self._schema.check(base.count, Layout.GENERAL)
+        targets = self._positions(positions, bound=base.count)
+        _require(len(targets) <= base.count, "delta count")
+        sources = None
+        if source_positions is not None:
+            sources = tuple(self._positions(source_positions))
+            _require(len(sources) == len(targets), "replacement count")
+        try:
+            return self._batch.changes(
+                (base.stream, base.revision, base.count),
+                revision,
+                tuple(targets),
+                sources,
+            )
+        except (TypeError, OverflowError) as exc:
+            raise ValueError("invalid change type or range") from exc
 
     def replaced(
         self, positions: Sequence[int], patch: "PreparedBatch"
@@ -788,7 +833,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 5:
+                if getattr(native, "BACKEND_API", None) != 6:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,

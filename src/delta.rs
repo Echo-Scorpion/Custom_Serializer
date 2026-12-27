@@ -185,7 +185,7 @@ fn wide(data: &mut &[u8]) -> Result<u64> {
     Ok(u64::from_le_bytes(take(data, 8)?.try_into().unwrap()))
 }
 
-fn check_indices(indices: impl Iterator<Item = usize>, count: usize) -> Result<()> {
+pub(crate) fn check_indices(indices: impl Iterator<Item = usize>, count: usize) -> Result<()> {
     let mut min = 0;
     for index in indices {
         if index < min || index >= count {
