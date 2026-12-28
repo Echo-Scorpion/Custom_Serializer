@@ -9,7 +9,22 @@ from enum import IntEnum
 from itertools import pairwise
 from math import isfinite
 from threading import Lock
-from typing import Generic, TypeVar, cast
+from typing import Generic, NamedTuple, TypeVar, cast
+
+
+class ColumnInput(NamedTuple):
+    """Dense little-endian values for one field in a Columnar frame.
+
+    Text and bytes require u32 offsets from zero through the exact end.
+    Without tags all rows are present. Each supplied tag is one byte,
+    0 for missing, 1 for null or 2 for the next present value.
+    """
+
+    field_id: int
+    kind: int
+    values: bytes
+    offsets: bytes | None = None
+    tags: bytes | None = None
 
 
 class Layout(IntEnum):
@@ -435,6 +450,96 @@ def encode(schema: Schema, rows, layout: Layout = Layout.GENERAL) -> bytes:
     """Encode dictionaries. Keys must be field IDs and omitted fields must allow omission."""
     keys = tuple(f.id for f in schema.fields)
     return _encode(schema, rows, layout, keys, int)
+
+
+def _column_size(field, count, column):
+    _, _, values, offsets, tags = column
+    _require(type(values) is bytes, "expected immutable values")
+    present = count
+    if tags is not None:
+        _require(type(tags) is bytes and len(tags) == count, "column tags")
+        present = tags.count(2)
+        valid = present
+        if field.mode:
+            valid += tags.count(1)
+        if field.mode == Mode.OPTIONAL:
+            valid += tags.count(0)
+        _require(valid == count, "presence")
+    size = len(values) + (count if field.mode else 0)
+    if field.kind < Kind.TEXT:
+        _require(
+            offsets is None and len(values) == field.size * present,
+            "scalar column length",
+        )
+        if field.kind == Kind.BOOL:
+            _require(max(values, default=0) <= 1, "boolean")
+        elif field.kind in (Kind.F32, Kind.F64):
+            _require(
+                all(isfinite(v) for (v,) in _SCALAR[field.kind].iter_unpack(values)),
+                "non-finite number",
+            )
+        return size
+    _require(
+        type(offsets) is bytes
+        and len(offsets) == 4 * (present + 1)
+        and offsets[:4] == bytes(4),
+        "column offsets",
+    )
+    return size + 4 * present
+
+
+def _append_column(out, field, count, column):
+    _, _, values, offsets, tags = column
+    if offsets is None and not field.mode:
+        out.extend(values)
+        return
+    start = 0
+    cursor = 4
+    data = memoryview(values)
+    width = field.size if offsets is None else None
+    for i in range(count):
+        if field.mode:
+            tag = 2 if tags is None else tags[i]
+            out.append(tag)
+            if tag != 2:
+                continue
+        if offsets is None:
+            end = start + width
+        else:
+            (end,) = _WORD.unpack_from(offsets, cursor)
+            cursor += 4
+            _require(start <= end <= len(data), "column offset")
+            length = end - start
+            _require(
+                length <= _VALUE and (not field.max_len or length <= field.max_len),
+                "value length",
+            )
+            if field.kind == Kind.TEXT:
+                # Check each boundary. Two adjacent partial sequences can
+                # form a well-formed string when decoded together.
+                values[start:end].decode("utf-8")
+            out.extend(_WORD.pack(length))
+        out.extend(data[start:end])
+        start = end
+    _require(start == len(data), "column end")
+
+
+def _encode_columns(template, fields, count, columns):
+    start = len(template)
+    base = start + 4 * (len(fields) + 1)
+    length = base
+    for field, column in zip(fields, columns, strict=True):
+        length += _column_size(field, count, column)
+        _require(length <= _LIMIT, "byte limit")
+    out = bytearray(template)
+    out[4] = Layout.COLUMNAR
+    _WORD.pack_into(out, 16, count)
+    _WORD.pack_into(out, 20, length - start)
+    out.extend(bytes(base - start))
+    for i, (field, column) in enumerate(zip(fields, columns, strict=True), 1):
+        _append_column(out, field, count, column)
+        _WORD.pack_into(out, start + 4 * i, len(out) - base)
+    return bytes(out)
 
 
 def _bounded_input(schema, values, layout):
@@ -989,7 +1094,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 11:
+                if getattr(native, "BACKEND_API", None) != 12:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,
@@ -999,7 +1104,7 @@ class NamedCodec(Generic[_Row]):
 
     @property
     def backend(self) -> str:
-        """The backend for General operations and Compact preparation."""
+        """The backend for General, Compact and packed column operations."""
         return "native" if self._native is not None else "portable"
 
     def with_backend(self, backend: str) -> "NamedCodec[_Row]":
@@ -1094,6 +1199,35 @@ class NamedCodec(Generic[_Row]):
         )
         batch = _PortableBatch(frame, memoryview(offsets.tobytes()).cast("I"))
         return PreparedBatch(self._schema, batch)
+
+    def encode_columns(self, count: int, columns: Sequence[ColumnInput]) -> bytes:
+        """Write Columnar from immutable buffers in ascending field ID order.
+
+        Only present values go into the buffers. Inputs are in the field's
+        wire units. The returned bytes are independent of the inputs.
+        """
+        _require(type(count) is int, "row count")
+        self._schema.check(count, Layout.COLUMNAR)
+        fields = self._schema.fields
+        _require(type(columns) in (list, tuple), "expected list or tuple")
+        if type(columns) is list:
+            columns = tuple(columns[: len(fields) + 1])
+        _require(len(columns) == len(fields), "column count")
+        for field, column in zip(fields, columns, strict=True):
+            _require(
+                type(column) is ColumnInput
+                and type(column.field_id) is int
+                and column.field_id == field.id
+                and type(column.kind) in (int, Kind)
+                and column.kind == field.kind,
+                "column schema",
+            )
+        if self._native is not None:
+            try:
+                return self._native.encode_columns(count, columns)
+            except (TypeError, OverflowError) as exc:
+                raise ValueError("invalid column input") from exc
+        return _encode_columns(self._template, fields, count, columns)
 
     def encode(self, rows: Sequence[_Row], layout: Layout = Layout.GENERAL) -> bytes:
         """Write named records in the requested layout."""

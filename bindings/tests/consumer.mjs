@@ -30,6 +30,9 @@ const frames = Object.fromEntries(
 );
 assert.deepEqual(codec.encode([]), frames.Template);
 const original = codec.decode(frames.General);
+const columns = new Uint8Array(readFileSync("columns.bin"));
+assert.deepEqual(columns, frames.Columnar);
+assert.deepEqual(codec.decode(columns), original);
 assert.equal(codec.validateFrame(frames.General), original.length);
 assert.equal(original[0].code, "0001-Ø");
 assert.equal(original[0].price, 2n ** 64n - 1n);

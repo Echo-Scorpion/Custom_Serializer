@@ -25,6 +25,38 @@ GOOD = {
 
 
 class NativeCodecTests(unittest.TestCase):
+    def test_packed_columns_use_checked_native_path_and_recover(self):
+        import struct
+        from unittest.mock import patch
+
+        from custom_serializer import ColumnInput
+
+        codec = NamedCodec(TEMPLATE, NAMES, backend="native")
+        expected = codec.with_backend("portable").encode([GOOD], Layout.COLUMNAR)
+        label = GOOD["label"].encode()
+        fields = (
+            ColumnInput(1, Kind.TEXT, label, struct.pack("<II", 0, len(label))),
+            ColumnInput(2, Kind.I64, struct.pack("<q", GOOD["count"])),
+            ColumnInput(3, Kind.BYTES, b"", bytes(4), tags=b"\0"),
+            ColumnInput(4, Kind.BOOL, b"", tags=b"\x01"),
+            ColumnInput(5, Kind.F32, struct.pack("<f", -0.0)),
+            ColumnInput(6, Kind.U64, struct.pack("<Q", GOOD["version"])),
+        )
+        with patch(
+            "custom_serializer._encode_columns", side_effect=AssertionError("fallback")
+        ):
+            self.assertEqual(codec.encode_columns(1, fields), expected)
+            for key, value in (
+                ("tags", b"\x01"),
+                ("values", b""),
+                ("offsets", bytes(8)),
+            ):
+                broken = fields[0]._replace(**{key: value})
+                with self.assertRaises(ValueError):
+                    codec.encode_columns(1, (broken, *fields[1:]))
+            self.assertEqual(codec.encode_columns(1, fields), expected)
+        self.assertEqual(codec.decode(expected), [GOOD])
+
     def test_compact_relay_checks_bytes_and_keeps_native_storage(self):
         from unittest.mock import patch
 
@@ -54,7 +86,7 @@ class NativeCodecTests(unittest.TestCase):
                 for visit in (native.prepare_frame, native.validate_frame):
                     with self.assertRaises(ValueError):
                         visit(bad, layout=Layout.COMPACT)
-        self.assertEqual(ext.BACKEND_API, 11)
+        self.assertEqual(ext.BACKEND_API, 12)
 
     def test_native_compact_records_and_snapshots_do_not_fall_back_on_conversion_failure(
         self,

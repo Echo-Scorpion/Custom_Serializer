@@ -1,6 +1,7 @@
 //! Schema-driven row conversion. The core crate owns the wire format.
 use custom_serializer::{
-    Cells, Checkpoint, Error, Kind, Limits, PreparedBatch, RowSelection, Template, Value,
+    Cells, Checkpoint, ColumnData, ColumnInput, Error, Kind, Limits, PreparedBatch, RowSelection,
+    Template, Value,
 };
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -450,6 +451,56 @@ impl Codec {
         })
     }
 
+    fn encode_columns<'py>(
+        &self,
+        py: Python<'py>,
+        count: usize,
+        columns: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        fn optional<'a>(part: &'a Bound<'_, PyAny>) -> PyResult<Option<&'a [u8]>> {
+            if part.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(part.cast_exact::<PyBytes>()?.as_bytes()))
+        }
+
+        // ColumnInput is an immutable named tuple. Borrow only the tuple's
+        // slots and exact bytes objects, never a mutable buffer or a view.
+        let fields = self.template.fields();
+        if columns.len() != fields.len() {
+            return Err(invalid(Error::SchemaMismatch));
+        }
+        let mut inputs = Vec::with_capacity(fields.len());
+        for (column, field) in columns.as_slice().iter().zip(fields) {
+            let [id, kind, values, offsets, tags] = column.cast::<PyTuple>()?.as_slice() else {
+                return Err(invalid(Error::SchemaMismatch));
+            };
+            if id.cast_exact::<PyInt>()?.extract::<u16>()? != field.id
+                || kind.is_exact_instance_of::<PyBool>()
+                || kind.cast::<PyInt>()?.extract::<u8>()? != field.kind as u8
+            {
+                return Err(invalid(Error::SchemaMismatch));
+            }
+            let mut input = ColumnInput::new(
+                field.id,
+                ColumnData::LittleEndian {
+                    kind: field.kind,
+                    values: values.cast_exact::<PyBytes>()?.as_bytes(),
+                    offsets: optional(offsets)?,
+                },
+            );
+            if let Some(tags) = optional(tags)? {
+                input = input.with_tags(tags)
+            }
+            inputs.push(input);
+        }
+        self.write(py, |out| {
+            self.template
+                .encode_columns_into(count, &inputs, out, Limits::portable())?;
+            Ok(())
+        })
+    }
+
     fn validate_frame(&self, frame: &[u8]) -> PyResult<usize> {
         self.template
             .validate_frame(frame, Limits::portable())
@@ -642,6 +693,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 11)?;
+    module.add("BACKEND_API", 12)?;
     module.add_class::<Codec>()
 }

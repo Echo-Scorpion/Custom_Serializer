@@ -5,7 +5,8 @@
 This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scorpion/Custom_Serializer/issues/5) for the read pipeline study.
 
 - Prepare General and Compact batches once in Rust, Python and TypeScript. Copy a bounded page or snapshot in caller-specified order, including repeated positions. A checked row index also supports forwarding a selection.
-- Use `template.compact()` in Rust to read, validate, index or write Compact using an existing schema. In Python, pass `layout=Layout.COMPACT` to `prepare`, `validate_frame` or `prepare_frame`. Install matching Python and optional native packages together. Native interface version 11 adds Compact reads, writes, snapshots and forwarding.
+- Use `template.compact()` in Rust to read, validate, index or write Compact using an existing schema. In Python, pass `layout=Layout.COMPACT` to `prepare`, `validate_frame` or `prepare_frame`. Install matching Python and optional native packages together. Native interface version 12 includes Compact reads, writes, snapshots and forwarding.
+- Write Columnar frames directly from checked Rust slices, runtime templates or packed Python buffers. Existing readers accept the same v1 bytes.
 - Pass `Layout.Compact` to TypeScript `prepare`, `validateFrame` or `prepareFrame` to use Compact explicitly. Forward selected rows from a checked frame without building JavaScript row objects.
 - Compare checked forwarding and repeated pages with equally indexed JSON in Python and TypeScript. Run the [forwarding study](docs/pilot.md#isolate-forwarding-and-reuse) twice to check median and tail gains.
 - Replace changed records in an immutable prepared batch. Determine the exact size of a selected frame or snapshot before writing it into a caller-owned slice.

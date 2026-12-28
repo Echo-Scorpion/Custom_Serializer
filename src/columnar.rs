@@ -1,3 +1,8 @@
+mod input;
+#[cfg(feature = "bindings")]
+pub(crate) use input::assemble;
+pub use input::{ColumnData, ColumnInput};
+
 use crate::layout::COLUMNAR;
 use crate::wire::{get, len32, parse, take, word};
 use crate::{Columnar, Error, Field, Limits, Record, Result, Schema, Value};
@@ -212,25 +217,11 @@ pub(crate) fn decode<'a, R: Record<'a>, const REUSE: bool>(
 // length is the entire validation. Boolean and float payloads still need
 // domain checks, even for unrequested columns.
 fn validate_column(f: Field, bytes: &[u8], rows: usize, limits: Limits) -> Result<()> {
-    use crate::{Kind, Mode};
+    use crate::Mode;
     if f.mode == Mode::Required {
         if let Some(width) = f.kind.width() {
             debug_assert_eq!(width.checked_mul(rows), Some(bytes.len()));
-            let valid = match f.kind {
-                Kind::Bool => bytes.iter().all(|&v| v <= 1),
-                Kind::F32 => bytes
-                    .chunks_exact(4)
-                    .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite()),
-                Kind::F64 => bytes
-                    .chunks_exact(8)
-                    .all(|v| f64::from_le_bytes(v.try_into().unwrap()).is_finite()),
-                _ => true,
-            };
-            return if valid {
-                Ok(())
-            } else {
-                Err(Error::Invalid("column value"))
-            };
+            return validate_scalars(f.kind, bytes);
         }
     }
     let mut cursor = bytes;
@@ -241,4 +232,23 @@ fn validate_column(f: Field, bytes: &[u8], rows: usize, limits: Limits) -> Resul
         return Err(Error::Invalid("column length"));
     }
     Ok(())
+}
+
+fn validate_scalars(kind: crate::Kind, bytes: &[u8]) -> Result<()> {
+    use crate::Kind;
+    let valid = match kind {
+        Kind::Bool => bytes.iter().all(|&v| v <= 1),
+        Kind::F32 => bytes
+            .chunks_exact(4)
+            .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite()),
+        Kind::F64 => bytes
+            .chunks_exact(8)
+            .all(|v| f64::from_le_bytes(v.try_into().unwrap()).is_finite()),
+        _ => true,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Invalid("column value"))
+    }
 }

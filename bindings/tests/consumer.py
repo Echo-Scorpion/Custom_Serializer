@@ -7,6 +7,41 @@ from pathlib import Path
 from entry import codec
 
 
+def packed_frame():
+    # Build all columns independently of the row reader and reference bytes.
+    from custom_serializer import ColumnInput, Kind
+
+    columns = (
+        ColumnInput(
+            1,
+            Kind.TEXT,
+            "0001-Ø\ufeff中\0💡".encode(),
+            struct.pack("<4I", 0, 7, 18, 18),
+        ),
+        ColumnInput(2, Kind.I64, struct.pack("<3q", -(2**63), 2**63 - 1, -1)),
+        ColumnInput(3, Kind.U64, struct.pack("<3Q", 2**64 - 1, 0, 128)),
+        ColumnInput(4, Kind.F64, struct.pack("<3d", -0.0, 0.125, 123.5)),
+        ColumnInput(
+            6, Kind.TEXT, b"01.2300", struct.pack("<2I", 0, 7), bytes([0, 1, 2])
+        ),
+        ColumnInput(7, Kind.BOOL, bytes([0, 1]), tags=bytes([2, 1, 2])),
+        ColumnInput(
+            8,
+            Kind.BYTES,
+            bytes([0, 255, 3, 1, 2, 3, 4, 5]),
+            struct.pack("<4I", 0, 3, 3, 8),
+        ),
+        ColumnInput(9, Kind.F32, struct.pack("<3f", -1.25, 0, 3.25)),
+        ColumnInput(10, Kind.U8, bytes([255, 0, 1])),
+        ColumnInput(11, Kind.U16, struct.pack("<3H", 65535, 256, 42)),
+        ColumnInput(12, Kind.U32, struct.pack("<3I", 2**32 - 1, 127, 128)),
+        ColumnInput(13, Kind.I8, struct.pack("<3b", -128, 127, 0)),
+        ColumnInput(14, Kind.I16, struct.pack("<3h", -32768, 324, 0)),
+        ColumnInput(15, Kind.I32, struct.pack("<3i", -(2**31), -8910, 0)),
+    )
+    return codec.encode_columns(3, columns)
+
+
 def main():
     layouts = ("General", "Fixed", "Columnar", "Compact")
     frames = {
@@ -18,6 +53,10 @@ def main():
     }
     assert codec.encode([]) == frames["Template"]
     original = codec.decode(frames["General"])
+    packed = packed_frame()
+    assert packed == frames["Columnar"]
+    assert codec.decode(packed) == original
+    Path("columns.bin").write_bytes(packed)
     assert codec.validate_frame(frames["General"]) == len(original)
     assert original[0]["code"] == "0001-Ø"
     assert original[0]["price"] == 2**64 - 1

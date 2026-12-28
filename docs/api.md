@@ -63,6 +63,49 @@ assert!(frame.is_empty());
 
 General, Compact and Fixed support both iterator forms. They require an exact length. Conversion stops at the first failure. For a reusable buffer with explicit limits use `try_encode_iter_into_with_limits`.
 
+## Write from existing columns
+
+With the `columnar` feature, pass one borrowed column per field, in increasing field ID order. This produces an ordinary Columnar frame. The reader needs no new format or schema. Use `encode_columns_into` to reuse an allocation and `encode_columns_into_with_limits` to set explicit bounds. On error the destination becomes empty.
+
+```rust
+# #[cfg(feature = "columnar")]
+# {
+use custom_serializer::{Columnar, ColumnData, ColumnInput, Limits, Presence, Record};
+
+#[derive(Record, Debug, PartialEq)]
+#[record(id = 221, version = 1)]
+struct Count {
+    #[field(id = 1)]
+    bin: u16,
+    #[field(id = 4, tag = 100)]
+    units: Presence<i32>,
+}
+
+let columns = [
+    ColumnInput::new(1, ColumnData::U16(&[1, 5, 9])),
+    ColumnInput::new(4, ColumnData::I32(&[-2])).with_tags(&[0, 2, 1]),
+];
+let mut buf = Vec::new();
+Columnar::encode_columns_into_with_limits::<Count>(
+    3, &columns, &mut buf, Limits::portable(),
+)?;
+let expected = [
+    Count { bin: 1, units: Presence::Missing },
+    Count { bin: 5, units: Presence::Value(-2) },
+    Count { bin: 9, units: Presence::Null },
+];
+assert_eq!(buf, Columnar::encode(&expected)?);
+assert_eq!(Columnar::decode::<Count>(&buf)?, expected);
+# }
+# Ok::<(), custom_serializer::Error>(())
+```
+
+Only present values occupy slots in the input. If tags are supplied, every row has one byte. Missing (0) requires an optional field. Null (1) requires a nullable or optional field. Present (2) consumes the next value, which may be empty. Omit the tags for an entirely present column. The schema supplies application tags such as 100 above. Convert quantities into their declared units first. This path checks wire values and skips application adapters.
+
+Use `ColumnData::LittleEndian` for a packed slice. Fixed-width scalars have no offsets or padding. Booleans use one byte containing 0 or 1 and floats must be finite. Text and bytes require a separate array of little-endian u32 byte offsets with one leading zero and one exclusive end per present value. Offsets must be nondecreasing and end exactly at the data length. Text boundaries must each be valid UTF-8. The writer converts these offsets to the usual per-value lengths.
+
+With `bindings`, `template.encode_columns_into(count, &columns, &mut buf, limits)` uses the same checks with a trusted runtime schema. The borrowed inputs are needed only for the call. Keep all columns in the same row order, authorized scope and source revision. The frame contains no proof that two same-length inputs describe the same records. Measure any sorting, column construction and conversion along with the write when starting from rows.
+
 ## Declarations
 
 A record must use nonzero identifiers, named fields and no more than one borrow lifetime.

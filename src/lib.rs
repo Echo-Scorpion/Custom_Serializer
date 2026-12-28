@@ -157,7 +157,7 @@ codec!(
 #[cfg(feature = "columnar")]
 mod columnar;
 #[cfg(feature = "columnar")]
-pub use columnar::{Column, Columns};
+pub use columnar::{Column, ColumnData, ColumnInput, Columns};
 #[cfg(feature = "columnar")]
 codec!(
     /// One region per field for scanning individual columns.

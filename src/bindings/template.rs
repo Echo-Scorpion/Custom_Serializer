@@ -304,6 +304,27 @@ impl Template {
         Ok(())
     }
 
+    /// Write a complete Columnar frame using the trusted schema and
+    /// explicit resource limits. Columns contain dense values in wire
+    /// units, in field-ID order. Errors leave the destination empty.
+    #[cfg(feature = "columnar")]
+    pub fn encode_columns_into(
+        &self,
+        count: usize,
+        columns: &[crate::ColumnInput<'_>],
+        out: &mut Vec<u8>,
+        limits: Limits,
+    ) -> Result<()> {
+        crate::output::replace(out, |out| {
+            crate::columnar::assemble(&self.fields, count, columns, out, limits, |prefix| {
+                prefix.copy_from_slice(&self.bytes);
+                prefix[4] = crate::layout::COLUMNAR;
+                prefix[16..20].copy_from_slice(&len32(count)?);
+                Ok(())
+            })
+        })
+    }
+
     /// Write one General frame without materializing intermediate records.
     /// The callback must supply exactly one value for every field in each row.
     /// On a conversion or codec error, the destination is cleared.

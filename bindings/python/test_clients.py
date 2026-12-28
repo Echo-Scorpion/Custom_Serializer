@@ -32,6 +32,111 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_packed_columns_match_rows_and_check_every_boundary(self):
+        from struct import pack
+
+        from custom_serializer import ColumnInput
+
+        fields = (
+            ColumnInput(2, Kind.TEXT, "000-Ø二".encode(), pack("<4I", 0, 6, 9, 9)),
+            ColumnInput(4, Kind.I64, pack("<3q", -(1 << 63), (1 << 63) - 1, 0)),
+            ColumnInput(8, Kind.BOOL, b"\x00\x01", tags=bytes([1, 2, 2])),
+            ColumnInput(
+                22, Kind.BYTES, b"\x00\xff", pack("<II", 0, 2), bytes([0, 1, 2])
+            ),
+        )
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            expected = codec.encode(ROWS, Layout.COLUMNAR)
+            self.assertEqual(codec.encode_columns(3, fields), expected)
+            self.assertEqual(codec.decode(codec.encode_columns(3, list(fields))), ROWS)
+            for bad in (True, None, -1, 3.0, 100001, 2**65, 2, 4):
+                with self.assertRaises(ValueError):
+                    codec.encode_columns(bad, fields)
+            for bad in (
+                None,
+                iter(fields),
+                fields[:3],
+                fields + fields,
+                fields[::-1],
+                tuple(map(tuple, fields)),
+            ):
+                with self.assertRaises(ValueError):
+                    codec.encode_columns(3, bad)
+            for i, patch in (
+                (0, dict(field_id=True)),
+                (0, dict(values=bytearray(fields[0].values))),
+                (0, dict(offsets=memoryview(fields[0].offsets))),
+                (0, dict(offsets=None)),
+                (0, dict(offsets=b"")),
+                (0, dict(offsets=pack("<4I", 1, 6, 9, 9))),
+                (0, dict(offsets=pack("<4I", 0, 6, 10, 9))),
+                (0, dict(offsets=pack("<4I", 0, 6, 6, 6))),
+                (0, dict(offsets=pack("<4I", 0, 5, 9, 9))),
+                (0, dict(offsets=pack("<4I", 0, 9, 6, 9))),
+                (0, dict(offsets=pack("<4I", 0, 9, 9, 9))),
+                (0, dict(values=b"\xff" * 9)),
+                (0, dict(tags=b"\x01\x02\x02")),
+                (1, dict(kind=Kind.U64)),
+                (1, dict(kind=8.0)),
+                (1, dict(values=bytes(25))),
+                (1, dict(offsets=b"")),
+                (2, dict(tags=b"\x00\x02\x02")),
+                (2, dict(tags=b"\x01\x02")),
+                (2, dict(tags=bytearray([1, 2, 2]))),
+                (2, dict(values=b"\x00\x02")),
+                (2, dict(values=b"\x00")),
+                (3, dict(tags=bytes([0, 3, 2]))),
+                (3, dict(tags=None)),
+                (3, dict(values=b"12345", offsets=pack("<II", 0, 5))),
+            ):
+                bad = list(fields)
+                bad[i] = bad[i]._replace(**patch)
+                with self.assertRaises(ValueError, msg=str(patch)):
+                    codec.encode_columns(3, bad)
+            self.assertEqual(codec.encode_columns(3, fields), expected)
+
+    def test_packed_columns_accept_empty_and_finite_scalars(self):
+        from struct import pack
+
+        from custom_serializer import ColumnInput
+
+        schema = Schema(
+            44,
+            2,
+            (
+                Field(1, Kind.F32),
+                Field(2, Kind.F64, Mode.OPTIONAL),
+                Field(3, Kind.TEXT, Mode.NULLABLE),
+            ),
+        )
+        template = encode(schema, [])
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(template, ("f", "d", "n"), backend=backend)
+            empty = (
+                ColumnInput(1, 9, b""),
+                ColumnInput(2, 10, b""),
+                ColumnInput(3, 12, b"", bytes(4)),
+            )
+            self.assertEqual(
+                codec.encode_columns(0, empty), codec.encode([], Layout.COLUMNAR)
+            )
+            good = (
+                ColumnInput(1, 9, pack("<f", -0.0), tags=b"\x02"),
+                ColumnInput(2, 10, pack("<d", 1.0)),
+                ColumnInput(3, 12, b"", bytes(8)),
+            )
+            self.assertEqual(
+                codec.encode_columns(1, good),
+                codec.encode([{"f": -0.0, "d": 1.0, "n": ""}], Layout.COLUMNAR),
+            )
+            for i, fmt in enumerate(("<f", "<d")):
+                for value in (float("nan"), float("inf"), float("-inf")):
+                    bad = list(good)
+                    bad[i] = bad[i]._replace(values=pack(fmt, value))
+                    with self.assertRaises(ValueError):
+                        codec.encode_columns(1, bad)
+
     def test_layout_is_derived_from_the_captured_bytes(self):
         from dataclasses import replace
 

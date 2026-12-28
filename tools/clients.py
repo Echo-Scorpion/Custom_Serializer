@@ -112,11 +112,21 @@ def run_consumers(
         "TypeScript": (["node", "consumer.mjs"], app),
         "Rust": ([*cmd, "--updates"], ROOT),
     }
-    # The Python producer writes a prepared selection for the TypeScript reader.
+    # The Python producer writes columns and prepared selections for the other readers.
     readers = {
         name: io.BytesIO(subprocess.check_output(args, input=wire, cwd=folder, env=env))
         for name, (args, folder) in commands.items()
     }
+    columns = (app / "columns.bin").read_bytes()
+    # Rust's corpus reader checks decoding, iteration and exact re-encoding.
+    verdict = subprocess.check_output(
+        [*cmd, "--corpus"],
+        cwd=ROOT,
+        env=env,
+        input=struct.pack("<I", len(columns)) + columns,
+    )
+    if verdict.strip() != b"1":
+        raise ValueError("Rust rejected the packed column fixture")
     accepted = 0
     for label, _, required in cases:
         results = []

@@ -194,6 +194,30 @@ frame = encode(parts, [{1: "0003-Ø", 2: 12}], Layout.GENERAL)
 assert decode(parts, frame) == [{1: "0003-Ø", 2: 12}]
 ```
 
+### Write packed Python columns
+
+Use `codec.encode_columns` when the source already supplies immutable buffers. This example uses the `parts` schema above.
+
+```python
+from struct import pack
+from custom_serializer import ColumnInput, NamedCodec
+
+codec = NamedCodec(encode(parts, []), ("code", "quantity"))
+columns = (
+    ColumnInput(1, Kind.TEXT, "0003-ØA".encode(), offsets=pack("<3I", 0, 7, 8)),
+    ColumnInput(2, Kind.I32, pack("<2i", 12, -1)),
+)
+frame = codec.encode_columns(2, columns)
+assert codec.decode(frame) == [
+    {"code": "0003-Ø", "quantity": 12},
+    {"code": "A", "quantity": -1},
+]
+```
+
+Pass a list or tuple in field ID order. Values, tags and offsets must be exact `bytes` objects. Pack only present values using little-endian wire types, including binary floats. The schema supplies any application tag. Text and byte columns use one u32 byte offset per present value plus the initial zero. The final offset must equal the buffer length. Other kinds omit offsets. To distinguish missing, null and present rows on an optional column use `tags=bytes([0, 1, 2])` and supply just the last value. With no tags, supply one value per row.
+
+The output owns a complete Columnar frame. Keep the source revision, ordering and authorization consistent across columns. This writes a single frame without retaining a row index or a revision. Charge the cost of packing, copying mutable inputs and converting units if your source supplies dictionaries. Existing row writers remain available.
+
 ## TypeScript
 
 ```ts
@@ -232,7 +256,7 @@ Omit `--native` on both commands to build the two portable packages. The tool cr
 
 Install the exact wheel filenames for your platform with `python -m pip install --no-index --no-deps` followed by the paths. Install the JavaScript package with `npm install --ignore-scripts ./dist/clients-0.3.0/custom-serializer-reference-0.3.0.tgz`. It exports ECMAScript modules and declarations. The generated TypeScript file imports that package by name.
 
-Python's `codec.backend` reports the selected implementation. When installed, the matching native package handles General and Compact reads, writes, snapshots, validation and preparation for named records. `codec.with_backend("portable")` and `codec.with_backend("native")` request a specific implementation. An unavailable required extension fails at import. An incompatible installed extension or invalid message is an error and never triggers a second decoder. Fixed and Columnar use the portable codec. Install matching 0.3 packages with native interface version 11. Pass `bytes` for native reads and plain Python dictionaries containing built-in values for writes.
+Python's `codec.backend` reports the selected implementation. When installed, the matching native package handles General and Compact reads, writes, snapshots, validation and preparation for named records. `codec.with_backend("portable")` and `codec.with_backend("native")` request a specific implementation. An unavailable required extension fails at import. An incompatible installed extension or invalid message is an error and never triggers a second decoder. Fixed and Columnar row operations use the portable codec. The optional extension also handles `encode_columns` directly. Install matching 0.3 packages with native interface version 12. Pass `bytes` for native reads and plain Python dictionaries containing built-in values for row writes.
 
 The extension compiles a trusted template into an ordered field list. It writes borrowed text and bytes into the output frame before releasing Python objects. Already ordered keys need no second lookup. A reordered or omitted key switches the rest of that row to checked name lookup. Each call returns independent bytes, and the codec retains a reusable output allocation. The reader stages Python dictionaries until the whole frame succeeds. The Rust `Template` interface is also available directly to other language adapters with the `bindings` feature. It validates the wire kinds, bounds and presence rules. An adapter must preserve application semantics associated with tags.
 
