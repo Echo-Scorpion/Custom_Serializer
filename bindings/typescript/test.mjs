@@ -216,6 +216,52 @@ for (const value of [
 ]) {
   assert.throws(() => encode(words, [{ 1: value }], 4), RangeError);
 }
+// Non-ASCII and large text must write straight into the frame. Crossing a
+// length boundary must shift the encoded data intact for Compact.
+{
+  const open = { ...words, fields: [{ id: 1, kind: 12 }] };
+  const values = [
+    "ß",
+    "漢",
+    "😀",
+    "a".repeat(126) + "ß",
+    "a".repeat(16382) + "ß",
+    "a".repeat(2097150) + "ß",
+    "a".repeat(129),
+    "ß".repeat(128),
+    "😀".repeat(129),
+    "b".repeat(257) + "\0",
+    "\ufeffe\u0301",
+  ];
+  const encoder = new TextEncoder();
+  const expected = values.map((text) => encoder.encode(text));
+  const original = TextEncoder.prototype.encode;
+  let copies = 0;
+  try {
+    TextEncoder.prototype.encode = function (text) {
+      copies++;
+      return original.call(this, text);
+    };
+    for (const layout of [1, 3, 4]) {
+      for (const [i, value] of values.entries()) {
+        const packet = encode(open, [{ 1: value }], layout);
+        assert.deepEqual(packet.slice(-expected[i].length), expected[i]);
+        assert.deepEqual(decode(open, packet), [{ 1: value }]);
+      }
+      for (const bad of [
+        "\ud800",
+        "\udbffx",
+        "A".repeat(300) + "\udfff",
+        "a".repeat(257) + "\ud800",
+      ]) {
+        assert.throws(() => encode(open, [{ 1: bad }], layout), RangeError);
+      }
+    }
+    assert.equal(copies, 0, "no intermediate UTF-8 buffers");
+  } finally {
+    TextEncoder.prototype.encode = original;
+  }
+}
 const narrow = {
   id: 100,
   version: 1,

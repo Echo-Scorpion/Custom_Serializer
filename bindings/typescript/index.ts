@@ -553,6 +553,7 @@ interface NamedPlan {
   template: DataView;
   header: Uint8Array;
   keys: ReadonlySet<string>;
+  hint: number;
   minimum: number;
   integers: boolean;
   build?: BuildRow<object> | undefined;
@@ -687,6 +688,41 @@ function decodeRows(
   return rows;
 }
 
+// Lengths are bounded by maxValue, which always fits in four varint bytes.
+function lengthWidth(n: number) {
+  return n < 128 ? 1 : n < 16384 ? 2 : n < 2097152 ? 3 : 4;
+}
+
+// The caller reserves three bytes per code unit. Reject isolated
+// surrogates instead of substituting a replacement character.
+function writeShortText(out: Uint8Array, start: number, input: string) {
+  let end = start;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    if (c < 128) out[end++] = c;
+    else if (c < 2048) {
+      out[end++] = 0xc0 | (c >> 6);
+      out[end++] = 0x80 | (c & 63);
+    } else if (c < 0xd800 || c > 0xdfff) {
+      out[end++] = 0xe0 | (c >> 12);
+      out[end++] = 0x80 | ((c >> 6) & 63);
+      out[end++] = 0x80 | (c & 63);
+    } else {
+      const low = input.charCodeAt(++i);
+      check(
+        c < 0xdc00 && low >= 0xdc00 && low < 0xe000,
+        "valid Unicode required",
+      );
+      const scalar = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+      out[end++] = 0xf0 | (scalar >> 18);
+      out[end++] = 0x80 | ((scalar >> 12) & 63);
+      out[end++] = 0x80 | ((scalar >> 6) & 63);
+      out[end++] = 0x80 | (scalar & 63);
+    }
+  }
+  return end - start;
+}
+
 class Writer {
   b = new Uint8Array(512);
   dv = view(this.b);
@@ -768,6 +804,56 @@ class Writer {
     else if (width === 2) this.dv.setUint16(at, v, true);
     else this.dv.setUint32(at, v, true);
   }
+  text(f: Field, input: string, layout: number) {
+    // UTF-16 length bounds the UTF-8 length from below. The Compact
+    // prefix may grow when a non-ASCII value crosses a varint boundary.
+    const n = input.length;
+    checkSize(f, n);
+    const start = this.pos;
+    const compact = layout === Layout.Compact;
+    const width = compact ? lengthWidth(n) : 4;
+    const at = start + width;
+    const capacity = Math.min(
+      3 * n,
+      f.maxLen || maxValue,
+      maxValue,
+      maxBytes - at,
+    );
+    check(capacity >= n, "byte limit");
+    let length: number;
+    if (n <= 96 && at + 3 * n <= maxBytes) {
+      // At most 288 bytes of private scratch. Publish only the checked
+      // length, leaving the unused bytes zero for Fixed padding.
+      this.ensure(at + 3 * n);
+      length = writeShortText(this.b, at, input);
+      check(length <= capacity, "value length");
+    } else {
+      check(!/[\ud800-\udfff]/u.test(input), "valid Unicode required");
+      this.ensure(at + capacity);
+      const { read, written } = encoder.encodeInto(
+        input,
+        this.b.subarray(at, at + capacity),
+      );
+      check(read === n, "value length");
+      length = written;
+    }
+    this.pos = at + length;
+    if (!compact) {
+      this.dv.setUint32(start, length, true);
+      return;
+    }
+    const count = lengthWidth(length);
+    if (count > width) {
+      this.reserve(count - width);
+      this.b.copyWithin(start + count, at, at + length);
+    }
+    let i = start;
+    while (length >= 128) {
+      this.b[i++] = (length & 127) | 128;
+      length >>>= 7;
+    }
+    this.b[i] = length;
+  }
   value(f: Field, v: Cell, layout: number) {
     const k = f.kind;
     if (k <= 8) {
@@ -788,36 +874,16 @@ class Writer {
       this.byte(+v);
       return;
     }
-    let b: Uint8Array;
-    if (k === 12) {
-      if (typeof v === "string" && v.length <= 128 && !/[^\x00-\x7f]/.test(v)) {
-        const n = v.length;
-        check(!f.maxLen || n <= f.maxLen, "value length");
-        if (layout === Layout.Compact) this.small(n);
-        else this.word(n);
-        const at = this.reserve(n);
-        for (let i = 0; i < n; i++) this.b[at + i] = v.charCodeAt(i);
-        return;
-      }
-      check(
-        typeof v === "string" &&
-          v.length <= maxValue &&
-          !/[\ud800-\udfff]/u.test(v),
-        "valid Unicode required",
-      );
-      b = encoder.encode(v);
-    } else {
-      check(v instanceof Uint8Array, "bytes required");
-      b = v;
+    if (k === Kind.Text) {
+      check(typeof v === "string", "text required");
+      return this.text(f, v, layout);
     }
-    check(
-      b.length <= maxValue && (!f.maxLen || b.length <= f.maxLen),
-      "value length",
-    );
-    if (layout === 4) this.small(b.length);
-    else this.word(b.length);
-    const start = this.reserve(b.length);
-    this.b.set(b, start);
+    check(v instanceof Uint8Array, "bytes required");
+    checkSize(f, v.length);
+    if (layout === Layout.Compact) this.small(v.length);
+    else this.word(v.length);
+    const start = this.reserve(v.length);
+    this.b.set(v, start);
   }
   cell(f: Field, row: object, layout: number, key: string | number) {
     const present = Object.hasOwn(row, key);
@@ -868,14 +934,21 @@ function encodeRows(
       typeof row === "object" && row !== null && !Array.isArray(row),
       "row",
     );
-    for (const id of Reflect.ownKeys(row))
-      check(typeof id === "string" && ids.has(id), "extra field");
+    const keys = Reflect.ownKeys(row);
+    for (let i = 0; i < keys.length; i++) {
+      const id = keys[i];
+      if (!(names && names[i] === id))
+        check(typeof id === "string" && ids.has(id), "extra field");
+    }
   }
   const header = w.pos;
   if (plan) {
     const estimate = header + plan.header.length + sizeHint;
     check(estimate <= maxBytes, "byte limit");
-    w.ensure(estimate);
+    // Speculate on typical rows only up to 4 MiB. Grow on demand
+    // for larger values. The estimate is never an acceptance limit.
+    const hint = header + plan.header.length + rows.length * plan.hint;
+    w.ensure(Math.max(estimate, Math.min(4 * 1024 * 1024, hint)));
     w.reserve(plan.header.length);
     w.b.set(plan.header, header);
     w.b[header + 4] = layout;
@@ -1487,6 +1560,15 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       keys: new Set(this.#names),
       template: view(header),
       integers: this.#schema.fields.every((f) => !f.mode && f.kind <= Kind.I64),
+      hint: this.#schema.fields.reduce(
+        (n, f) =>
+          n +
+          (f.kind >= Kind.Text
+            ? Math.min(f.maxLen || 16, 16) + 4
+            : sizes[f.kind]) +
+          (f.mode ? 1 : 0),
+        0,
+      ),
       minimum: this.#schema.fields.reduce(
         (n, f) => n + minimum(f, Layout.General),
         0,
