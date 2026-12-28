@@ -103,20 +103,26 @@ def check(app, relay, env):
     )
 
 
-def forward_inputs(app, relay, env, packages):
-    for name in ("forward.py", "forward.mjs", "json_rows.py"):
+def writer_inputs(app, relay, env, packages, mode):
+    if mode == "forward":
+        files = ("forward.py", "forward.mjs", "json_rows.py")
+        inputs = forward_results.inputs
+    else:
+        files = ("columns.py", "columns.mjs")
+        inputs = column_results.client_inputs
+    for name in files:
         shutil.copyfile(ROOT / "pilot" / name, app / name)
     for language, suffix in (("python", "py"), ("typescript", "ts")):
         (app / f"key.{suffix}").write_bytes(
             subprocess.check_output([relay, "key-" + language])
         )
     subprocess.run(
-        [sys.executable, "-B", "-S", "forward.py", "fixture"],
+        [sys.executable, "-B", "-S", mode + ".py", "fixture"],
         cwd=app,
         env=env,
         check=True,
     )
-    names = forward_results.inputs(packages is not None)
+    names = inputs(packages is not None)
     return {name: pilot_results.checksum(app / name) for name in names}
 
 
@@ -128,7 +134,7 @@ def measure(app, relay, env, opt, output, *, mode):
         "inventory": (pilot_results, "bench.mjs"),
         "batch": (batch_results, "batch.mjs"),
         "forward": (forward_results, "forward.mjs"),
-        "columns": (column_results, None),
+        "columns": (column_results, "columns.mjs"),
     }[mode]
     plan = dict(
         scenarios=study.scenarios(),
@@ -136,6 +142,8 @@ def measure(app, relay, env, opt, output, *, mode):
         samples=opt.samples,
         warmups=4,
     )
+    if mode == "columns":
+        plan["javascript"] = column_results.JS_ROUTES
     (app / "plan.json").write_text(json.dumps(plan), encoding="ascii")
     extra = {}
     if opt.fast_json:
@@ -158,16 +166,9 @@ def measure(app, relay, env, opt, output, *, mode):
         extra=extra,
     )
     if mode != "inventory":
-        info["study"] = mode
-    if mode == "forward":
-        info["inputs"] = forward_inputs(app, relay, env, opt.packages)
-    if mode == "columns":
-        shutil.copyfile(ROOT / "pilot" / "columns.py", app / "columns.py")
-        (app / "key.py").write_bytes(subprocess.check_output([relay, "key-python"]))
-        info["inputs"] = {
-            name: pilot_results.checksum(app / name)
-            for name in column_results.inputs(opt.packages is not None)
-        }
+        info["study"] = "columns-v2" if mode == "columns" else mode
+    if mode in ("forward", "columns"):
+        info["inputs"] = writer_inputs(app, relay, env, opt.packages, mode)
     staged = app.parent / mode
     staged.mkdir()
     with (
@@ -176,9 +177,7 @@ def measure(app, relay, env, opt, output, *, mode):
     ):
         samples.write((",".join(study.HEADER) + "\n").encode("ascii"))
         for run in range(1, opt.runs + 1):
-            commands = (
-                [["node", program, relay, sys.executable, str(run)]] if program else []
-            )
+            commands = [["node", program, relay, sys.executable, str(run)]]
             if mode in ("forward", "columns"):
                 commands.append(
                     [
@@ -243,7 +242,7 @@ def main():
     p.add_argument(
         "--columns-output",
         type=Path,
-        help="Compare Python producers starting with dictionaries or packed buffers",
+        help="Compare Python and TypeScript writers from rows and packed buffers",
     )
     p.add_argument(
         "--demo",

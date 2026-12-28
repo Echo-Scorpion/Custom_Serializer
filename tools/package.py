@@ -79,6 +79,7 @@ FILES = (
         "pilot/bench.mjs",
         "pilot/forward.py",
         "pilot/columns.py",
+        "pilot/columns.mjs",
         "pilot/forward.mjs",
         "pilot/json_rows.py",
         "pilot/batch.mjs",

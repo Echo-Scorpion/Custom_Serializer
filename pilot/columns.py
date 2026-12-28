@@ -196,4 +196,9 @@ def main(plan, run):
 if __name__ == "__main__":
     if not __debug__:
         raise ValueError("run with assertions enabled")
-    main(json.loads(Path("plan.json").read_bytes()), int(sys.argv[1]))
+    plan = json.loads(Path("plan.json").read_bytes())
+    if sys.argv[1] == "fixture":
+        count = max(n for _, n in plan["scenarios"])
+        Path("column-rows.json").write_bytes(json.dumps(records(count)).encode("ascii"))
+    else:
+        main(plan, int(sys.argv[1]))

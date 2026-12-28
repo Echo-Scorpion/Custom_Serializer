@@ -1,4 +1,4 @@
-"""Paired Python producer costs for rows and already packed columns."""
+"""Paired Python and TypeScript producer costs for rows and already packed columns."""
 
 from collections import defaultdict
 from fractions import Fraction
@@ -13,7 +13,13 @@ else:
 HEADER = "run rows task route sample bytes fingerprint buffers ns".split()
 JSON = ("json", "orjson", "msgspec")
 CONTROLS = (*JSON, "msgpack")
+JS_CONTROLS = ("js-json", "js-v8")
+JS_ROUTES = {
+    "rows": [*JS_CONTROLS, "js-general", "js-compact", "js-columnar", "js-packed"],
+    "ready": [*JS_CONTROLS, "js-copy", "js-packed"],
+}
 scenarios = forward_results.scenarios
+runtime = forward_results.runtime
 
 
 def routes(native, fast):
@@ -26,8 +32,11 @@ def routes(native, fast):
     return dict(rows=rows, ready=ready)
 
 
-def cases(native, fast):
+def cases(native, fast, *, include_js=False):
     paths = routes(native, fast)
+    if include_js:
+        for key, names in JS_ROUTES.items():
+            paths[key].extend(names)
     for shape, n in scenarios():
         for source, names in paths.items():
             for name in names:
@@ -48,17 +57,29 @@ def inputs(packages):
     return names
 
 
+def client_inputs(packages):
+    files = inputs(packages)
+    files.extend(
+        ["columns.mjs", "key.ts", "stock.ts", "sampling.mjs", "column-rows.json"]
+    )
+    if not packages:
+        files.append("index.ts")
+    return files
+
+
 def identity(n, task, route):
     shape = task.split(".")[0]
-    if route in CONTROLS:
-        return n, task, "json" if route in JSON else route
+    if route in (*JSON, "js-json"):
+        return n, task, "json"
+    if route in ("msgpack", "js-v8"):
+        return n, task, route
     kind = route.split("-")[-1]
     return n, shape, kind if kind in ("general", "compact") else "columnar"
 
 
-def summarize(rows, *, runs, samples, native, fast, seen=None):
+def summarize(rows, *, runs, samples, native, fast, seen=None, include_js=False):
     check_design(runs, samples, native, fast)
-    expected = list(cases(native, fast))
+    expected = list(cases(native, fast, include_js=include_js))
     names = set(expected)
     series = defaultdict(dict)
     payloads = {}
@@ -96,18 +117,22 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
     used = set() if seen is None else seen
     stats = {}
     for run in trials:
-        process = []
+        processes = defaultdict(list)
         for case in expected:
             times = sorted(series[run, case].values())
             if len(times) != samples:
                 raise ValueError("incomplete column study")
-            process.append((case, times))
+            processes[runtime(case[-1])].append((case, times))
             stats[run, *case] = typical(times), times[(95 * samples - 1) // 100]
-        record_run(used, process)
+        for process in processes.values():
+            record_run(used, process)
 
     def describe(n, task, route):
         shape, source = task.split(".")
-        controls = CONTROLS if fast else ("json",)
+        js = runtime(route) == "js"
+        controls = JS_CONTROLS if js else CONTROLS if fast else ("json",)
+        json_controls = ("js-json",) if js else JSON if fast else ("json",)
+        ordinary = "js-columnar" if js else "py-columnar"
         times = [stats[i, n, task, route] for i in trials]
 
         def ratios(names, part, operation=task):
@@ -123,9 +148,9 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
         checks = [ratios(controls, k) for k in (0, 1)]
         median, tail = map(typical, checks)
         row_key = shape + ".rows"
-        is_writer = route not in (*CONTROLS, "copy")
+        is_writer = route not in (*controls, "copy", "js-copy")
         packed = route.endswith("-packed")
-        return dict(
+        result = dict(
             rows=n,
             task=task,
             route=route,
@@ -136,11 +161,13 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
             p95_us=fmt(typical([t[1] for t in times]) / 1000),
             vs_best=fmt(median),
             p95_vs_best=fmt(tail),
-            vs_best_json=fmt(typical(ratios(JSON if fast else ("json",), 0))),
-            p95_vs_best_json=fmt(typical(ratios(JSON if fast else ("json",), 1))),
-            vs_msgpack=fmt(typical(ratios(["msgpack"], 0))) if fast else "",
-            p95_vs_msgpack=fmt(typical(ratios(["msgpack"], 1))) if fast else "",
-            vs_columnar_rows=fmt(typical(ratios(["py-columnar"], 0, row_key)))
+            vs_best_json=fmt(typical(ratios(json_controls, 0))),
+            p95_vs_best_json=fmt(typical(ratios(json_controls, 1))),
+            vs_msgpack=fmt(typical(ratios(["msgpack"], 0))) if fast and not js else "",
+            p95_vs_msgpack=fmt(typical(ratios(["msgpack"], 1)))
+            if fast and not js
+            else "",
+            vs_columnar_rows=fmt(typical(ratios([ordinary], 0, row_key)))
             if packed
             else "",
             vs_staged=fmt(typical(ratios([route], 0, row_key)))
@@ -152,7 +179,24 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
             tails_ge10=sum(x >= 10 for x in checks[1]) if is_writer else "",
         )
 
+        if include_js:
+            result["vs_v8"] = fmt(typical(ratios(["js-v8"], 0))) if js else ""
+            result["p95_vs_v8"] = fmt(typical(ratios(["js-v8"], 1))) if js else ""
+        return result
+
     return [describe(*case) for case in expected]
+
+
+def summarize_clients(rows, *, runs, samples, native, fast, seen=None):
+    return summarize(
+        rows,
+        runs=runs,
+        samples=samples,
+        native=native,
+        fast=fast,
+        seen=seen,
+        include_js=True,
+    )
 
 
 def compare(left, right):
@@ -163,16 +207,22 @@ def compare(left, right):
             for k in ("rows", "task", "route", "bytes", "fingerprint", "buffers")
         ):
             raise ValueError("column workloads differ")
-    for group in ("rows", "ready"):
-        writers = [
-            pair
-            for pair in pairs
-            if pair[0]["task"].endswith("." + group) and pair[0]["median_ge10"] != ""
-        ]
-        med = sum(all(r["median_ge10"] for r in pair) for pair in writers)
-        both = sum(
-            all(r["median_ge10"] and r["p95_ge10"] for r in pair) for pair in writers
-        )
-        print(
-            f"Python {group} vs fastest matched control, {med}/{len(writers)} medians and {both}/{len(writers)} including p95"
-        )
+    for host, label in (("py", "Python"), ("js", "TypeScript")):
+        for group in ("rows", "ready"):
+            writers = [
+                pair
+                for pair in pairs
+                if runtime(pair[0]["route"]) == host
+                and pair[0]["task"].endswith("." + group)
+                and pair[0]["median_ge10"] != ""
+            ]
+            if not writers:
+                continue
+            med = sum(all(r["median_ge10"] for r in pair) for pair in writers)
+            both = sum(
+                all(r["median_ge10"] and r["p95_ge10"] for r in pair)
+                for pair in writers
+            )
+            print(
+                f"{label} {group} vs fastest matched control, {med}/{len(writers)} medians and {both}/{len(writers)} including p95"
+            )

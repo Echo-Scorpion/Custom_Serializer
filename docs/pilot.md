@@ -86,25 +86,27 @@ The cases use 1, 16 and 200 records. Each selection has its own authorized strea
 - Each process reports a median and a nearest-rank p95. The tables use the median of each statistic across processes. A gain is the median of the ratios within paired processes. Rounding or dividing displayed times can give a different value. The verifier recomputes the summaries and tests the threshold before rounding.
 - This is a local IPC measurement on synthetic data. It excludes process startup, a database query, business validation outside the serializers, user authentication, Tauri and React, DOM layout and screen painting. The real browser checks test behavior and responsive layout separately.
 
-## Measure Python column producers
+## Measure Python and TypeScript column producers
 
 ```console
-python tools/pilot.py --native --packages target/clients --fast-json --columns-output target/columns-py-a
-python tools/pilot.py --native --packages target/clients --fast-json --columns-output target/columns-py-b
-python tools/pilot.py --verify target/columns-py-a
-python tools/pilot.py --compare target/columns-py-a target/columns-py-b
+python tools/pilot.py --native --packages target/clients --fast-json --columns-output target/columns-a
+python tools/pilot.py --native --packages target/clients --fast-json --columns-output target/columns-b
+python tools/pilot.py --verify target/columns-a
+python tools/pilot.py --compare target/columns-a target/columns-b
 ```
 
-This is a producer-only study. The Rust generator supplies a trusted schema for a short key and for the same 13-field stock record used in the inventory path. A fresh Python process interleaves writers over 1, 16, 200, 500 and 2,048 records. Timings include allocating the returned bytes. The timer stops before verifying every byte. Each case also runs an independent read or checks a reference frame before measurement. To run from a source checkout without optional packages, omit `--native`, `--packages target/clients` and `--fast-json`.
+This is a producer-only study. The Rust generator supplies a trusted schema for a short key and for the same 13-field stock record used in the inventory path. In each run, a fresh Python process and a fresh Node process take turns going first. Each interleaves its own writers over 1, 16, 200, 500 and 2,048 records. Timings include allocating the returned bytes. The timer stops before verifying every byte. Each case also runs an independent read or checks a reference frame before measurement. To run from a source checkout without optional packages, omit `--native`, `--packages target/clients` and `--fast-json`.
 
 | Source | What the producer receives | Work included |
 | --- | --- | --- |
-| `rows` | Ordinary dictionaries | General and Compact encode records. The standard Columnar writer visits records by column. Both packed paths must first gather all fields, build presence tags and offsets, encode text and pack integers |
-| `ready` | Immutable, dense little-endian buffers | The portable and native writers bind, check and write the existing columns. The source has already supplied row order and presence |
+| `rows` | Ordinary dictionaries or objects | General and Compact encode records. The standard Columnar writer visits records by column. All packed paths must first gather all fields, build presence tags and offsets, encode text and pack integers |
+| `ready` | Dense little-endian byte buffers | The column writers bind, check and write the existing columns. The source has already supplied row order and presence |
 
-JSON and MessagePack receive identical inputs within each group. For rows, they encode the original dictionaries. For ready buffers they encode the count and the same ordered list of field IDs, kinds, values, offsets and tags. JSON includes base64 conversion and MessagePack supports binary values. The checks recover every input buffer and reproduce the original records. Buffer controls trust the supplied values. The Columnar writer additionally checks field domains. The `copy` measurement copies a complete pre-existing frame into independent storage. It has no target score.
+The controls receive the original rows or the same packed values, offsets and tags. JSON includes UTF-8 output and, for ready buffers, base64 conversion. Python MessagePack and Node's built-in `v8.serialize` consume binary data. On ready inputs each control includes the count, field IDs and kinds with the buffers. The checks recover every buffer and reproduce the original records. These controls trust the supplied values. The Columnar writer also checks field domains. V8 is a Node performance control for a binary object representation. The interoperable frames use CSF1. The `copy` and `js-copy` measurements each copy an existing frame into independent storage and have no target score.
 
-`--fast-json` enables orjson, msgspec JSON and msgspec MessagePack. The paired gate uses the fastest enabled control within each process, separately for median and p95. The JSON-only and MessagePack comparisons are also available. The packed writers must agree byte for byte with ordinary Columnar for both sources. The `buffers` column counts just the packed input bytes, excluding Python object and allocator overhead. `vs_staged` compares ready buffers with charging the same writer for gathering. A speedup there requires a producer that can supply columns directly. Include query, ordering, transfer, recovery and reader costs separately before choosing a path.
+`--fast-json` adds orjson, msgspec JSON and msgspec MessagePack to the default Python JSON control. Node always uses JSON and V8. The paired gate uses the fastest control **in the same runtime** within each process, separately for median and p95. The JSON-only, MessagePack and V8 ratios are available separately. All packed writers must agree byte for byte with ordinary Columnar for both sources. The verifier also matches General, Compact and JSON output across runtimes. It accepts earlier Python-only archives for replay. Compare two archives from the same design and client build.
+
+The `buffers` column counts packed input bytes, excluding backing-store slack, object and allocator overhead. `vs_staged` compares the cost of supplying rows and gathering columns with the cost of invoking the same writer from ready buffers. Only a producer that already supplies columns can take that saving. Include query, ordering, transfer, recovery and reader costs separately before choosing a path.
 
 ## Isolate forwarding and reuse
 

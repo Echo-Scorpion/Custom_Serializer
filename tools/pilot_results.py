@@ -226,7 +226,7 @@ def compare(first, second):
     right = verify(second, seen=seen)
     if a.get("study") == "batch":
         return batch_results.compare(left, right)
-    if a.get("study") == "columns":
+    if a.get("study") in ("columns", "columns-v2"):
         return column_results.compare(left, right)
     if a.get("study") == "forward":
         return forward_results.compare(left, right)
@@ -255,8 +255,19 @@ def compare(first, second):
 
 def analyze(samples, info, seen=None):
     name = info.get("study", "inventory")
+    design = info.get("design")
+    if not isinstance(design, dict) or set(design) != {
+        "runs",
+        "samples",
+        "native",
+        "fast",
+    }:
+        raise ValueError("invalid pilot design")
     if name == "batch":
         header, compute = batch_results.HEADER, batch_results.summarize
+    elif name == "columns-v2":
+        forward_results.validate_metadata(info, files=column_results.client_inputs)
+        header, compute = column_results.HEADER, column_results.summarize_clients
     elif name == "columns":
         forward_results.validate_metadata(info, files=column_results.inputs)
         header, compute = column_results.HEADER, column_results.summarize
@@ -269,7 +280,7 @@ def analyze(samples, info, seen=None):
         raise ValueError("unknown inventory study")
     return compute(
         read_rows(samples, header),
-        **info["design"],
+        **design,
         seen=set() if seen is None else seen,
     )
 

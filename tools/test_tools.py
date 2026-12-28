@@ -335,6 +335,91 @@ class ColumnEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same samples"):
             self.summary(records)
 
+    def test_two_runtime_controls_and_cross_client_bytes(self):
+        from tools import column_results
+
+        records = self.fixture()
+        for run in (1, 2):
+            for n, task, route in column_results.cases(True, True, include_js=True):
+                if not route.startswith("js-"):
+                    continue
+                value = {"js-json": 50, "js-v8": 40, "js-columnar": 24}.get(route, 4)
+                for sample in range(3):
+                    size = 840 if task.startswith("key.") else 1016
+                    records.append(
+                        [run, n, task, route, sample, size, 1234, 800, run * value]
+                    )
+
+        def report(rows):
+            return column_results.summarize(
+                rows, runs=2, samples=3, native=True, fast=True, include_js=True
+            )
+
+        summary = report(records)
+        self.assertEqual(len(summary), 280)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, _ = repack(tmp, column_results.HEADER, records)
+            info = dict(
+                study="columns-v2",
+                warmups=4,
+                packages=True,
+                clients="0" * 64,
+                extra={"orjson": "3", "msgspec": "0"},
+                design=dict(runs=2, samples=3, native=True, fast=True),
+                inputs={n: "a" * 64 for n in column_results.client_inputs(True)},
+                sample_sha256=pilot_results.checksum(folder / "samples.csv.gz"),
+            )
+            metadata = folder / "study.json"
+            metadata.write_text(json.dumps(info), encoding="ascii")
+            (folder / "summary.csv").write_bytes(pilot_results.summary_bytes(summary))
+            pilot_results.verify(folder)
+            for missing in (
+                "columns.mjs",
+                "key.ts",
+                "sampling.mjs",
+                "column-rows.json",
+            ):
+                inputs = info["inputs"].copy()
+                del inputs[missing]
+                metadata.write_text(
+                    json.dumps(dict(info, inputs=inputs)), encoding="ascii"
+                )
+                with self.assertRaisesRegex(ValueError, "metadata"):
+                    pilot_results.verify(folder)
+            info["study"] = "columns"
+            info["inputs"] = {n: "a" * 64 for n in column_results.inputs(True)}
+            info["design"]["include_js"] = True
+            metadata.write_text(json.dumps(info), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "design"):
+                pilot_results.verify(folder)
+        for row in summary:
+            if row["route"] == "js-packed":
+                self.assertEqual(row["median_ge10"], 1)
+                self.assertEqual(float(row["vs_best"]), 10)
+                self.assertEqual(float(row["vs_best_json"]), 12.5)
+                self.assertEqual(float(row["vs_v8"]), 10)
+                self.assertEqual(float(row["vs_columnar_rows"]), 6)
+                self.assertEqual(row["vs_msgpack"], "")
+            elif row["route"] == "native-packed":
+                self.assertEqual(row["vs_v8"], "")
+                self.assertIn(float(row["vs_msgpack"]), (5, 10))
+            elif row["route"] in ("js-copy", "js-json", "js-v8"):
+                self.assertEqual(row["median_ge10"], "")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            report(self.fixture())
+        for route in ("js-packed", "js-general", "js-compact", "js-json", "js-copy"):
+            bad = [row.copy() for row in records]
+            for row in bad:
+                if row[3] == route:
+                    row[6] += 1
+            with self.assertRaisesRegex(ValueError, "payload"):
+                report(bad)
+        for row in records:
+            if row[3].startswith("js-"):
+                row[-1] //= row[0]
+        with self.assertRaisesRegex(ValueError, "same samples"):
+            report(records)
+
     def test_archives_bind_readers_and_require_every_producer_input(self):
         from tools import column_results
 
