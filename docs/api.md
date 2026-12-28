@@ -187,6 +187,9 @@ let selected = updated.select(&[1, 0])?;
 let mut packet = vec![0; selected.byte_len()];
 selected.write_exact(&mut packet)?;
 let range = updated.select_range(1..3)?;
+let mut transport = Vec::new();
+range.write_to(&mut transport).expect("in-memory sink");
+assert_eq!(transport, General::encode(&[Line { key: 20 }, Line { key: 6 }])?);
 let slices: Vec<_> = range.segments()
     .map(|part| std::io::IoSlice::new(part.bytes))
     .collect();
@@ -230,6 +233,10 @@ When a destination needs an exact allocation, use `select(positions)` to check t
 With the same feature, `selected.delta(checkpoint, revision, targets)?` sends just the changes from checked General rows. Select source rows in the order of their **destination** positions. The targets must increase strictly and fit the checkpoint. For example, source positions `[2, 0, 2]` can replace destinations `[1, 3, 7]`. Confirm that the mapping preserves record identities and covers every change. The wire count, envelope, positions and row bytes are checked before writing. Use `write_into` to reuse a vector, or `byte_len` and `write_exact` for a preallocated destination. This path also works from a checked General row index. Compact data and selections already wrapped as snapshots are rejected. When membership, order or authority changes, start a new stream.
 
 For consecutive rows, `select_range(start..end)` checks two endpoints in constant time. Empty ranges through the end of the source are valid. Reversed or out-of-bounds ranges fail. Writing the bytes still costs time proportional to their length.
+
+For blocking I/O, `selection.write_to(&mut writer)` sends borrowed slices in groups of up to 16. This also handles snapshot envelopes. It requires no heap allocation in the library and never flushes the destination. It retries interruptions, advances through short writes and reports zero progress. The sink controls buffering. A writer with only scalar writes may make one system call per fragment. Compare a buffered writer or `write_into` with a reusable buffer on scattered pages.
+
+An I/O error can leave a partial message at the destination. Stop using that stream or repair the destination before retrying. A new call starts at byte zero. For nonblocking output, retain the selection and track progress through `segments()` yourself. See [`Write::write_vectored`](https://doc.rust-lang.org/std/io/trait.Write.html#method.write_vectored) for the sink contract.
 
 For a destination that can consume borrowed buffers, `segments()` iterates over header fragments followed by runs of whole rows. The iterator needs no temporary output buffer. Write each fragment literally when `frame_offset` is `None`. When present, the offset identifies the exact borrowed bytes in the original frame. Pin that source and reauthorize the requested positions before reusing any offset. Repeated positions must still appear in the output. A vectored writer can make partial progress, so keep the selection alive and handle short writes. Bound the segment count or fall back to a contiguous buffer for scattered pages.
 

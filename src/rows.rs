@@ -1,5 +1,6 @@
 use crate::{wire, Error, Limits, Record, Result, RowReader};
 mod index;
+mod write;
 #[cfg(feature = "delta")]
 pub use index::PreparedDelta;
 pub use index::{FrameRows, PreparedBatch, RowIndex, RowSegment, RowSelection};
