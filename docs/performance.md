@@ -18,6 +18,29 @@ For index tests, the size selector refers to source rows. A lookup returns one r
 
 Use another `--pair` for each nonoverlapping Rust study. Timings from different releases remain historical evidence. Run both sides on the same machine, compiler and revision to measure a new release. The report rejects mismatched trial counts, different payload sizes, edited summaries, repeated samples and overlapping workload groups. It cannot verify which compiler, machine or binary produced a CSV. The pilot uses a different measurement format and has [its own verifier](pilot.md).
 
+## Writing from rows and columns
+
+Run the column study twice on an otherwise idle machine. Keep both raw directories.
+
+```sh
+python tools/bench.py --columns --runs 10 --output target/columns-a
+python tools/bench.py --columns --runs 10 --output target/columns-b
+python tools/bench.py --compare target/columns-a target/columns-b
+python tools/report.py --pair target/columns-a target/columns-b --output target/columns.html
+```
+
+The three synthetic sources cover a short text key, a stock row with two strings, a fractional quantity, a nullable bin and a boolean, and six integer ledger fields. Each has 1, 16, 200, 500 and 4,096 records. The following groups answer different questions.
+
+| Source | Paths | Costs inside each call |
+| --- | --- | --- |
+| `rows` | `general`, `columnar` | Encode directly from typed records |
+| `rows` | `staged`, `staged_reuse` | Gather all fields and presence tags, then write Columnar. The second path retains the staging vectors' capacity |
+| `ready` | `typed`, `template` | Bind existing dense slices to field IDs and write Columnar under a derived or previously compiled schema |
+
+Outputs use reusable buffers. JSON writes through Serde to a vector. Postcard writes into an exactly sized slice. Both serialize records for `rows` and the same named arrays and tags for `ready`. In each group the reader checks the controls against the full original input before timing. Each Columnar candidate must reproduce the complete frame of the ordinary row writer, including the directory and all descriptors.
+
+The default targets use each group's own controls. The extra **Columnar from rows** comparison shows the effect of changing the input representation. Only the `rows` group charges transposition. Use `staged_reuse` to see whether avoiding repeated allocations recovers that cost. The `row_writer_x` and `row_writer_p95_x` columns in the summary record paired ratios against the original Columnar row writer. Charge conversion from other languages separately.
+
 ## Sending a prepared page over TCP
 
 Run `python tools/bench.py --transport --runs 10 --output target/transport-a`, repeat with a new directory and pass both directories to `tools/report.py --pair`. The sender and receiver use IPv4 loopback with Nagle's algorithm disabled. Each format has a persistent connection. Every timed call ends after the receiver checks the exact bytes against the ordinary encoder and replies with one acknowledgment byte. The byte column includes this reply. No connection setup, network headers, application request, parsing or rendering is charged.

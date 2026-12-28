@@ -629,6 +629,53 @@ class Conformance(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_columns_match_sources_and_reject_inconsistent_output(self):
+        from tools import report
+
+        records = []
+        cases = list(bench.column_cases())
+        self.assertEqual(len(cases), 150)
+        for key in cases:
+            model, count, op, codec = key
+            ready = op.startswith("ready_")
+            for index in range(51 if count == "4096" else 101):
+                ns = {
+                    "json": 500 if ready else 400,
+                    "postcard": 200,
+                    "general": 100,
+                    "columnar": 125,
+                }.get(codec, 50)
+                size = {
+                    "json": 260 if ready else 350,
+                    "postcard": 73,
+                    "general": 120,
+                }.get(codec, 133)
+                records.append(
+                    [1, model, count, op, codec, size, bench.calls(key), index, ns]
+                )
+        rows = self.report(records)
+        paired = bench.compare(rows, rows)
+        self.assertEqual(paired["columns_ready", "all"], (30, 30, 30, 30))
+        self.assertEqual(paired["columns_rows", "all"], (60, 0, 0, 0))
+        ref = ("columns", "500", "rows_ledger", "columnar")
+        for row in rows:
+            if row["codec"] in ("typed", "template", "staged", "staged_reuse"):
+                self.assertEqual(row["row_writer_x"], 2.5)
+                self.assertEqual(row["row_writer_p95_x"], 2.5)
+        for task, codec in (("rows_ledger", "staged"), ("ready_ledger", "typed")):
+            controls = dict(
+                report.controls(set(cases), ("columns", "500", task, codec))
+            )
+            self.assertIn(ref, controls.values())
+            self.assertEqual(controls["JSON"], ("columns", "500", task, "json"))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.report(records[:-1])
+        for row in records:
+            if row[3] == "ready_ledger" and row[4] == "typed":
+                row[5] += 1
+        with self.assertRaisesRegex(ValueError, "column"):
+            self.report(records)
+
     def test_validation_gates_pair_equal_frames_without_charging_a_row_index_twice(
         self,
     ):

@@ -55,6 +55,22 @@ def transport_cases():
                         yield "transport", n, f"{stage}_{order}", codec + "_vectored"
 
 
+def column_cases():
+    for n in ("1", "16", "200", "500", "4096"):
+        for shape in ("ledger", "stock", "key"):
+            for stage, writers in (
+                ("rows", ("general", "columnar", "staged", "staged_reuse")),
+                ("ready", ("typed", "template")),
+            ):
+                for codec in ("json", "postcard", *writers):
+                    yield "columns", n, f"{stage}_{shape}", codec
+
+
+def row_writer(key):
+    scope, n, task, _ = key
+    return scope, n, "rows_" + task.split("_", 1)[1], "columnar"
+
+
 def validation_cases():
     for n in ("1", "200", "500", "4096"):
         for shape in ("mixed", "ledger", "floats", "flags"):
@@ -211,7 +227,9 @@ def load_samples(path):
     counts = {key[1] for key in data}
     sweep = all(key[0] == "update" for key in data)
     quick = counts == {"200"} and not sweep
-    if all(key[0] == "validation" for key in data):
+    if all(key[0] == "columns" for key in data):
+        cases = column_cases()
+    elif all(key[0] == "validation" for key in data):
         cases = validation_cases()
     elif all(key[0] == "transport" for key in data):
         cases = transport_cases()
@@ -234,6 +252,9 @@ def load_samples(path):
     if set(data) != set(cases):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
+        if key[0] == "columns" and key[3] not in ("json", "postcard", "general"):
+            if sizes[key] != sizes[row_writer(key)]:
+                raise ValueError("column writer output length differs from row encoder")
         if key[0] == "transport":
             order = key[2].split("_", 1)[1]
             base = (*key[:2], "packet_" + order, key[3].removesuffix("_vectored"))
@@ -352,7 +373,19 @@ def summarize_times(times):
         post = medians.get((*key[:3], "postcard"))
         post_gain = median(post[t] / medians[key][t] for t in trials) if post else None
         extra = {}
-        if key[0] == "validation" and key[3] not in ("json", "postcard"):
+        if key[0] == "columns":
+            extra = dict(row_writer_x="", row_writer_p95_x="")
+            if key[3] not in ("json", "postcard", "general"):
+                row = row_writer(key)
+                extra = dict(
+                    row_writer_x=round(
+                        median(medians[row][t] / medians[key][t] for t in trials), 4
+                    ),
+                    row_writer_p95_x=round(
+                        median(highs[row][t] / highs[key][t] for t in trials), 4
+                    ),
+                )
+        elif key[0] == "validation" and key[3] not in ("json", "postcard"):
             typed = (*key[:3], "general")
             extra["typed_x"] = round(
                 median(medians[typed][t] / medians[key][t] for t in trials), 4
@@ -408,6 +441,7 @@ def run(folder, runs, workload, offline):
     name = {
         "--transport": "serializer-pages",
         "--validation": "serializer-index",
+        "--columns": "serializer-index",
         "--single": "serializer-single",
         "--index": "serializer-index",
         "--pages": "serializer-pages",
@@ -503,7 +537,7 @@ def compare(first, second):
         if codec in CONTROLS:
             continue
         group = model if model in ("update", "index", "validation") else "codec"
-        if model in ("pages", "revisions", "exclusive", "transport"):
+        if model in ("pages", "revisions", "exclusive", "transport", "columns"):
             group = model + "_" + operation.split("_")[0]
         if operation.startswith(("direct_", "vector_")):
             group = operation.split("_")[0]
@@ -528,6 +562,8 @@ def print_comparison(first, second):
         "vector",
         "index",
         "validation",
+        "columns_rows",
+        "columns_ready",
         "transport_capture",
         "transport_fresh",
         "transport_send",
@@ -559,6 +595,13 @@ def main():
         action="store_const",
         const="--transport",
         help="Time one verified TCP loopback delivery including a one-byte reply",
+    )
+    workload.add_argument(
+        "--columns",
+        dest="workload",
+        action="store_const",
+        const="--columns",
+        help="Compare writes starting with typed rows or pre-existing typed columns",
     )
     workload.add_argument(
         "--validation",

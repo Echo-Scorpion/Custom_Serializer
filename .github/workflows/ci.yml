@@ -102,6 +102,10 @@ jobs:
         run: |
           python tools/bench.py --validation --runs 1 --output target/validation-smoke
           python tools/bench.py --verify target/validation-smoke
+      - name: Check row and column producers against the same frame
+        run: |
+          python tools/bench.py --columns --runs 1 --output target/columns-smoke
+          python tools/bench.py --verify target/columns-smoke
       - name: Render the offline comparison from verified samples
         run: python tools/report.py --pair docs/measurements/pages-primary docs/measurements/pages-repeat --output target/pages.html
       - run: python tools/interop.py --typecheck

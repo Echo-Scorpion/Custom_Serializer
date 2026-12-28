@@ -55,6 +55,8 @@ The derive macro uses field IDs in ascending order. Reordering Rust fields or ch
 
 Choose directly with `General::encode`, set a default with `#[record(id = 17, version = 1, layout = "compact")]`, or call `Layout::select::<Part>(Goal::Scan, &peer_layouts)`. Selection uses the declared schema and allowed layouts once per batch. It never probes incoming data to guess the format. A goal is a preference. Use an explicit layout for a hard requirement. The [workflow example](examples/workflow.rs) covers negotiation, column access, reusable storage and deltas.
 
+Already have typed columns? [Bind slices to field IDs](docs/api.md#write-from-existing-columns) to emit an ordinary Columnar frame. The Python client can [use packed inputs](bindings/README.md#write-packed-python-columns).
+
 When records come from another model, `General::encode_iter(source.iter().map(convert))` writes records one by one without collecting a page. If conversion can fail, use [`try_encode_iter`](docs/api.md#fallible-projection) to preserve the error. Fixed and Compact provide the same interface. The iterator must have an exact length.
 
 For a response that must contain exactly one record, `General::decode_one::<Part>(&bytes)?` returns it directly and rejects empty or larger batches. All layouts support this operation. Use `custom_serializer::decode_one` to dispatch by layout. Borrowed records need no result vector or per-string copies.
@@ -95,6 +97,7 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | [Compare contiguous and vectored writes over loopback](docs/performance.md#sending-a-prepared-page-over-tcp) | `python tools/bench.py --transport` |
 | Compare change packets with matching prepared controls | `python tools/bench.py --revisions` |
 | Compare exclusive and immutable batch updates | `python tools/bench.py --exclusive` |
+| [Compare writes from rows and existing columns](docs/performance.md#writing-from-rows-and-columns) | `python tools/bench.py --columns` |
 | Compare complete frame validation paths | `python tools/bench.py --validation` |
 | [Inspect matched Rust timings offline](docs/performance.md#inspect-two-studies-together) | `python tools/report.py --pair docs/measurements/pages-primary docs/measurements/pages-repeat --output target/pages.html` |
 | Check a saved application study | `python tools/pilot.py --verify docs/measurements/pilot-primary` |

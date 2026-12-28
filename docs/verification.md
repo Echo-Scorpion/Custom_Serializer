@@ -6,6 +6,10 @@ The [first](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1), [secon
 
 Run `python -B -m unittest tools.test_tools` to check the benchmark and distribution tools. A synthetic comparison includes a ratio just below 10× that rounds to 10 at ordinary display precision. The [offline report](performance.md#inspect-two-studies-together) must retain the miss, check the summary against the raw samples, reject repeated processes and distinguish JSON from Postcard at both percentiles. CI also renders a checked study from the source tree.
 
+## Column inputs
+
+Run `cargo test --all-features --test column_input` for dense and little-endian inputs, malformed presence and offset buffers, limit failures and recovery. The generated Python consumer builds the complete v1 fixture from packed columns. It has to match the golden bytes and pass independent Rust and TypeScript reads. Run `python tools/bench.py --columns --runs 1 --output target/columns-smoke` and `python tools/bench.py --verify target/columns-smoke` to check the 150 cases, including every control. The release-mode harness checks complete frames against the row writer before timing.
+
 ## Prepared pages
 
 Run `python tools/bench.py --pages --runs 1 --output target/pages-smoke` and `python tools/bench.py --verify target/pages-smoke` for the same check as CI. Use an unused destination. The executable compares each output with its ordinary encoder before timing. It checks sorted, shuffled and repeated positions and verifies the original and updated bytes after a replacement. Timings on shared runners have no speed threshold.

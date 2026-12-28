@@ -1,5 +1,6 @@
 //! Matched repeated reads from an immutable, already-authorized batch.
 //! This JSON index is a benchmark control over the generated compact array.
+mod columns;
 mod shared;
 mod validation;
 use custom_serializer::{Compact, General};
@@ -187,6 +188,12 @@ fn measure(study: &Study, n: usize) {
 fn main() {
     let raw = std::env::args().skip(1).any(|s| s == "--raw");
     let study = Study::new(false, raw);
+    if std::env::args().skip(1).any(|s| s == "--columns") {
+        for n in [1, 16, 200, 500, 4096] {
+            columns::run(&study, n);
+        }
+        return;
+    }
     if std::env::args().skip(1).any(|s| s == "--validation") {
         for n in [1, 200, 500, 4096] {
             validation::run(&study, n);

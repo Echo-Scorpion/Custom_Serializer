@@ -13,6 +13,7 @@ else:
     from evidence import typical
 
 DESCRIPTIONS = {
+    "columns": "Rows includes gathering. Ready starts with dense arrays. JSON and Postcard receive the same source as each group. The row writer reference always starts with rows.",
     "transport": "Loopback through a byte-checking receiver. Bytes include one reply byte. Capture prepares twice the returned rows. Send reuses preparation. Packet sends complete bytes.",
     "validation": "Consume the complete valid payload. Integer-only records can be checked by width. Offsets also builds an index.",
     "pages": "Capture includes preparation. Select and replace reuse a prepared batch. Fresh and rebuild use the ordinary encoder.",
@@ -61,6 +62,8 @@ def controls(keys, key):
     yield "JSON", (*key[:3], "json")
     if (*key[:3], "postcard") in keys:
         yield "Postcard", (*key[:3], "postcard")
+    if scope == "columns" and variant not in ("general", "columnar"):
+        yield "Columnar from rows", bench.row_writer(key)
     if scope == "transport":
         stage, order = task.split("_", 1)
         codec = variant.removesuffix("_vectored")
