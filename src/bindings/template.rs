@@ -1,7 +1,7 @@
 //! Checked General codec for adapters whose schema arrives at runtime.
 use super::scan::Scan;
 use crate::layout::GENERAL;
-use crate::wire::{estimate, len32, minimum_cell, take, word};
+use crate::wire::{len32, take, word, RowSize};
 use crate::{Error, Field, Kind, Limits, Mode, Result, RowWriter, Schema, Value};
 
 /// A trusted, empty General frame compiled for repeated dynamic writes.
@@ -10,8 +10,7 @@ use crate::{Error, Field, Kind, Limits, Mode, Result, RowWriter, Schema, Value};
 pub struct Template {
     bytes: Vec<u8>,
     fields: Vec<Field>,
-    minimum_row: usize,
-    estimated_row: usize,
+    size: RowSize,
     scan: Scan,
 }
 
@@ -90,8 +89,7 @@ impl Template {
         Schema::check_fields(id, version, &fields)?;
         Ok(Self {
             bytes: bytes.to_vec(),
-            minimum_row: fields.iter().copied().map(minimum_cell::<GENERAL>).sum(),
-            estimated_row: crate::wire::general_width(&fields),
+            size: RowSize::general(&fields),
             scan: Scan::compile(&fields),
             fields,
         })
@@ -114,7 +112,13 @@ impl Template {
         if word(&mut dimensions)? as usize != data.len() {
             return Err(Error::Invalid("payload length"));
         }
-        if data.len() < self.minimum_row.checked_mul(count).ok_or(Error::Capacity)? {
+        if data.len()
+            < self
+                .size
+                .minimum
+                .checked_mul(count)
+                .ok_or(Error::Capacity)?
+        {
             return Err(Error::Truncated);
         }
         Ok((count, data))
@@ -361,7 +365,7 @@ impl Template {
                 .ok_or(Error::Capacity)?;
             limits.frame(payload)?;
             let n = len32(count)?;
-            let capacity = estimate(payload, count, self.estimated_row, limits);
+            let capacity = self.size.initial(payload, count, limits);
             out.try_reserve(capacity - offset).map_err(Error::from)?;
             out.extend_from_slice(&self.bytes);
             out[offset + 16..offset + 20].copy_from_slice(&n);
@@ -372,6 +376,7 @@ impl Template {
                 limits,
             };
             for i in 0..count {
+                self.size.sample(&mut writer, payload, i, count)?;
                 let mut cells = Cells {
                     writer: &mut writer,
                     pending: &self.fields,

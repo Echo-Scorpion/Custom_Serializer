@@ -124,6 +124,135 @@ fn narrow_scalar_batches_keep_a_small_footprint_when_prepared() {
 }
 
 #[test]
+fn sparse_variable_records_pay_for_their_values_once() {
+    #[derive(Record, Clone, Debug, PartialEq)]
+    #[record(id = 791, version = 1)]
+    struct Label<'a> {
+        #[field(id = 1, max_len = 2048)]
+        code: Option<&'a str>,
+        #[field(id = 2)]
+        attachment: Option<&'a [u8]>,
+        #[field(id = 3)]
+        quantity: Option<u64>,
+    }
+
+    for (code, quantity) in [(None, None), (Some(""), None), (Some("A"), Some(2))] {
+        let rows = vec![
+            Label {
+                code,
+                attachment: None,
+                quantity
+            };
+            4096
+        ];
+        let frame = General::encode(&rows).unwrap();
+        let minimum = frame.len() + rows.len() * 4;
+        let compact = |batch: custom_serializer::PreparedBatch| {
+            assert_eq!(batch.as_bytes(), frame);
+            assert!(
+                batch.allocated_bytes() <= minimum + minimum / 2,
+                "retained {} bytes for {minimum} bytes of frame and index",
+                batch.allocated_bytes()
+            );
+        };
+        assert!(frame.capacity() <= frame.len() + frame.len() / 2);
+        compact(General::prepare(&rows).unwrap());
+        let mut seen = 0;
+        compact(General::prepare_iter(rows.iter().cloned().inspect(|_| seen += 1)).unwrap());
+        assert_eq!(seen, rows.len());
+        #[cfg(feature = "bindings")]
+        {
+            use custom_serializer::Template;
+            let schema = Template::from_bytes(&General::encode::<Label<'_>>(&[]).unwrap()).unwrap();
+            seen = 0;
+            compact(
+                schema
+                    .try_prepare::<Error>(rows.len(), Limits::portable(), |i, writer| {
+                        assert_eq!(seen, i);
+                        seen += 1;
+                        for j in 0..3 {
+                            writer.push(rows[i].field(j)?)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+            assert_eq!(seen, rows.len());
+        }
+        #[cfg(feature = "delta")]
+        {
+            use custom_serializer::{Checkpoint, Delta};
+            let base = Checkpoint {
+                stream: 91,
+                revision: 7,
+                count: rows.len(),
+            };
+            let changes = rows.iter().cloned().enumerate().collect::<Vec<_>>();
+            let message = Delta::encode_changes(base, 8, &changes).unwrap();
+            assert!(message.capacity() <= message.len() + message.len() / 2);
+            #[cfg(feature = "bindings")]
+            {
+                use custom_serializer::Template;
+                let schema =
+                    Template::from_bytes(&General::encode::<Label<'_>>(&[]).unwrap()).unwrap();
+                let mut out = Vec::new();
+                schema
+                    .try_encode_changes_into::<Error>(
+                        base,
+                        8,
+                        rows.len(),
+                        &mut out,
+                        Limits::portable(),
+                        |i, writer| {
+                            for j in 0..3 {
+                                writer.push(rows[i].field(j)?)?;
+                            }
+                            Ok(i)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(out, message);
+                assert!(out.capacity() <= out.len() + out.len() / 2);
+            }
+        }
+    }
+
+    // Empty, dense, and uneven prefixes must have exactly the same
+    // value checks even when the first estimate differs from the tail.
+    let large = "ó".repeat(1000);
+    for boundary in [0, 1, 31, 32, 33, 64, 189, 190, 191] {
+        for prefix in [false, true] {
+            let items = (0..191)
+                .map(|i| Label {
+                    code: ((i < boundary) == prefix).then_some(large.as_str()),
+                    quantity: (i % 2 == 1).then_some(9),
+                    attachment: (i % 59 == 0).then_some(&[0x00, 0xff][..]),
+                })
+                .collect::<Vec<_>>();
+            let expected = General::encode(&items).unwrap();
+            assert_eq!(General::decode::<Label<'_>>(&expected).unwrap(), items);
+            let mut limits = Limits {
+                max_frame_bytes: expected.len(),
+                ..Limits::portable()
+            };
+            let mut out = Vec::with_capacity(expected.len());
+            General::encode_iter_into_with_limits(items.iter().cloned(), &mut out, limits).unwrap();
+            assert_eq!(out, expected);
+            limits.max_frame_bytes -= 1;
+            let mut seen = 0;
+            let result = General::encode_iter_into_with_limits(
+                items.iter().cloned().inspect(|_| seen += 1),
+                &mut out,
+                limits,
+            );
+            assert_eq!(result, Err(Error::Limit("frame bytes")));
+            assert_eq!(seen, items.len());
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_bad_size_hint_never_returns_a_partial_frame() {
     struct Miscount {
         actual: usize,

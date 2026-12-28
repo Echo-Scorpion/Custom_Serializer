@@ -1,4 +1,4 @@
-use crate::layout::{COLUMNAR, COMPACT, FIXED};
+use crate::layout::{COLUMNAR, COMPACT, FIXED, GENERAL};
 use crate::{Error, Field, Kind, Limits, Mode, Record, Result, Schema, Value};
 
 pub(crate) const HEADER: usize = 24;
@@ -50,33 +50,105 @@ pub(crate) fn header<'a, R: Record<'a>, const L: u8>(
     Ok(())
 }
 
-// For required General scalars this is exact. Allow one presence byte
-// for a tagged field and a small payload for text and byte strings. Never
-// reserve an entire declared string maximum just because it is permitted.
-pub(crate) const fn general_width(fields: &[Field]) -> usize {
-    let mut total = 0usize;
-    let mut i = 0;
-    while i < fields.len() {
-        let field = fields[i];
-        let bytes = match field.kind.width() {
-            Some(width) => width,
-            None => {
-                4 + match field.max_len {
-                    1..=12 => field.max_len as usize,
-                    _ => 12,
+// Fixed-width General rows have an exact size. For variable rows the
+// minimum is known, but a declared maximum can be arbitrarily generous.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowSize {
+    pub(crate) minimum: usize,
+    typical: usize,
+}
+
+impl RowSize {
+    const SAMPLE: usize = 32;
+
+    pub(crate) const fn general(fields: &[Field]) -> Self {
+        let mut minimum = 0usize;
+        let mut typical = 0usize;
+        let mut i = 0;
+        while i < fields.len() {
+            let field = fields[i];
+            let bytes = match field.kind.width() {
+                Some(width) => width,
+                None => {
+                    4 + match field.max_len {
+                        1..=12 => field.max_len as usize,
+                        _ => 12,
+                    }
                 }
-            }
-        };
-        let tag = !matches!(field.mode, Mode::Required) as usize;
-        total = total.saturating_add(bytes + tag);
-        i += 1;
+            };
+            let tag = !matches!(field.mode, Mode::Required) as usize;
+            minimum += minimum_cell::<GENERAL>(field);
+            typical += bytes + tag;
+            i += 1;
+        }
+        Self { minimum, typical }
     }
-    total
+
+    // Only sample large batches where tags or variable-length fields
+    // account for most of the estimate. Other writers stay single-size.
+    #[inline]
+    fn adaptive(self, count: usize) -> bool {
+        self.typical >= 3 * self.minimum && count >= 2 * Self::SAMPLE
+    }
+
+    pub(crate) fn initial(self, start: usize, count: usize, limits: Limits) -> usize {
+        if self.adaptive(count) {
+            estimate(start, count, self.minimum, limits).max(estimate(
+                start,
+                Self::SAMPLE,
+                self.typical,
+                limits,
+            ))
+        } else {
+            estimate(start, count, self.typical, limits)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sample<const L: u8>(
+        self,
+        writer: &mut RowWriter<'_, L>,
+        start: usize,
+        index: usize,
+        count: usize,
+    ) -> Result<()> {
+        if L == GENERAL && index == Self::SAMPLE && self.adaptive(count) {
+            self.adjust(
+                writer.out,
+                start,
+                writer.cursor - start,
+                count,
+                writer.limits,
+            )?;
+        }
+        Ok(())
+    }
+
+    // Use the bytes already written. A skewed prefix must not turn a
+    // single long label into an unbounded speculative reservation.
+    fn adjust(
+        self,
+        out: &mut Vec<u8>,
+        start: usize,
+        observed: usize,
+        count: usize,
+        limits: Limits,
+    ) -> Result<()> {
+        let extra = observed.saturating_sub(self.minimum * Self::SAMPLE);
+        let per_row = self.minimum + extra.div_ceil(Self::SAMPLE);
+        let width = (per_row + (per_row - self.minimum) / 16).min(self.typical + self.typical / 2);
+        let target = estimate(start, count, width, limits);
+        if target > out.len() {
+            out.try_reserve_exact(target - out.len())?;
+            out.resize(target, 0);
+        }
+        Ok(())
+    }
 }
 
 // A short estimate grows on demand and a long one is truncated.
 #[inline]
-pub(crate) fn estimate(start: usize, count: usize, width: usize, limits: Limits) -> usize {
+fn estimate(start: usize, count: usize, width: usize, limits: Limits) -> usize {
     start
         .saturating_add(count.saturating_mul(width))
         .min(limits.max_frame_bytes)
@@ -100,13 +172,10 @@ fn begin<'a, 'out, R: Record<'a>, const L: u8, const N: usize>(
             .ok_or(Error::Capacity)?;
         limits.frame(total)?;
         total
+    } else if L == GENERAL {
+        const { RowSize::general(R::SCHEMA.fields) }.initial(start, count, limits)
     } else {
-        let width = if L == crate::layout::GENERAL {
-            const { general_width(R::SCHEMA.fields) }
-        } else {
-            fields.len().saturating_mul(8)
-        };
-        estimate(start, count, width, limits)
+        estimate(start, count, fields.len().saturating_mul(8), limits)
     };
     out.try_reserve(capacity)?;
     out.extend_from_slice(prefix);
@@ -140,7 +209,9 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8, const N: usize>(
         crate::columnar::encode(rows, &mut writer)?;
     }
     if L != COLUMNAR {
-        for row in rows {
+        let size = const { RowSize::general(R::SCHEMA.fields) };
+        for (i, row) in rows.iter().enumerate() {
+            size.sample(&mut writer, start, i, rows.len())?;
             row.visit(&mut writer)?;
         }
     }
@@ -190,8 +261,11 @@ fn visit_rows<'a, R: Record<'a>, T: core::borrow::Borrow<R>, E: From<Error>, con
     writer: &mut RowWriter<'_, L>,
     mut after: impl FnMut(usize) -> Result<()>,
 ) -> core::result::Result<(), E> {
-    for _ in 0..count {
+    let size = const { RowSize::general(R::SCHEMA.fields) };
+    let start = writer.cursor;
+    for i in 0..count {
         let row = rows.next().ok_or(Error::Invalid("iterator length"))??;
+        size.sample(writer, start, i, count)?;
         row.borrow().visit(writer)?;
         after(writer.cursor)?;
     }
