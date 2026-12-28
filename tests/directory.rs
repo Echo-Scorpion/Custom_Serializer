@@ -88,6 +88,22 @@ fn retain_metadata_from_a_borrowed_index_and_read_every_page() {
                     assert_eq!(reads, 1);
                     assert_eq!(out, <$codec>::encode(&rows[start..end]).unwrap());
                     assert_eq!(out.as_ptr(), initial);
+                    out.resize(stored.len(), 0xA5);
+                    directory
+                        .try_fill_into(start..end, &mut out, |key, span, dest| {
+                            reads += 1;
+                            assert_eq!(key, "pinned");
+                            assert_eq!(span, begin..until);
+                            assert_eq!(dest.len(), span.len());
+                            assert!(dest.iter().all(|b| *b == 0));
+                            assert_eq!(dest.as_ptr(), initial.wrapping_add(header));
+                            dest.copy_from_slice(&stored[span]);
+                            Ok::<_, Error>(dest.len())
+                        })
+                        .unwrap();
+                    assert_eq!(reads, 2);
+                    assert_eq!(out, <$codec>::encode(&rows[start..end]).unwrap());
+                    assert_eq!(out.as_ptr(), initial);
                 }
             }
             let empty = <$codec>::prepare::<Item>(&[])
@@ -169,6 +185,54 @@ fn reject_bad_ranges_and_never_leave_a_stale_page_after_a_failed_read() {
     assert_eq!(out, stored);
 }
 
+#[test]
+fn filling_an_exact_destination_stops_before_io_or_discards_any_partial_result() {
+    let rows = items();
+    let stored = General::encode(&rows).unwrap();
+    let directory = General::prepare(&rows).unwrap().into_directory(42).unwrap();
+    let mut out = stored.clone();
+    let invalid = directory.try_fill_into(0..usize::MAX, &mut out, |_, _, _| -> Result<_, Error> {
+        panic!("invalid ranges must not reach storage")
+    });
+    assert_eq!(invalid, Err(Error::Invalid("row range")));
+    assert!(out.is_empty());
+
+    for reported in [0, 1, usize::MAX] {
+        out.extend_from_slice(&stored);
+        let short = directory.try_fill_into(0..1, &mut out, |_, _, dest| {
+            dest[0] = 7;
+            Ok::<_, Error>(reported)
+        });
+        assert_eq!(short, Err(Error::Invalid("fetched byte count")));
+        assert!(out.is_empty());
+    }
+    for rows in [0..0, 2..4, 4..4] {
+        out.extend_from_slice(&stored);
+        let denied = directory.try_fill_into(rows, &mut out, |_, _, dest| {
+            dest.fill(7);
+            Err(ReadError::Denied)
+        });
+        assert_eq!(denied, Err(ReadError::Denied));
+        assert!(out.is_empty());
+    }
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        directory.try_fill_into(0..4, &mut out, |_, _, dest| -> Result<_, Error> {
+            dest[0] = 13;
+            panic!("interrupted")
+        })
+    }));
+    assert!(interrupted.is_err());
+    assert!(out.is_empty());
+    directory
+        .try_fill_into(0..4, &mut out, |_, span, dest| {
+            assert!(dest.iter().all(|b| *b == 0));
+            dest.copy_from_slice(&stored[span]);
+            Ok::<_, Error>(dest.len())
+        })
+        .unwrap();
+    assert_eq!(out, stored);
+}
+
 #[cfg(feature = "delta")]
 #[test]
 fn apply_snapshot_limits_before_fetching_and_keep_offsets_relative_to_the_frame() {
@@ -194,6 +258,13 @@ fn apply_snapshot_limits_before_fetching_and_keep_offsets_relative_to_the_frame(
     assert_eq!(rejected, Err(Error::Limit("frame bytes")));
     assert!(out.is_empty());
 
+    let rejected =
+        directory.try_fill_snapshot_into(7, 801, 0..4, &mut out, |_, _, _| -> Result<_, Error> {
+            panic!("check the complete envelope before filling")
+        });
+    assert_eq!(rejected, Err(Error::Limit("frame bytes")));
+    assert!(out.is_empty());
+
     let index = General::index::<Item>(&stored).unwrap();
     for page in [0..0, 1..3, 3..4] {
         let mut expected = Vec::new();
@@ -206,8 +277,17 @@ fn apply_snapshot_limits_before_fetching_and_keep_offsets_relative_to_the_frame(
             .unwrap();
         directory
             .try_read_snapshot_into(7, 802, page.clone(), &mut out, |_, span| {
-                assert_eq!(span, directory.source_range(page).unwrap());
+                assert_eq!(span, directory.source_range(page.clone()).unwrap());
                 Ok::<_, Error>(&stored[span])
+            })
+            .unwrap();
+        assert_eq!(out, expected);
+        directory
+            .try_fill_snapshot_into(7, 802, page.clone(), &mut out, |key, span, dest| {
+                assert_eq!(*key, 9);
+                assert_eq!(span, directory.source_range(page).unwrap());
+                dest.copy_from_slice(&stored[span]);
+                Ok::<_, Error>(dest.len())
             })
             .unwrap();
         assert_eq!(out, expected);

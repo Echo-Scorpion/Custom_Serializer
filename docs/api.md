@@ -344,12 +344,24 @@ directory.try_read_into(1..2, &mut page, |source, span| {
     Ok::<_, Box<dyn std::error::Error>>(&stored[span])
 })?;
 assert_eq!(General::decode_one::<Slot>(&page)?.stock, 8);
+
+// A reader that writes into caller storage can fill the payload directly.
+directory.try_fill_into(0..1, &mut page, |source, span, payload| {
+    if allowed.as_ref() != Some(source) || *source != object {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+    }
+    std::io::Read::read_exact(&mut &stored[span], payload)?;
+    Ok::<_, Box<dyn std::error::Error>>(payload.len())
+})?;
+assert_eq!(General::decode_one::<Slot>(&page)?.stock, 3);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 The host must check current access to the selection and verify the source identity, revision, coordinates and bytes on every read. Replace the directory when the source changes. Protect the directory itself, since row lengths and counts can be sensitive. A short or long response fails. Substituting the same number of bytes from another object can pass length and decoding checks. Only use a store that guarantees the exact range you requested, including on cache hits.
 
 `source_range(start..end)` gives a half-open byte range from the start of the bare frame. It skips the schema header. Both `try_read_into` and, with `delta`, `try_read_snapshot_into(stream, revision, rows, &mut page, fetch)` call the host once, including for an empty page. They reject bad positions and size limits before I/O. An error or unwind clears the output. Check the returned frame with the ordinary reader. Assign the snapshot stream to the exact authorized order of this page.
+
+Use `try_read_into` when the store can return a slice, a `Cow<[u8]>` or a vector. The directory copies that result into the outgoing frame. Use `try_fill_into` or `try_fill_snapshot_into` when the store can write into the frame itself. These take the same arguments plus a third callback parameter, a zeroed slice of exactly the requested payload size. The header and snapshot prefix stay private. The host must fill every byte and return the number written, including zero for an empty page. A different count fails. This saves a temporary payload allocation for stores that support direct writes, at the cost of initializing the destination. Clearing a failed output resets its length and does not guarantee erasure of the allocation.
 
 ## Read large responses a row at a time
 

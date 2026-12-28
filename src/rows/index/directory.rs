@@ -21,6 +21,16 @@ fn copied<T: Copy>(source: &[T]) -> Result<Vec<T>> {
     Ok(result)
 }
 
+#[cfg(feature = "delta")]
+fn snapshot_prefix(stream: u64, revision: u64, count: usize) -> [u8; 20] {
+    crate::Checkpoint {
+        stream,
+        revision,
+        count,
+    }
+    .snapshot_header()
+}
+
 impl PreparedBatch {
     /// Retain the row offsets, copy the header and release the frame buffer.
     /// Bind `source` to the complete bytes returned by [`Self::as_bytes`].
@@ -112,13 +122,59 @@ impl<K> RowDirectory<K> {
         out: &mut Vec<u8>,
         fetch: impl FnOnce(&K, Range<usize>) -> std::result::Result<B, E>,
     ) -> std::result::Result<(), E> {
-        let prefix = crate::Checkpoint {
-            stream,
-            revision,
-            count: rows.len(),
-        }
-        .snapshot_header();
+        let prefix = snapshot_prefix(stream, revision, rows.len());
         self.read(rows, Some(&prefix), out, fetch)
+    }
+
+    /// Let the host read straight into the payload of a new frame.
+    ///
+    /// The identity and authorization contract is the same as
+    /// [`Self::try_read_into`]. The callback receives only the requested
+    /// payload, initially zeroed. It must fill the whole slice, verify its
+    /// contents and report the exact number of bytes written. An empty page
+    /// still calls the host. Errors and unwinding leave `out` empty.
+    pub fn try_fill_into<E: From<Error>>(
+        &self,
+        rows: Range<usize>,
+        out: &mut Vec<u8>,
+        fill: impl FnOnce(&K, Range<usize>, &mut [u8]) -> std::result::Result<usize, E>,
+    ) -> std::result::Result<(), E> {
+        self.fill(rows, None, out, fill)
+    }
+
+    /// As [`Self::try_fill_into`], with the page's stream and revision.
+    /// The destination excludes the snapshot prefix and the schema header.
+    /// Source coordinates always refer to the original bare frame.
+    #[cfg(feature = "delta")]
+    pub fn try_fill_snapshot_into<E: From<Error>>(
+        &self,
+        stream: u64,
+        revision: u64,
+        rows: Range<usize>,
+        out: &mut Vec<u8>,
+        fill: impl FnOnce(&K, Range<usize>, &mut [u8]) -> std::result::Result<usize, E>,
+    ) -> std::result::Result<(), E> {
+        let prefix = snapshot_prefix(stream, revision, rows.len());
+        self.fill(rows, Some(&prefix), out, fill)
+    }
+
+    fn fill<E: From<Error>>(
+        &self,
+        rows: Range<usize>,
+        prefix: Option<&[u8; 20]>,
+        out: &mut Vec<u8>,
+        fill: impl FnOnce(&K, Range<usize>, &mut [u8]) -> std::result::Result<usize, E>,
+    ) -> std::result::Result<(), E> {
+        self.assemble(rows, prefix, out, |key, span, out| {
+            let start = out.len();
+            let len = span.len();
+            // The complete size was checked and reserved before assembly.
+            out.resize(start + len, 0);
+            if fill(key, span, &mut out[start..])? != len {
+                return Err(Error::Invalid("fetched byte count").into());
+            }
+            Ok(())
+        })
     }
 
     fn read<B: AsRef<[u8]>, E: From<Error>>(
@@ -127,6 +183,25 @@ impl<K> RowDirectory<K> {
         prefix: Option<&[u8; 20]>,
         out: &mut Vec<u8>,
         fetch: impl FnOnce(&K, Range<usize>) -> std::result::Result<B, E>,
+    ) -> std::result::Result<(), E> {
+        self.assemble(rows, prefix, out, |key, span, out| {
+            let len = span.len();
+            let fetched = fetch(key, span)?;
+            let bytes = fetched.as_ref();
+            if bytes.len() != len {
+                return Err(Error::Invalid("fetched byte count").into());
+            }
+            out.extend_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    fn assemble<E: From<Error>>(
+        &self,
+        rows: Range<usize>,
+        prefix: Option<&[u8; 20]>,
+        out: &mut Vec<u8>,
+        append: impl FnOnce(&K, Range<usize>, &mut Vec<u8>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         crate::output::replace(out, |out| {
             let span = self.source_range(rows.clone())?;
@@ -139,14 +214,8 @@ impl<K> RowDirectory<K> {
             let payload = wire::len32(len)?;
             out.clear();
             out.try_reserve(total).map_err(Error::from)?;
-            let fetched = fetch(&self.source, span)?;
-            let bytes = fetched.as_ref();
-            if bytes.len() != len {
-                return Err(Error::Invalid("fetched byte count").into());
-            }
             append_header(out, &self.header, count, payload, prefix);
-            out.extend_from_slice(bytes);
-            Ok(())
+            append(&self.source, span, out)
         })
     }
 }
