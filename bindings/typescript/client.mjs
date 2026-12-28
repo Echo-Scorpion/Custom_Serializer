@@ -639,6 +639,75 @@ console.log("Named records match ID records in every layout");
   }
 }
 
+// Compare cell decoding with the platform's fatal decoder at the legal
+// lead/second-byte boundaries. Keep the BOM and check the exact cell end.
+{
+  const spec = { id: 91, version: 1, fields: [{ id: 1, kind: Kind.Text }] };
+  const text = new NamedCodec(encode(spec, []), ["label"]);
+  const expected = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const frames = new Map();
+  function compare(bytes) {
+    const size = bytes.length;
+    let packet = frames.get(size);
+    if (!packet) {
+      packet = text.encode([{ label: ".".repeat(size) }]);
+      frames.set(size, packet);
+    }
+    packet.set(bytes, packet.length - size);
+    let label;
+    try {
+      label = expected.decode(bytes);
+    } catch (error) {
+      assert(error instanceof TypeError);
+      assert.throws(() => text.decode(packet), TypeError);
+      return;
+    }
+    assert.equal(text.decode(packet)[0].label, label);
+  }
+  for (let lead = 0; lead < 256; ++lead) {
+    const n = lead < 0xc0 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    for (const next of [0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0])
+      compare(Uint8Array.of(lead, next, 0x80, 0xbf).subarray(0, n));
+  }
+  for (const n of [
+    0, 1, 29, 30, 31, 32, 33, 44, 45, 46, 47, 48, 49, 124, 125, 128,
+  ]) {
+    const prefix = new Uint8Array(n).fill(65);
+    for (const part of [
+      "\u0000",
+      "\ufeff",
+      "¢",
+      "零",
+      "💡",
+      String.fromCodePoint(0x10ffff),
+    ]) {
+      const payload = new TextEncoder().encode(part);
+      for (let end = 1; end <= payload.length; end++)
+        compare(Uint8Array.of(...prefix, ...payload.subarray(0, end)));
+      for (let i = 1; i < payload.length; i++) {
+        const damaged = payload.slice();
+        damaged[i] = 65;
+        compare(Uint8Array.of(...prefix, ...damaged));
+      }
+    }
+  }
+  for (const layout of Object.values(Layout)) {
+    const bounded = new NamedCodec(
+      encode({ ...spec, fields: [{ ...spec.fields[0], maxLen: 128 }] }, []),
+      ["label"],
+    );
+    const samples = [
+      "\ufeffX",
+      "ÿ".repeat(24),
+      "💡".repeat(12),
+      "Å\0二💡".repeat(10),
+      "A".repeat(125) + "零",
+    ];
+    const rows = samples.map((label) => ({ label }));
+    assert.deepEqual(bounded.decode(bounded.encode(rows, layout)), rows);
+  }
+}
+
 // Validation must catch malformed text even when the affected row is skipped.
 {
   const text = new NamedCodec(

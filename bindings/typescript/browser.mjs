@@ -97,6 +97,26 @@ try {
       encode({ id: 9, version: 1, fields: [{ id: 1, kind: Kind.Text }] }, []),
       ["label"],
     );
+    for (const label of [
+      "\ufeff零",
+      "\u0000Å",
+      "💡".repeat(12),
+      "Å".repeat(25),
+      String.fromCodePoint(0x10ffff),
+    ]) {
+      const packet = text.encode([{ label }]);
+      if (text.decode(packet)[0].label !== label)
+        throw Error("changed Unicode");
+      packet[packet.length - 1] = 0xff;
+      let failed = false;
+      try {
+        text.decode(packet);
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;
+        failed = true;
+      }
+      if (!failed) throw Error("invalid UTF-8 accepted");
+    }
     const ends = Uint8Array.of(0, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0);
     const columns = [
       {

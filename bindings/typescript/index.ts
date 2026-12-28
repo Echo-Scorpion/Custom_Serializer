@@ -209,6 +209,52 @@ function present(tag: number, mode: number) {
   return true;
 }
 
+function invalidText(): never {
+  throw new TypeError("invalid UTF-8");
+}
+
+// RFC 3629 section 4. At most 72 source bytes, so the final call has
+// at most 72 UTF-16 code units. U+FEFF is an ordinary character here.
+function shortText(b: Uint8Array, i: number, end: number): string {
+  const out: number[] = [];
+  while (i < end) {
+    const a = b[i++];
+    let value = a;
+    if (a >= 0x80) {
+      if (a < 0xc2 || a > 0xf4 || i >= end) invalidText();
+      const d = b[i++];
+      if ((d & 0xc0) !== 0x80) invalidText();
+      if (a <= 0xdf) value = ((a & 31) << 6) | (d & 63);
+      else {
+        // Exclude overlong forms, surrogate code points and values above U+10FFFF.
+        if (
+          i >= end ||
+          (a === 0xe0 && d < 0xa0) ||
+          (a === 0xed && d >= 0xa0) ||
+          (a === 0xf0 && d < 0x90) ||
+          (a === 0xf4 && d >= 0x90)
+        )
+          invalidText();
+        const e = b[i++];
+        if ((e & 0xc0) !== 0x80) invalidText();
+        value = ((a & 15) << 12) | ((d & 63) << 6) | (e & 63);
+        if (a >= 0xf0) {
+          if (i >= end) invalidText();
+          const f = b[i++];
+          if ((f & 0xc0) !== 0x80) invalidText();
+          value = (value << 6) | (f & 63);
+        }
+      }
+    }
+    if (value < 0x10000) out.push(value);
+    else {
+      const point = value - 0x10000;
+      out.push(0xd800 + (point >> 10), 0xdc00 + (point & 1023));
+    }
+  }
+  return String.fromCharCode(...out);
+}
+
 class Reader {
   b: Uint8Array;
   dv: DataView;
@@ -309,12 +355,12 @@ class Reader {
     return (mask & 0x80808080) === 0;
   }
   // Short ASCII keys and codes need no per-string view or decoder call.
-  // A high bit anywhere takes the same fatal UTF-8 path as long strings.
+  // Check all non-ASCII input against the same fatal UTF-8 rules.
   text(n: number): string {
     const p = this.skip(n),
       end = p + n;
     const b = this.b;
-    if (n <= 32 && this.ascii(p, end)) {
+    if (n <= 80 && this.ascii(p, end)) {
       let s = "";
       let i = p;
       for (; i + 8 <= end; i += 8)
@@ -372,6 +418,7 @@ class Reader {
           return s;
       }
     }
+    if (n <= 72) return shortText(b, p, end);
     return utf8.decode(b.subarray(p, end));
   }
   content(f: Field, n: number): Cell {
