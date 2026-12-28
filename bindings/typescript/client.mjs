@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { encode, Layout, Kind, Mode, NamedCodec } from "./index.ts";
+import {
+  applyDelta,
+  decode,
+  schemaFromTemplate,
+  encode,
+  Layout,
+  Kind,
+  Mode,
+  NamedCodec,
+} from "./index.ts";
 
 const schema = {
   id: 9,
@@ -556,6 +565,77 @@ console.log("Named records match ID records in every layout");
         edited,
       );
     else assert.throws(() => codec.prepareFrame(edited));
+  }
+}
+
+// The same non-zero-offset view must describe the same frame at every
+// entry point. Row bytes belong to the reader even with a Buffer source.
+{
+  class Subclass extends Uint8Array {
+    get byteOffset() {
+      return 0;
+    }
+    get length() {
+      return 1;
+    }
+    get buffer() {
+      throw new Error("unexpected getter");
+    }
+    subarray() {
+      throw new Error("unexpected subclass call");
+    }
+  }
+  const windowOf = (part) => {
+    const buffer = new ArrayBuffer(part.byteLength + 7);
+    const input = new Subclass(buffer, 3, part.byteLength);
+    input.set(part);
+    return input;
+  };
+  assert.deepEqual(
+    schemaFromTemplate(windowOf(template)),
+    schemaFromTemplate(template),
+  );
+  const unusual = windowOf(codec.encode(records));
+  assert.equal(codec.validateFrame(unusual), records.length);
+  unusual[0] ^= 1;
+  assert.throws(() => codec.validateFrame(unusual));
+  for (const layout of Object.values(Layout)) {
+    const packet = codec.encode(records, layout);
+    const bytes = windowOf(packet);
+    assert.deepEqual(codec.decode(bytes), records);
+    assert.deepEqual(decode(schema, bytes), numeric);
+    const fromBuffer = Buffer.from(packet);
+    const result = codec.decode(fromBuffer);
+    fromBuffer.fill(0);
+    assert.deepEqual(result, records);
+    assert.throws(() => codec.decode(windowOf(packet.slice(0, -1))));
+    const snapshot = windowOf(codec.snapshot(93n, 5n, records, layout));
+    const base = codec.open(93n, snapshot);
+    const patch = windowOf(
+      codec.changes(base.checkpoint, 6n, [[1, records[2]]]),
+    );
+    const changed = [records[0], records[2], records[2]];
+    const receiver = codec.receiver(93n);
+    assert.deepEqual(receiver.accept(snapshot).rows, records);
+    assert.deepEqual(receiver.accept(patch).rows, changed);
+    assert.deepEqual(base.refresh(patch).rows, changed);
+    assert.deepEqual(
+      base.refresh(windowOf(codec.snapshot(93n, 6n, changed, layout))).rows,
+      changed,
+    );
+    const old = { stream: 93n, revision: 5n, rows: numeric };
+    assert.deepEqual(applyDelta(schema, old, patch).rows, [
+      numeric[0],
+      numeric[2],
+      numeric[2],
+    ]);
+    if (typeof SharedArrayBuffer !== "undefined") {
+      const copy = new Uint8Array(new SharedArrayBuffer(packet.byteLength));
+      copy.set(packet);
+      const rows = codec.decode(copy);
+      copy.fill(0);
+      assert.deepEqual(rows, records);
+    }
   }
 }
 
@@ -1224,24 +1304,6 @@ console.log("Exact-base updates, recovery, limits and all truncations passed");
   const packet = codec.encode(records);
   assert.equal(codec.validateFrame(packet), records.length);
   assert.equal(codec.validateFrame(Buffer.from(packet)), records.length);
-  const backing = new Uint8Array(packet.length + 6);
-  backing.set(packet, 3);
-  class Subclass extends Uint8Array {
-    get byteOffset() {
-      return 0;
-    }
-    get length() {
-      return 1;
-    }
-    get buffer() {
-      throw new Error("unexpected getter");
-    }
-    subarray() {
-      throw new Error("unexpected subclass call");
-    }
-  }
-  const unusual = new Subclass(backing.buffer, 3, packet.length);
-  assert.equal(codec.validateFrame(unusual), records.length);
   const shared = new Uint8Array(new SharedArrayBuffer(packet.length));
   shared.set(packet);
   assert.equal(codec.validateFrame(shared), records.length);
@@ -1257,8 +1319,6 @@ console.log("Exact-base updates, recovery, limits and all truncations passed");
     assert.throws(() => codec.validateFrame(bad));
   shared[0] ^= 1;
   assert.throws(() => codec.validateFrame(shared));
-  backing[3] ^= 1;
-  assert.throws(() => codec.validateFrame(unusual));
 }
 {
   const template = encode(

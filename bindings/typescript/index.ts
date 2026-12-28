@@ -376,7 +376,7 @@ class Reader {
   }
   content(f: Field, n: number): Cell {
     checkSize(f, n);
-    return f.kind === Kind.Text ? this.text(n) : Uint8Array.from(this.take(n));
+    return f.kind === Kind.Text ? this.text(n) : new Uint8Array(this.take(n));
   }
 
   // For forwarding, verify text in place when possible and skip the
@@ -550,7 +550,7 @@ class Reader {
 
 /** Load a trusted, zero-row General frame distributed with the application. */
 export function schemaFromTemplate(template: Uint8Array): Schema {
-  const r = new Reader(template);
+  const r = new Reader(frameInput(template, false, 24 + 1024 * 12));
   check(
     r.word() === 0x31465343 && r.byte() === Layout.General && r.byte() === 0,
     "schema template",
@@ -578,7 +578,7 @@ export function schemaFromTemplate(template: Uint8Array): Schema {
 
 /** Read a complete frame. 64-bit integers use bigint. */
 export function decode(s: Schema, input: Uint8Array): Row[] {
-  return decodeRows(s, input);
+  return decodeRows(s, frameInput(input, false));
 }
 
 interface NextCell {
@@ -1183,7 +1183,7 @@ export function applyDelta(
   snapshot: Snapshot,
   bytes: Uint8Array,
 ): Snapshot {
-  return readDelta(schema, snapshot, bytes);
+  return readDelta(schema, snapshot, frameInput(bytes, false));
 }
 
 function readDelta<T extends object>(
@@ -2020,7 +2020,12 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   }
 
   decode(frame: Uint8Array): T[] {
-    return decodeRows(this.#schema, frame, this.#names, this.#plan) as T[];
+    return decodeRows(
+      this.#schema,
+      frameInput(frame, false),
+      this.#names,
+      this.#plan,
+    ) as T[];
   }
 
   /** Send a complete page. Stream membership and ordering must stay stable. */
@@ -2082,7 +2087,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   /** Open a full snapshot for an independently authorized stream. */
   open(stream: bigint, data: Uint8Array): NamedSnapshot<T> {
     u64(stream);
-    return this.#full(stream, data);
+    return this.#full(stream, frameInput(data, false));
   }
 
   /** Keep one immutable page while a stream remains authorized. Drop the
@@ -2100,13 +2105,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
         check(!busy, "receiver busy");
         busy = true;
         try {
-          check(message instanceof Uint8Array, "expected byte array");
-          check(message.length <= maxBytes, "byte limit");
-          // Concurrently writable memory cannot serve as a stable comparison.
-          const input =
-            message.buffer instanceof ArrayBuffer
-              ? message
-              : new Uint8Array(message);
+          const input = frameInput(message, false);
           if (current && complete && samePacket(complete, input))
             return current;
           const delta =
@@ -2150,7 +2149,13 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     ) {
       throw new SnapshotMismatch("incompatible snapshot");
     }
-    return this.#page({ stream, revision, rows: this.decode(frame) });
+    const rows = decodeRows(
+      this.#schema,
+      frame,
+      this.#names,
+      this.#plan,
+    ) as T[];
+    return this.#page({ stream, revision, rows });
   }
 
   #page(snapshot: Snapshot<T>): NamedSnapshot<T> {
@@ -2161,7 +2166,8 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       revision,
       rows,
       checkpoint,
-      refresh: (data: Uint8Array) => {
+      refresh: (message: Uint8Array) => {
+        const data = frameInput(message, false);
         if (data.length >= 4 && view(data).getUint32(0, true) === 0x31445343) {
           return this.#page(
             readDelta(this.#schema, snapshot, data, this.#names, this.#plan),
