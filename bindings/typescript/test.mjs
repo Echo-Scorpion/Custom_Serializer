@@ -108,8 +108,10 @@ const imported = schemaFromTemplate(template);
     } catch (err) {
       if (!(err instanceof RangeError || err instanceof TypeError)) throw err;
       assert.throws(() => relay.prepareFrame(edited));
+      assert.throws(() => relay.validateFrame(edited));
       continue;
     }
+    assert.equal(relay.validateFrame(edited), rows.length);
     const batch = relay.prepareFrame(edited);
     assert.equal(batch.length, rows.length);
     assert.deepEqual(batch.pages().frame(0, rows.length), edited);

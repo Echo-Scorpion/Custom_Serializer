@@ -18,6 +18,7 @@ def main():
     }
     assert codec.encode([]) == frames["Template"]
     original = codec.decode(frames["General"])
+    assert codec.validate_frame(frames["General"]) == len(original)
     assert original[0]["code"] == "0001-Ø"
     assert original[0]["price"] == 2**64 - 1
     assert "note" not in original[0] and original[1]["note"] is None

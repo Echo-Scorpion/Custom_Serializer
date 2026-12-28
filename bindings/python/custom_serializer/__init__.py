@@ -246,6 +246,7 @@ class _GeneralPlan:
     descriptors: bytes
     minimum: int
     fields: tuple
+    integers: bool
 
 
 def _general_fields(schema, keys):
@@ -262,13 +263,12 @@ def _general_fields(schema, keys):
     )
 
 
-def _general_rows(body, n, fields, offsets=None):
-    """Check the whole payload and either return rows or populate offsets."""
+def _general_rows(body, n, fields, *, emit=True, offsets=None):
+    """Check the whole payload. Optionally keep rows or row boundaries."""
     data = body.buf
     end = len(data)
     pos = 0
-    emit = offsets is None
-    start = 0 if emit else offsets[0]
+    start = offsets[0] if offsets is not None else 0
     rows = []
     word = _WORD.unpack_from
     try:
@@ -320,7 +320,8 @@ def _general_rows(body, n, fields, offsets=None):
             else:
                 if pos > end:
                     raise ValueError("truncated frame")
-                offsets.append(start + pos)
+                if offsets is not None:
+                    offsets.append(start + pos)
     except (IndexError, struct.error) as error:
         raise ValueError("truncated frame") from error
     if pos != end:
@@ -956,6 +957,7 @@ class NamedCodec(Generic[_Row]):
             template[24:],
             sum(f.minimum(Layout.GENERAL) for f in self._schema.fields),
             _general_fields(self._schema, self._names),
+            all(not f.mode and f.kind <= Kind.I64 for f in self._schema.fields),
         )
         _require(backend in ("auto", "portable", "native"), "unknown backend")
         self._native = None
@@ -966,7 +968,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 8:
+                if getattr(native, "BACKEND_API", None) != 9:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,
@@ -996,16 +998,34 @@ class NamedCodec(Generic[_Row]):
             self._template, self._names, backend=self.backend, integer_inputs=names
         )
 
+    def _check_frame(self, data, *, index):
+        plan = self._plan
+        layout, n, body = _frame_body(self._schema, data, plan)
+        _require(layout == Layout.GENERAL, "expected General frame")
+        start = len(data) - len(body.buf)
+        offsets = array("I", [start]) if index else None
+        if plan.integers:
+            # Every complete integer slot is valid. No tags can intervene.
+            _require(n * plan.minimum == len(body.buf), "integer payload length")
+            if offsets is not None:
+                offsets.extend(range(start + plan.minimum, len(data) + 1, plan.minimum))
+        else:
+            _general_rows(body, n, plan.fields, emit=False, offsets=offsets)
+        return n, offsets
+
+    def validate_frame(self, data: bytes) -> int:
+        """Check a complete General frame and return its count without retaining it."""
+        _require(type(data) is bytes, "expected immutable bytes")
+        if self._native is not None:
+            return self._native.validate_frame(data)
+        return self._check_frame(data, index=False)[0]
+
     def prepare_frame(self, data: bytes) -> PreparedBatch:
         """Validate a complete General frame and retain it for selected writes."""
         _require(type(data) is bytes, "expected immutable bytes")
         if self._native is not None:
             return PreparedBatch(self._schema, self._native.prepare_frame(data))
-        layout, n, body = _frame_body(self._schema, data, self._plan)
-        _require(layout == Layout.GENERAL, "expected General frame")
-        start = len(data) - len(body.buf)
-        offsets = array("I", [start])
-        _general_rows(body, n, self._plan.fields, offsets)
+        _, offsets = self._check_frame(data, index=True)
         batch = _PortableBatch(data, memoryview(offsets.tobytes()).cast("I"))
         return PreparedBatch(self._schema, batch)
 

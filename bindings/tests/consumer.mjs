@@ -13,6 +13,7 @@ const frames = Object.fromEntries(
 );
 assert.deepEqual(codec.encode([]), frames.Template);
 const original = codec.decode(frames.General);
+assert.equal(codec.validateFrame(frames.General), original.length);
 assert.equal(original[0].code, "0001-Ø");
 assert.equal(original[0].price, 2n ** 64n - 1n);
 assert.equal("note" in original[0], false);

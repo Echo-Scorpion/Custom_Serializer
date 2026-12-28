@@ -3,6 +3,9 @@ import { codec, type Row } from "./entry.ts";
 
 declare const data: Uint8Array;
 const rows: Row[] = codec.decode(data);
+const count: number = codec.validateFrame(data);
+// @ts-expect-error A complete frame must use a byte view.
+codec.validateFrame(rows);
 const retained = codec.receiver(1n).accept(data);
 codec.encode(retained.rows);
 // @ts-expect-error Reused rows are read-only.

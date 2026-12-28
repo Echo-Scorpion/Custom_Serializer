@@ -729,3 +729,74 @@ for (const invalid of [-1n, 2n ** 64n, 7, undefined])
 assert.equal(first.revision, 7n);
 assert.deepEqual(first.rows, records);
 console.log("Exact-base updates, recovery, limits and all truncations passed");
+
+{
+  const packet = codec.encode(records);
+  assert.equal(codec.validateFrame(packet), records.length);
+  assert.equal(codec.validateFrame(Buffer.from(packet)), records.length);
+  const backing = new Uint8Array(packet.length + 6);
+  backing.set(packet, 3);
+  class Subclass extends Uint8Array {
+    get byteOffset() {
+      return 0;
+    }
+    get length() {
+      return 1;
+    }
+    get buffer() {
+      throw new Error("unexpected getter");
+    }
+    subarray() {
+      throw new Error("unexpected subclass call");
+    }
+  }
+  const unusual = new Subclass(backing.buffer, 3, packet.length);
+  assert.equal(codec.validateFrame(unusual), records.length);
+  const shared = new Uint8Array(new SharedArrayBuffer(packet.length));
+  shared.set(packet);
+  assert.equal(codec.validateFrame(shared), records.length);
+  for (const bad of [
+    new Uint8Array(0),
+    [...packet],
+    new DataView(packet.buffer),
+    codec.snapshot(7n, 9n, records),
+    codec.encode(records, Layout.Fixed),
+    codec.encode(records, Layout.Columnar),
+    codec.encode(records, Layout.Compact),
+  ])
+    assert.throws(() => codec.validateFrame(bad));
+  shared[0] ^= 1;
+  assert.throws(() => codec.validateFrame(shared));
+  backing[3] ^= 1;
+  assert.throws(() => codec.validateFrame(unusual));
+}
+{
+  const template = encode(
+    {
+      id: 121,
+      version: 1,
+      fields: [
+        { id: 1, kind: Kind.U64 },
+        { id: 2, kind: Kind.I16 },
+      ],
+    },
+    [],
+  );
+  const integers = new NamedCodec(template, ["count", "amount"]);
+  assert.equal(integers.validateFrame(template), 0);
+  const rows = Array.from({ length: 102 }, (_, i) => ({
+    count: i % 2 === 0 ? 0n : 2n ** 64n - 1n,
+    amount: i % 2 === 0 ? 32767 : -32768,
+  }));
+  const bytes = integers.encode(rows);
+  assert.equal(integers.validateFrame(bytes), rows.length);
+  assert.deepEqual(
+    integers.prepareFrame(bytes).select([5, 4, 5]),
+    integers.encode([rows[5], rows[4], rows[5]]),
+  );
+  for (const bad of [bytes.slice(0, -1), new Uint8Array([...bytes, 0])]) {
+    new DataView(bad.buffer).setUint32(20, bad.length - template.length, true);
+    assert.throws(() => integers.validateFrame(bad));
+    assert.throws(() => integers.prepareFrame(bad));
+  }
+}

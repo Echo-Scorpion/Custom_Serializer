@@ -346,11 +346,27 @@ class Reader {
 
   // Check the complete General payload in place. Every integer bit pattern
   // is valid. DataView bounds all loads and each row end is checked as well.
-  indexGeneral(fields: readonly Field[], n: number) {
-    const offsets = new Uint32Array(n + 1);
+  checkGeneral(
+    fields: readonly Field[],
+    n: number,
+    plan: NamedPlan,
+    offsets?: Uint32Array,
+  ) {
+    if (plan.integers) {
+      // The minimum is exact for required integers, and every bit pattern is valid.
+      check(
+        this.at + n * plan.minimum === this.limit,
+        "integer payload length",
+      );
+      if (offsets) {
+        for (let i = 0; i <= n; i++) offsets[i] = this.at + i * plan.minimum;
+      }
+      this.at = this.limit;
+      return;
+    }
     const dv = this.dv;
     let at = this.at;
-    offsets[0] = at;
+    if (offsets) offsets[0] = at;
     for (let i = 0; i < n; i++) {
       for (let j = 0; j < fields.length; j++) {
         const f = fields[j];
@@ -375,11 +391,10 @@ class Reader {
         }
       }
       check(at <= this.limit, "truncated input");
-      offsets[i + 1] = at;
+      if (offsets) offsets[i + 1] = at;
     }
     this.at = at;
     this.end();
-    return offsets;
   }
   value(f: Field, layout: number): Cell {
     const k = f.kind;
@@ -509,6 +524,7 @@ interface NamedPlan {
   header: Uint8Array;
   keys: ReadonlySet<string>;
   minimum: number;
+  integers: boolean;
   build?: BuildRow<object> | undefined;
 }
 
@@ -1038,6 +1054,34 @@ function outputPrefix(target: Uint8Array, length: number): Uint8Array {
   );
 }
 
+// A validation-only call can borrow an ordinary buffer synchronously.
+// Build a plain view so subclasses cannot change bounds or methods. A
+// shared input needs its own copy to keep one stable view during the check.
+function frameInput(frame: Uint8Array, retain: boolean) {
+  check(
+    frame instanceof Uint8Array &&
+      ArrayBuffer.isView(frame) &&
+      Reflect.get(typedArray, Symbol.toStringTag, frame) === "Uint8Array",
+    "expected byte array",
+  );
+  const length = Reflect.get(typedArray, "byteLength", frame);
+  check(length <= maxBytes, "expected bounded frame");
+  const buffer = Reflect.get(typedArray, "buffer", frame);
+  // Fix the observed length even on a growable shared backing store.
+  const bytes = new Uint8Array(
+    buffer,
+    Reflect.get(typedArray, "byteOffset", frame),
+    length,
+  );
+  if (retain) return new Uint8Array(bytes);
+  try {
+    Reflect.get(ArrayBuffer.prototype, "byteLength", buffer);
+  } catch {
+    return new Uint8Array(bytes);
+  }
+  return bytes;
+}
+
 const snapshotPrefix = 20;
 function snapshotHeader(stream: bigint, revision: bigint) {
   u64(stream);
@@ -1406,6 +1450,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       header,
       keys: new Set(this.#names),
       template: view(header),
+      integers: this.#schema.fields.every((f) => !f.mode && f.kind <= Kind.I64),
       minimum: this.#schema.fields.reduce(
         (n, f) => n + minimum(f, Layout.General),
         0,
@@ -1425,19 +1470,22 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     );
   }
 
-  /** Own and check a whole General frame. Callers authorize each selection. */
-  prepareFrame(frame: Uint8Array): PreparedBatch {
-    check(
-      frame instanceof Uint8Array &&
-        ArrayBuffer.isView(frame) &&
-        Reflect.get(typedArray, "byteLength", frame) <= maxBytes,
-      "expected bounded frame",
-    );
-    // Even a Buffer or shared view must not alias retained bytes.
-    const bytes = new Uint8Array(frame);
+  /** Check the entire General frame and return the count without retaining data. */
+  validateFrame(frame: Uint8Array): number {
+    const bytes = frameInput(frame, false);
     const { body, layout, n } = frameBody(this.#schema, bytes, this.#plan);
     check(layout === Layout.General, "expected General frame");
-    const offsets = body.indexGeneral(this.#schema.fields, n);
+    body.checkGeneral(this.#schema.fields, n, this.#plan);
+    return n;
+  }
+
+  /** Own and check a whole General frame. Callers authorize each selection. */
+  prepareFrame(frame: Uint8Array): PreparedBatch {
+    const bytes = frameInput(frame, true);
+    const { body, layout, n } = frameBody(this.#schema, bytes, this.#plan);
+    check(layout === Layout.General, "expected General frame");
+    const offsets = new Uint32Array(n + 1);
+    body.checkGeneral(this.#schema.fields, n, this.#plan, offsets);
     return new PreparedRecords(captureKey, this.#schema, bytes, offsets);
   }
 

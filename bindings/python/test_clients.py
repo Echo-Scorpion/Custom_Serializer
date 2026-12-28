@@ -53,6 +53,30 @@ class NamedClientTests(unittest.TestCase):
                     with self.assertRaises((AttributeError, TypeError)):
                         state.allocated_bytes = 0
 
+    def test_integer_only_validation_requires_the_exact_payload_in_every_backend(self):
+        import struct
+
+        template = encode(Schema(121, 1, (Field(1, Kind.U64), Field(2, Kind.I16))), [])
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(template, ["count", "amount"], backend=backend)
+            self.assertEqual(codec.validate_frame(template), 0)
+            rows = [
+                dict(count=2**64 - 1, amount=-32768),
+                dict(count=0, amount=32767),
+            ] * 51
+            frame = codec.encode(rows)
+            self.assertEqual(codec.validate_frame(frame), len(rows))
+            self.assertEqual(
+                codec.prepare_frame(frame).select([5, 4, 5]),
+                codec.encode([rows[5], rows[4], rows[5]]),
+            )
+            for source in (frame + b"!", frame[:-1]):
+                edited = bytearray(source)
+                struct.pack_into("<I", edited, 20, len(edited) - len(template))
+                for visit in (codec.prepare_frame, codec.validate_frame):
+                    with self.assertRaises(ValueError):
+                        visit(bytes(edited))
+
     def test_prepare_frame_validates_every_record_and_exact_schema(self):
         source = NamedCodec(TEMPLATE, NAMES, backend="portable")
         frame = source.encode(ROWS)
@@ -66,6 +90,8 @@ class NamedClientTests(unittest.TestCase):
             for layout in (Layout.FIXED, Layout.COLUMNAR, Layout.COMPACT):
                 with self.assertRaises(ValueError):
                     codec.prepare_frame(source.encode(ROWS, layout))
+                with self.assertRaises(ValueError):
+                    codec.validate_frame(source.encode(ROWS, layout))
             for bad in (
                 memoryview(frame),
                 bytearray(frame),
@@ -75,6 +101,8 @@ class NamedClientTests(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     codec.prepare_frame(bad)
+                with self.assertRaises(ValueError):
+                    codec.validate_frame(bad)
             for i in range(len(frame)):
                 with self.assertRaises(ValueError):
                     codec.prepare_frame(frame[:i])
@@ -84,7 +112,10 @@ class NamedClientTests(unittest.TestCase):
                 except ValueError:
                     with self.assertRaises(ValueError):
                         codec.prepare_frame(edited)
+                    with self.assertRaises(ValueError):
+                        codec.validate_frame(edited)
                 else:
+                    self.assertEqual(codec.validate_frame(edited), len(accepted))
                     self.assertEqual(
                         codec.prepare_frame(edited).select(range(len(accepted))), edited
                     )
@@ -132,6 +163,7 @@ class NamedClientTests(unittest.TestCase):
         frame = encode(schema, numeric)
         for mode in ("portable", "auto"):
             client = NamedCodec(template, names, backend=mode)
+            self.assertEqual(client.validate_frame(frame), len(expected))
             self.assertEqual(client.decode(frame), expected)
             self.assertEqual(client.encode(client.decode(frame)), frame)
             self.assertEqual(
@@ -142,7 +174,11 @@ class NamedClientTests(unittest.TestCase):
             for missing in range(1, min(156, len(frame) - len(template))):
                 bad = bytearray(frame[:-missing])
                 struct.pack_into("<I", bad, 20, len(bad) - len(template))
-                for read in (client.decode, client.prepare_frame):
+                for read in (
+                    client.decode,
+                    client.prepare_frame,
+                    client.validate_frame,
+                ):
                     with self.assertRaises(ValueError):
                         read(bytes(bad))
             for kind, bad_value in [
@@ -158,7 +194,7 @@ class NamedClientTests(unittest.TestCase):
                 record[-1] = 2
                 record.extend(bad_value)
                 struct.pack_into("<I", record, 20, len(bad_value) + 1)
-                for read in (page.decode, page.prepare_frame):
+                for read in (page.decode, page.prepare_frame, page.validate_frame):
                     with self.assertRaises(ValueError):
                         read(bytes(record))
 

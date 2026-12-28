@@ -59,6 +59,8 @@ try {
       a.length === b.length && a.every((v, i) => v === b[i]);
     const view = batch.pages([7, 3, 7]);
     const picked = [source.rows[7], source.rows[3], source.rows[7]];
+    if (codec.validateFrame(codec.encode(source.rows)) !== source.rows.length)
+      throw Error("row count");
     const forwarded = codec.prepareFrame(codec.encode(source.rows));
     if (!bytesEqual(forwarded.select([7, 3, 7]), codec.encode(picked)))
       throw Error("relayed page");
@@ -82,7 +84,8 @@ try {
       ["label"],
     );
     const utf = text.encode([{ label: "A" }, { label: "💡零" }]);
-    if (text.prepareFrame(utf).length !== 2) throw Error("unicode relay");
+    if (text.validateFrame(utf) !== 2 || text.prepareFrame(utf).length !== 2)
+      throw Error("unicode relay");
     utf[utf.length - 1] = 255;
     let rejected = false;
     try {
@@ -92,6 +95,14 @@ try {
       rejected = true;
     }
     if (!rejected) throw Error("invalid text accepted");
+    rejected = false;
+    try {
+      text.validateFrame(utf);
+    } catch (err) {
+      if (!(err instanceof TypeError || err instanceof RangeError)) throw err;
+      rejected = true;
+    }
+    if (!rejected) throw Error("invalid text accepted during validation");
     const patch = codec.prepare([source.rows[3]]);
     const delta = patch.changes(source.checkpoint, 18n, [7], [0]);
     if (
