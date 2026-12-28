@@ -53,6 +53,25 @@ impl<const L: u8> Cells<'_, '_, L> {
     }
 }
 
+// Take one bounded slice per row and keep the visitor at the same
+// failure boundary. The template accepts at most 1,024 fields.
+fn scalar_rows<'a, const N: usize, E: From<Error>>(
+    data: &mut &[u8],
+    count: usize,
+    values: &mut [Value<'a>],
+    decode: impl Fn([u8; N]) -> Result<Value<'static>>,
+    mut visit: impl FnMut(&[Value<'a>]) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    for _ in 0..count {
+        let row = take(data, values.len() * N)?;
+        for (bytes, slot) in row.chunks_exact(N).zip(values.iter_mut()) {
+            *slot = decode(bytes.try_into().unwrap())?;
+        }
+        visit(values)?;
+    }
+    Ok(())
+}
+
 impl Template {
     /// Check and retain an owned copy under the portable schema limits.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
@@ -292,11 +311,18 @@ impl Template {
             heap.resize(width, Value::Missing);
             heap.as_mut_slice()
         };
-        for _ in 0..count {
-            for (slot, &field) in values.iter_mut().zip(&self.fields) {
-                *slot = crate::wire::get::<L>(&mut data, field, limits)?;
+        match self.scan.uniform_checked_kind() {
+            Some(Kind::F32) => scalar_rows(&mut data, count, values, crate::wire::single, visit)?,
+            Some(Kind::F64) => scalar_rows(&mut data, count, values, crate::wire::double, visit)?,
+            Some(Kind::Bool) => scalar_rows(&mut data, count, values, crate::wire::flag, visit)?,
+            _ => {
+                for _ in 0..count {
+                    for (slot, &field) in values.iter_mut().zip(&self.fields) {
+                        *slot = crate::wire::get::<L>(&mut data, field, limits)?;
+                    }
+                    visit(values)?;
+                }
             }
-            visit(values)?;
         }
         if !data.is_empty() {
             return Err(Error::Invalid("trailing bytes").into());

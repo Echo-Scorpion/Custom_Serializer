@@ -79,6 +79,30 @@ impl Scan {
         Self(steps)
     }
 
+    fn single_run(&self) -> Option<(Scalar, usize)> {
+        match self.0.as_slice() {
+            [Step {
+                rule: Rule::Scalar(rule),
+                mode: Mode::Required,
+                size,
+                prefix: 0,
+            }] => Some((*rule, *size as usize)),
+            _ => None,
+        }
+    }
+
+    /// A complete row of a single checked kind has the same encoding in
+    /// General and Compact. Integer steps can mix kinds and widths, and
+    /// even one integer folded into a prefix rules this out.
+    pub(super) fn uniform_checked_kind(&self) -> Option<Kind> {
+        match self.single_run()?.0 {
+            Scalar::Flag => Some(Kind::Bool),
+            Scalar::Single => Some(Kind::F32),
+            Scalar::Double => Some(Kind::F64),
+            Scalar::Integer => None,
+        }
+    }
+
     pub(super) fn validate(
         &self,
         mut data: &[u8],
@@ -93,14 +117,7 @@ impl Scan {
         let size = data.len();
         // A single required scalar run spans all rows. The header check
         // already bounded this multiplication by the payload size.
-        if let [Step {
-            rule: Rule::Scalar(rule),
-            mode: Mode::Required,
-            size: width,
-            prefix: 0,
-        }] = self.0.as_slice()
-        {
-            let width = *width as usize;
+        if let Some((rule, width)) = self.single_run() {
             rule.run(&mut data, count * width)?;
             if let Some(offsets) = ends {
                 offsets.extend((1..=count).map(|i| (i * width) as u32));

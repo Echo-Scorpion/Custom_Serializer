@@ -490,3 +490,106 @@ fn callback_rows_charge_the_exact_storage_limit_across_inline_and_wide_widths() 
             .unwrap();
     }
 }
+
+#[test]
+fn repeated_noninteger_scalars_preserve_bits_and_stop_at_the_first_failure() {
+    use custom_serializer::Value;
+
+    for width in [1, 2, 16, 17, 1024] {
+        for kind in [Kind::F32, Kind::F64, Kind::Bool] {
+            let fields = vec![(kind, Mode::Required); width];
+            let template = Template::from_bytes(&frame(&fields, 0, &[])).unwrap();
+            let (value, invalid, error) = match kind {
+                Kind::F32 => (
+                    (-0.0_f32).to_le_bytes().to_vec(),
+                    f32::INFINITY.to_le_bytes().to_vec(),
+                    "non-finite number",
+                ),
+                Kind::F64 => (
+                    (-0.0_f64).to_le_bytes().to_vec(),
+                    f64::NAN.to_le_bytes().to_vec(),
+                    "non-finite number",
+                ),
+                _ => (vec![1], vec![2], "boolean"),
+            };
+            let len = value.len();
+            let mut body = value.repeat(width * 3);
+            for cell in 0..width {
+                body[cell * len..(cell + 1) * len].fill(0);
+            }
+            let mut bad = body.clone();
+            bad[(width * 3 - 1) * len..].copy_from_slice(&invalid);
+            let mut extra = body.clone();
+            extra.push(0);
+
+            let limits = Limits {
+                max_row_storage: width * std::mem::size_of::<Value>(),
+                ..Limits::portable()
+            };
+            let mut layouts = vec![1_u8];
+            if cfg!(feature = "compact") {
+                layouts.push(4)
+            }
+            for layout in layouts {
+                for (n, bytes, early, visits, expected) in [
+                    (3, &body[..], false, 3, Ok(())),
+                    (3, &bad, false, 2, Err(Error::Invalid(error))),
+                    (3, &bad, true, 1, Err(Error::Invalid("stop"))),
+                    (3, &extra, false, 3, Err(Error::Invalid("trailing bytes"))),
+                    (3, &body[..body.len() - 1], false, 0, Err(Error::Truncated)),
+                    (0, &[], false, 0, Ok(())),
+                    (0, &value, false, 0, Err(Error::Invalid("trailing bytes"))),
+                ] {
+                    let mut unaligned = vec![0; 3];
+                    unaligned.extend(frame(&fields, n, bytes));
+                    unaligned[7] = layout;
+                    let data = &unaligned[3..];
+                    let mut seen = 0;
+                    let visit = |row: &[Value<'_>]| {
+                        assert_eq!(row.len(), width);
+                        for cell in row {
+                            match (kind, cell) {
+                                (Kind::Bool, Value::Bool(v)) => assert_eq!(*v, seen != 0),
+                                (Kind::F32, Value::F32(v)) => {
+                                    assert_eq!(v.to_bits(), if seen == 0 { 0 } else { 1 << 31 })
+                                }
+                                (Kind::F64, Value::F64(v)) => {
+                                    assert_eq!(v.to_bits(), if seen == 0 { 0 } else { 1 << 63 })
+                                }
+                                _ => panic!("unexpected cell"),
+                            }
+                        }
+                        seen += 1;
+                        if early {
+                            Err(Error::Invalid("stop"))
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let (result, checked) = if layout == 1 {
+                        (
+                            template.try_decode(data, limits, visit),
+                            template.validate_frame(data, limits),
+                        )
+                    } else {
+                        #[cfg(feature = "compact")]
+                        {
+                            let codec = template.compact();
+                            (
+                                codec.try_decode(data, limits, visit),
+                                codec.validate_frame(data, limits),
+                            )
+                        }
+                        #[cfg(not(feature = "compact"))]
+                        unreachable!()
+                    };
+                    assert_eq!(result, expected);
+                    assert_eq!(seen, visits);
+                    if !early {
+                        assert_eq!(checked.map(|_| ()), expected)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -382,31 +382,44 @@ fn get_plain<'a, const L: u8>(data: &mut &'a [u8], f: Field, limits: Limits) -> 
         Kind::I16 => Value::I16(i16::from_le_bytes(take(data, 2)?.try_into().unwrap())),
         Kind::I32 => Value::I32(i32::from_le_bytes(take(data, 4)?.try_into().unwrap())),
         Kind::I64 => Value::I64(i64::from_le_bytes(take(data, 8)?.try_into().unwrap())),
-        Kind::F32 => {
-            let value = f32::from_le_bytes(take(data, 4)?.try_into().unwrap());
-            if !value.is_finite() {
-                return Err(Error::Invalid("non-finite number"));
-            }
-            Value::F32(value)
-        }
-        Kind::F64 => {
-            let value = f64::from_le_bytes(take(data, 8)?.try_into().unwrap());
-            if !value.is_finite() {
-                return Err(Error::Invalid("non-finite number"));
-            }
-            Value::F64(value)
-        }
-        Kind::Bool => Value::Bool(match take(data, 1)?[0] {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::Invalid("boolean")),
-        }),
+        Kind::F32 => single(take(data, 4)?.try_into().unwrap())?,
+        Kind::F64 => double(take(data, 8)?.try_into().unwrap())?,
+        Kind::Bool => flag([take(data, 1)?[0]])?,
         Kind::Bytes => Value::Bytes(variable(data, f.max_len, limits)?),
         Kind::Text => Value::Text(
             core::str::from_utf8(variable(data, f.max_len, limits)?)
                 .map_err(|_| Error::Invalid("UTF-8"))?,
         ),
     })
+}
+
+// The runtime decoder can bind one of these functions for an entire
+// homogeneous row. Keep value domains identical to the field-at-a-time path.
+#[inline]
+pub(crate) fn single(bytes: [u8; 4]) -> Result<Value<'static>> {
+    let x = f32::from_le_bytes(bytes);
+    if !x.is_finite() {
+        return Err(Error::Invalid("non-finite number"));
+    }
+    Ok(Value::F32(x))
+}
+
+#[inline]
+pub(crate) fn double(bytes: [u8; 8]) -> Result<Value<'static>> {
+    let x = f64::from_le_bytes(bytes);
+    if !x.is_finite() {
+        return Err(Error::Invalid("non-finite number"));
+    }
+    Ok(Value::F64(x))
+}
+
+#[inline]
+pub(crate) fn flag([b]: [u8; 1]) -> Result<Value<'static>> {
+    match b {
+        0 => Ok(Value::Bool(false)),
+        1 => Ok(Value::Bool(true)),
+        _ => Err(Error::Invalid("boolean")),
+    }
 }
 
 pub(crate) fn parse<const L: u8>(

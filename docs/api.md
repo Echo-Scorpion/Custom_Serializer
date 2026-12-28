@@ -334,6 +334,8 @@ assert_eq!(response, General::encode(&[Product { id: 20 }])?);
 
 `RowIndex::view` and `PreparedBatch::view` supply the same `FrameRows` interface. A view borrows the complete source. Forward only the authorized selection. If the frame must outlive a temporary buffer, use `prepare_frame` to retain a checked copy. When the caller already owns a vector it can give up, `prepare_owned_frame` keeps that allocation. Charge its entire capacity against the retention budget. Decoding limits apply to the length of the supplied frame.
 
+For a runtime schema containing only required booleans, only required F32s or only required F64s, `try_decode` checks one bounded slice per row. Both General and Compact still reject invalid booleans and nonfinite values. The visitor sees the same row order and can return an error before later rows are read. A trailing-byte error can still follow successful visits.
+
 With both `compact` and `bindings`, use `template.compact()` to borrow the same trusted schema for Compact. The original template stays General. The Compact reader checks canonical integers, lengths, presence, UTF-8 and the exact payload boundary. Use `validate_frame` for a count, `index_frame_into` for a borrowed view or `try_decode` for field visits. Publish results only after the final visit succeeds.
 
 Use `try_encode_into` for a single message or `try_prepare` for repeated selections. The latter is equivalent to `Template::try_prepare_compact`. With `delta` enabled, `try_encode_snapshot_into` also writes the checkpoint header in one pass. Supply one value for every field in ID order and use `Value::Missing` for an omitted optional field. Reordered pages and snapshots keep the Compact layout. Use General records for delta payloads.

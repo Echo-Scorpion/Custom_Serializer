@@ -122,6 +122,9 @@ impl CompactTemplate<'_> {
         limits: Limits,
         mut ends: Option<&mut Vec<u32>>,
     ) -> Result<()> {
+        if self.0.scan.uniform_checked_kind().is_some() {
+            return self.0.scan.validate(data, count, limits, ends);
+        }
         if let Some(offsets) = &mut ends {
             limits.storage::<u32>(count)?;
             offsets.try_reserve_exact(count)?;
