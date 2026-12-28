@@ -122,9 +122,12 @@ impl Layout {
         out: &mut Vec<u8>,
         limits: Limits,
     ) -> Result<()> {
-        // This also clears stale data when the selected codec is disabled.
-        out.clear();
-        dispatch!(self, encode_into_with_limits, R, rows, out, limits)
+        // A disabled codec returns before the writer gets a chance to clear.
+        let result = dispatch!(self, encode_into_with_limits, R, rows, out, limits);
+        if result.is_err() {
+            out.clear();
+        }
+        result
     }
 }
 

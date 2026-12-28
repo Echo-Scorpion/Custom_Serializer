@@ -15,6 +15,7 @@ pub use delta::{Checkpoint, Delta, PendingRefresh, PreparedSnapshot, Refresh, Sn
 #[cfg(all(feature = "bindings", feature = "delta"))]
 pub use delta::{FrameSnapshot, PendingFrame};
 mod layout;
+mod output;
 pub use layout::{
     decode, decode_compatible, decode_compatible_with_limits, decode_into, decode_into_with_limits,
     decode_one, decode_one_with_limits, decode_with_limits, rows, rows_with_limits, Goal, Layout,
@@ -69,12 +70,7 @@ macro_rules! codec {
             pub fn encode_into_with_limits<'a, R: Record<'a>>(
                 rows: &[R], out: &mut Vec<u8>, limits: Limits,
             ) -> Result<()> {
-                out.clear();
-                let result = wire::encode::<R, { Layout::$name as u8 }, 0>(rows, out, limits, &[]);
-                if result.is_err() {
-                    out.clear();
-                }
-                result
+                output::replace(out, |out| wire::encode::<R, { Layout::$name as u8 }, 0>(rows, out, limits, &[]))
             }
 
             #[cfg(feature = "delta")]
@@ -221,12 +217,9 @@ macro_rules! projected_rows {
                 out: &mut Vec<u8>,
                 limits: Limits,
             ) -> core::result::Result<(), E> {
-                out.clear();
-                let result = wire::encode_iter::<R, E, { Layout::$name as u8 }>(rows, out, limits);
-                if result.is_err() {
-                    out.clear();
-                }
-                result
+                output::replace(out, |out| {
+                    wire::encode_iter::<R, E, { Layout::$name as u8 }>(rows, out, limits)
+                })
             }
         }
     };

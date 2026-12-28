@@ -23,10 +23,7 @@ pub(crate) fn len32(len: usize) -> Result<[u8; 4]> {
         .to_le_bytes())
 }
 
-pub(crate) fn header<'a, R: Record<'a>, const L: u8>(
-    count: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+pub(crate) fn header<'a, R: Record<'a>, const L: u8>(count: usize, out: &mut [u8]) -> Result<()> {
     let schema = R::SCHEMA;
     let mut prefix = [0u8; HEADER];
     prefix[..4].copy_from_slice(b"CSF1");
@@ -39,12 +36,13 @@ pub(crate) fn header<'a, R: Record<'a>, const L: u8>(
     prefix[8..12].copy_from_slice(&schema.id.to_le_bytes());
     prefix[12..16].copy_from_slice(&schema.version.to_le_bytes());
     prefix[16..20].copy_from_slice(&len32(count)?);
-    out.extend_from_slice(&prefix);
+    let (head, descriptors) = out.split_at_mut(HEADER);
+    head.copy_from_slice(&prefix);
     if R::FIELD_BYTES.len() == schema.fields.len() {
-        out.extend_from_slice(R::FIELD_BYTES.as_flattened());
+        descriptors.copy_from_slice(R::FIELD_BYTES.as_flattened());
     } else {
-        for field in schema.fields {
-            out.extend_from_slice(&field.descriptor())
+        for (slot, field) in descriptors.chunks_exact_mut(12).zip(schema.fields) {
+            slot.copy_from_slice(&field.descriptor());
         }
     }
     Ok(())
@@ -177,10 +175,9 @@ fn begin<'a, 'out, R: Record<'a>, const L: u8, const N: usize>(
     } else {
         estimate(start, count, fields.len().saturating_mul(8), limits)
     };
-    out.try_reserve(capacity)?;
-    out.extend_from_slice(prefix);
-    header::<R, L>(count, out)?;
-    out.resize(capacity, 0);
+    crate::output::initialize::<L>(out, capacity, limits)?;
+    out[..N].copy_from_slice(prefix);
+    header::<R, L>(count, &mut out[N..start])?;
     Ok(RowWriter {
         out,
         limits,

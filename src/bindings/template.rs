@@ -239,7 +239,14 @@ impl Template {
         limits: Limits,
         visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.packet(count, out, limits, |_| Ok(()), visit, |_, _, _, ()| Ok(()))
+        self.packet(
+            count,
+            out,
+            limits,
+            || Ok(([], 0)),
+            visit,
+            |_, _, _, ()| Ok(()),
+        )
     }
 
     /// Validate and capture a General batch in one visit per input record.
@@ -259,7 +266,7 @@ impl Template {
             count,
             &mut out,
             limits,
-            |_| Ok(()),
+            || Ok(([], 0)),
             visit,
             |_, _, end, ()| {
                 ends.push(u32::try_from(end).map_err(|_| Error::Capacity)?);
@@ -288,12 +295,7 @@ impl Template {
             page.count,
             out,
             limits,
-            |out| {
-                limits.frame(20)?;
-                out.try_reserve(20)?;
-                out.extend_from_slice(&page.snapshot_header());
-                Ok(())
-            },
+            || Ok((page.snapshot_header(), 20)),
             visit,
             |_, _, _, ()| Ok(()),
         )
@@ -318,7 +320,7 @@ impl Template {
             changed,
             out,
             limits,
-            |out| {
+            || {
                 limits.check(base.count, self.fields.len())?;
                 let header = base.delta_header(revision, changed)?;
                 let size = changed
@@ -326,10 +328,7 @@ impl Template {
                     .and_then(|n| n.checked_add(PREFIX))
                     .ok_or(Error::Capacity)?;
                 limits.frame(size)?;
-                out.try_reserve(size)?;
-                out.extend_from_slice(&header);
-                out.resize(size, 0);
-                Ok(())
+                Ok((header, size))
             },
             visit,
             |out, i, _, position| {
@@ -346,30 +345,28 @@ impl Template {
 
     // Reserve the envelope first. A delta index is filled as soon as its
     // corresponding row has been written and checked in full.
-    fn packet<E: From<Error>, T>(
+    fn packet<E: From<Error>, T, const N: usize>(
         &self,
         count: usize,
         out: &mut Vec<u8>,
         limits: Limits,
-        start: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+        start: impl FnOnce() -> Result<([u8; N], usize)>,
         mut visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<T, E>,
         mut commit: impl FnMut(&mut [u8], usize, usize, T) -> Result<()>,
     ) -> std::result::Result<(), E> {
-        out.clear();
-        let result = (|| {
+        crate::output::replace(out, |out| {
             limits.check(count, self.fields.len())?;
-            start(out)?;
-            let offset = out.len();
+            let (prefix, offset) = start()?;
             let payload = offset
                 .checked_add(self.bytes.len())
                 .ok_or(Error::Capacity)?;
             limits.frame(payload)?;
             let n = len32(count)?;
             let capacity = self.size.initial(payload, count, limits);
-            out.try_reserve(capacity - offset).map_err(Error::from)?;
-            out.extend_from_slice(&self.bytes);
+            crate::output::initialize::<GENERAL>(out, capacity, limits)?;
+            out[..N].copy_from_slice(&prefix);
+            out[offset..payload].copy_from_slice(&self.bytes);
             out[offset + 16..offset + 20].copy_from_slice(&n);
-            out.resize(capacity, 0);
             let mut writer = RowWriter::<GENERAL> {
                 out,
                 cursor: payload,
@@ -395,10 +392,6 @@ impl Template {
             let size = len32(writer.cursor - payload)?;
             out[offset + 20..offset + 24].copy_from_slice(&size);
             Ok(())
-        })();
-        if result.is_err() {
-            out.clear();
-        }
-        result
+        })
     }
 }

@@ -160,12 +160,7 @@ impl<R> Snapshot<R> {
         R: Record<'a>,
     {
         let prefix = self.checkpoint().snapshot_header();
-        out.clear();
-        let result = layout.snapshot(&self.rows, out, limits, &prefix);
-        if result.is_err() {
-            out.clear();
-        }
-        result
+        crate::output::replace(out, |out| layout.snapshot(&self.rows, out, limits, &prefix))
     }
 
     /// Open an initial complete snapshot for an independently authorized stream.

@@ -397,31 +397,28 @@ impl Delta {
         out: &mut Vec<u8>,
         limits: Limits,
     ) -> Result<()> {
-        out.clear();
-        if revision <= base.revision {
-            return Err(Error::SnapshotMismatch);
-        }
-        R::VALIDATION?;
-        limits.check(base.count, R::SCHEMA.fields.len())?;
-        check_indices(changes.iter().map(|pair| pair.0), base.count)?;
-        let result = Self::write(
-            base,
-            revision,
-            changes.iter().map(|(i, row)| (*i, row)),
-            out,
-            limits,
-        );
-        if result.is_err() {
-            out.clear();
-        }
-        result
+        crate::output::replace(out, |out| {
+            if revision <= base.revision {
+                return Err(Error::SnapshotMismatch);
+            }
+            R::VALIDATION?;
+            limits.check(base.count, R::SCHEMA.fields.len())?;
+            check_indices(changes.iter().map(|pair| pair.0), base.count)?;
+            Self::write(
+                base,
+                revision,
+                changes.iter().map(|(i, row)| (*i, row)),
+                out,
+                limits,
+            )
+        })
     }
 
     // Both callers verify the checkpoint, schema and positions before writing.
     fn write<'a, 'row, R: Record<'a> + 'row>(
         base: Checkpoint,
         revision: u64,
-        changes: impl ExactSizeIterator<Item = (usize, &'row R)> + Clone,
+        changes: impl ExactSizeIterator<Item = (usize, &'row R)>,
         out: &mut Vec<u8>,
         limits: Limits,
     ) -> Result<()> {
@@ -438,19 +435,18 @@ impl Delta {
         let size = const { RowSize::general(R::SCHEMA.fields) };
         let count = changes.len();
         let capacity = size.initial(start, count, limits);
-        out.try_reserve(capacity)?;
-        out.extend_from_slice(&base.delta_header(revision, changes.len())?);
-        for (index, _) in changes.clone() {
-            out.extend_from_slice(&len32(index)?)
-        }
-        header::<R, GENERAL>(changes.len(), out)?;
-        out.resize(capacity, 0);
+        let prefix = base.delta_header(revision, count)?;
+        crate::output::initialize::<GENERAL>(out, capacity, limits)?;
+        out[..PREFIX].copy_from_slice(&prefix);
+        header::<R, GENERAL>(count, &mut out[inner..start])?;
         let mut writer = crate::RowWriter::<GENERAL> {
             out,
             limits,
             cursor: start,
         };
-        for (i, (_, row)) in changes.enumerate() {
+        for (i, (index, row)) in changes.enumerate() {
+            let at = PREFIX + i * 4;
+            writer.out[at..at + 4].copy_from_slice(&len32(index)?);
             size.sample(&mut writer, start, i, count)?;
             row.visit(&mut writer)?;
         }
