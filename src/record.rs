@@ -420,12 +420,9 @@ impl Field {
         ]
     }
 
+    #[inline]
     pub(crate) fn check_value(self, n: usize, limits: crate::Limits) -> Result<()> {
-        limits.value(n)?;
-        if self.max_len > 0 && n > self.max_len as usize {
-            return Err(Error::Limit("declared field width"));
-        }
-        Ok(())
+        limits.field_value(n, self.max_len)
     }
 
     pub(crate) const fn slot(self) -> Result<usize> {

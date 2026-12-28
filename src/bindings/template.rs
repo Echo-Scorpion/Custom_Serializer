@@ -209,11 +209,11 @@ impl Template {
             values
                 .try_reserve_exact(self.fields.len())
                 .map_err(Error::from)?;
+            values.resize(self.fields.len(), Value::Missing);
         }
         for _ in 0..count {
-            values.clear();
-            for &field in &self.fields {
-                values.push(crate::wire::get::<GENERAL>(&mut data, field, limits)?);
+            for (slot, &field) in values.iter_mut().zip(&self.fields) {
+                *slot = crate::wire::get::<GENERAL>(&mut data, field, limits)?;
             }
             visit(&values)?;
         }

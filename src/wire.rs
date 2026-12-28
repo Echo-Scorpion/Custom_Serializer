@@ -235,14 +235,28 @@ pub(crate) fn get<'a, const L: u8>(
     }
     get_plain::<L>(data, f, limits)
 }
+#[inline]
+pub(crate) fn absent(data: &mut &[u8], mode: Mode) -> Result<Option<Value<'static>>> {
+    match take(data, 1)?[0] {
+        0 if mode == Mode::Optional => Ok(Some(Value::Missing)),
+        1 => Ok(Some(Value::Null)),
+        2 => Ok(None),
+        _ => Err(Error::Invalid("presence")),
+    }
+}
+
+#[inline]
+pub(crate) fn variable<'a>(data: &mut &'a [u8], max_len: u32, limits: Limits) -> Result<&'a [u8]> {
+    let n = word(data)? as usize;
+    limits.field_value(n, max_len)?;
+    take(data, n)
+}
+
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn get_plain<'a, const L: u8>(data: &mut &'a [u8], f: Field, limits: Limits) -> Result<Value<'a>> {
     if f.mode != Mode::Required {
-        match take(data, 1)?[0] {
-            0 if f.mode == Mode::Optional => return Ok(Value::Missing),
-            1 => return Ok(Value::Null),
-            2 => {}
-            _ => return Err(Error::Invalid("presence")),
+        if let Some(value) = absent(data, f.mode)? {
+            return Ok(value);
         }
     }
     #[cfg(feature = "compact")]
@@ -279,16 +293,11 @@ fn get_plain<'a, const L: u8>(data: &mut &'a [u8], f: Field, limits: Limits) -> 
             1 => true,
             _ => return Err(Error::Invalid("boolean")),
         }),
-        Kind::Bytes => {
-            let n = word(data)? as usize;
-            f.check_value(n, limits)?;
-            Value::Bytes(take(data, n)?)
-        }
-        Kind::Text => {
-            let n = word(data)? as usize;
-            f.check_value(n, limits)?;
-            Value::Text(core::str::from_utf8(take(data, n)?).map_err(|_| Error::Invalid("UTF-8"))?)
-        }
+        Kind::Bytes => Value::Bytes(variable(data, f.max_len, limits)?),
+        Kind::Text => Value::Text(
+            core::str::from_utf8(variable(data, f.max_len, limits)?)
+                .map_err(|_| Error::Invalid("UTF-8"))?,
+        ),
     })
 }
 

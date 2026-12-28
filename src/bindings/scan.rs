@@ -1,19 +1,28 @@
-//! Validate General frames without building a Value for every scalar.
-use crate::layout::GENERAL;
-use crate::wire::{get, take};
+//! Check General data without constructing cells. A required run has
+//! one validation rule and can be checked as a contiguous block.
+use crate::wire::{absent, take, variable};
 use crate::{Error, Field, Kind, Limits, Mode, Result};
 
 #[derive(Debug)]
 pub(super) struct Scan(Vec<Step>);
 
-#[derive(Debug)]
-enum Step {
-    Run(Check, usize),
-    Cell(Field),
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    rule: Rule,
+    mode: Mode,
+    // Byte count for a scalar run, declared byte limit for text/bytes.
+    size: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Check {
+enum Rule {
+    Scalar(Scalar),
+    Text,
+    Bytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scalar {
     Integer,
     Flag,
     Single,
@@ -22,26 +31,37 @@ enum Check {
 
 impl Scan {
     pub(super) fn compile(fields: &[Field]) -> Self {
-        let mut steps = Vec::new();
+        let mut steps = Vec::<Step>::with_capacity(fields.len());
         for &field in fields {
-            let Some(width) = field.kind.width().filter(|_| field.mode == Mode::Required) else {
-                steps.push(Step::Cell(field));
-                continue;
+            let rule = match field.kind {
+                Kind::Bool => Rule::Scalar(Scalar::Flag),
+                Kind::F32 => Rule::Scalar(Scalar::Single),
+                Kind::F64 => Rule::Scalar(Scalar::Double),
+                Kind::Text => Rule::Text,
+                Kind::Bytes => Rule::Bytes,
+                _ => Rule::Scalar(Scalar::Integer),
             };
-            let check = match field.kind {
-                Kind::Bool => Check::Flag,
-                Kind::F32 => Check::Single,
-                Kind::F64 => Check::Double,
-                _ => Check::Integer,
-            };
-            // The portable template caps fields at 1024 and scalars at 8 bytes.
-            if let Some(Step::Run(last, bytes)) = steps.last_mut() {
-                if *last == check {
-                    *bytes += width;
-                    continue;
+            let size = match field.kind.width() {
+                Some(width) => {
+                    // The template caps fields at 1024 and scalars at 8 bytes.
+                    if let Some(last) = steps.last_mut() {
+                        if field.mode == Mode::Required
+                            && last.mode == Mode::Required
+                            && last.rule == rule
+                        {
+                            last.size += width as u32;
+                            continue;
+                        }
+                    }
+                    width as u32
                 }
-            }
-            steps.push(Step::Run(check, width));
+                None => field.max_len,
+            };
+            steps.push(Step {
+                rule,
+                mode: field.mode,
+                size,
+            });
         }
         Self(steps)
     }
@@ -58,21 +78,36 @@ impl Scan {
             offsets.try_reserve_exact(count)?;
         }
         let size = data.len();
-        // The caller checked the count, the minimum row width and the
-        // u32 payload length. A single required run spans all rows.
-        if let [Step::Run(check, width)] = self.0.as_slice() {
-            check.run(&mut data, count * width)?;
+        // A single required scalar run spans all rows. The header check
+        // already bounded this multiplication by the payload size.
+        if let [Step {
+            rule: Rule::Scalar(rule),
+            mode: Mode::Required,
+            size: width,
+        }] = self.0.as_slice()
+        {
+            let width = *width as usize;
+            rule.run(&mut data, count * width)?;
             if let Some(offsets) = ends {
                 offsets.extend((1..=count).map(|i| (i * width) as u32));
             }
         } else {
             for _ in 0..count {
-                for step in &self.0 {
-                    match step {
-                        Step::Run(check, bytes) => check.run(&mut data, *bytes)?,
-                        Step::Cell(field) => {
-                            get::<GENERAL>(&mut data, *field, limits)?;
+                for &step in &self.0 {
+                    if step.mode != Mode::Required && absent(&mut data, step.mode)?.is_some() {
+                        continue;
+                    }
+                    match step.rule {
+                        Rule::Text | Rule::Bytes => {
+                            let bytes = variable(&mut data, step.size, limits)?;
+                            if step.rule == Rule::Text
+                                && !bytes.is_ascii()
+                                && core::str::from_utf8(bytes).is_err()
+                            {
+                                return Err(Error::Invalid("UTF-8"));
+                            }
                         }
+                        Rule::Scalar(rule) => rule.run(&mut data, step.size as usize)?,
                     }
                 }
                 if let Some(offsets) = &mut ends {
@@ -87,28 +122,28 @@ impl Scan {
     }
 }
 
-impl Check {
+impl Scalar {
     #[inline]
     fn run(self, data: &mut &[u8], width: usize) -> Result<()> {
-        // If a preceding variable field left a short run, validate its
-        // complete cells first. Keep the cell reader's first error.
+        // When a variable field consumed too much space, complete scalar
+        // cells still take precedence over the subsequent truncation.
         let block = data.get(..width).unwrap_or(data);
-        let valid = match self {
-            Self::Integer => true,
+        let bad = match self {
+            Self::Integer => false,
             Self::Flag => {
-                if block.iter().any(|n| *n > 1) {
+                if block.iter().fold(0, |seen, &byte| seen | byte) > 1 {
                     return Err(Error::Invalid("boolean"));
                 }
-                true
+                false
             }
-            Self::Single => block
-                .chunks_exact(4)
-                .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
-            Self::Double => block
-                .chunks_exact(8)
-                .all(|b| f64::from_le_bytes(b.try_into().unwrap()).is_finite()),
+            Self::Single => block.chunks_exact(4).fold(false, |bad, b| {
+                bad | !f32::from_le_bytes(b.try_into().unwrap()).is_finite()
+            }),
+            Self::Double => block.chunks_exact(8).fold(false, |bad, b| {
+                bad | !f64::from_le_bytes(b.try_into().unwrap()).is_finite()
+            }),
         };
-        if !valid {
+        if bad {
             return Err(Error::Invalid("non-finite number"));
         }
         take(data, width)?;

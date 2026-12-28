@@ -48,6 +48,14 @@ impl Limits {
         }
         Ok(())
     }
+    #[inline]
+    pub(crate) fn field_value(self, n: usize, max_len: u32) -> Result<()> {
+        self.value(n)?;
+        if max_len > 0 && n > max_len as usize {
+            return Err(Error::Limit("declared field width"));
+        }
+        Ok(())
+    }
     pub(crate) fn check(self, rows: usize, fields: usize) -> Result<()> {
         if rows > self.max_rows {
             return Err(Error::Limit("row count"));

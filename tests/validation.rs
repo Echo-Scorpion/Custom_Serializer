@@ -232,3 +232,127 @@ fn a_partial_scalar_run_reports_invalid_complete_cells_before_truncation() {
     );
     compare(&template, &short, limits);
 }
+
+// Exercise fields in different positions, including adjacent tags and runs
+// whose last few bytes do not fill a machine word. Generate valid bodies
+// independently, then corrupt a byte, remove a suffix or vary the value limit.
+#[test]
+fn scans_match_the_cell_reader_across_field_orders_and_presence_tags() {
+    use Kind::*;
+    use Mode::*;
+    let kinds = [
+        U8, I8, U16, I16, U32, I32, U64, I64, Bool, F32, F64, Bytes, Text,
+    ];
+    let mut seed = 0x2154_8acd_u32;
+    let mut choose = |max: usize| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((seed >> 8) as usize) % max
+    };
+    let limits = Limits::portable();
+    for case in 0..72 {
+        let mut schema = Vec::new();
+        for i in 0..=choose(19) {
+            let kind = kinds[(case + i + choose(kinds.len())) % kinds.len()];
+            let mode = [Required, Required, Nullable, Optional][choose(4)];
+            schema.extend(std::iter::repeat_n((kind, mode), 1 + choose(4)));
+        }
+        let empty = frame(&schema, 0, &[]);
+        let template = Template::from_bytes(&empty).unwrap();
+        let mut ends = Vec::new();
+        let mut body = Vec::new();
+        for row in 0..5 {
+            for &(kind, mode) in &schema {
+                if mode != Required {
+                    let tag = if mode == Optional {
+                        choose(3)
+                    } else {
+                        1 + choose(2)
+                    };
+                    body.push(tag as u8);
+                    if tag < 2 {
+                        continue;
+                    }
+                }
+                match kind {
+                    Bool => body.push(choose(2) as u8),
+                    Text | Bytes => {
+                        let values: &[&[u8]] = &[
+                            b"",
+                            b"X",
+                            b"12345678",
+                            "锁⛵\0é".as_bytes(),
+                            b"123456789012",
+                        ];
+                        let value = values[choose(values.len())];
+                        body.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                        body.extend_from_slice(value);
+                    }
+                    F32 => body.extend_from_slice(&(-0.0_f32).to_le_bytes()),
+                    F64 => body.extend_from_slice(&f64::MIN.to_le_bytes()),
+                    _ => body.extend(std::iter::repeat_n(0xff, kind.width().unwrap())),
+                }
+            }
+            ends.push(body.len() as u32);
+            let packet = frame(&schema, row + 1, &body);
+            let mut offsets = Vec::new();
+            template
+                .index_frame_into(&packet, &mut offsets, &limits)
+                .unwrap();
+            assert_eq!(offsets, ends);
+        }
+        compare(&template, &empty, limits);
+        for _ in 0..32 {
+            let mut sample = body.clone();
+            let n = choose(sample.len());
+            match choose(4) {
+                0 => sample.truncate(n),
+                1 => sample[n] = 0xff,
+                2 => sample[n] ^= 1 << choose(8),
+                _ => sample.push(1),
+            }
+            let packet = frame(&schema, 5, &sample);
+            compare(&template, &packet, limits);
+            compare(
+                &template,
+                &packet,
+                Limits {
+                    max_value_bytes: choose(13),
+                    ..limits
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_checks_cover_partial_words_and_individual_cells() {
+    for len in [
+        1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+    ] {
+        for (kind, width) in [(Kind::Bool, 1), (Kind::F32, 4), (Kind::F64, 8)] {
+            let schema = [(kind, Mode::Required)];
+            let template = Template::from_bytes(&frame(&schema, 0, &[])).unwrap();
+            let mut data = vec![if width == 1 { 1 } else { 0 }; len * width];
+            for i in 0..len {
+                let start = i * width;
+                let invalid: &[u8] = match width {
+                    1 => &[2, 4, 8, 16, 32, 64, 128][i % 7..=i % 7],
+                    4 => &f32::INFINITY.to_le_bytes(),
+                    _ => &f64::NEG_INFINITY.to_le_bytes(),
+                };
+                data[start..start + width].copy_from_slice(invalid);
+                let packet = frame(&schema, len as u32, &data);
+                assert!(template
+                    .validate_frame(&packet, Limits::portable())
+                    .is_err());
+                compare(&template, &packet, Limits::portable());
+                data[start..start + width].fill(if width == 1 { 1 } else { 0 });
+            }
+            compare(
+                &template,
+                &frame(&schema, len as u32, &data),
+                Limits::portable(),
+            );
+        }
+    }
+}
