@@ -44,6 +44,60 @@ impl Checkpoint {
     }
 }
 
+/// A fully decoded update, borrowed for inspection before the first swap.
+/// The stream and row count are fixed for the lifetime of a snapshot.
+pub struct PendingRefresh<'a, R> {
+    before: &'a Snapshot<R>,
+    revision: u64,
+    indices: Option<&'a [u8]>,
+    staged: &'a [R],
+}
+
+impl<R> PendingRefresh<'_, R> {
+    /// Snapshot that remains current if this update is rejected.
+    pub fn before(&self) -> &Snapshot<R> {
+        self.before
+    }
+
+    /// Proposed checkpoint, including the revision supplied by the sender.
+    pub fn target(&self) -> Checkpoint {
+        Checkpoint {
+            revision: self.revision,
+            ..self.before.checkpoint()
+        }
+    }
+
+    /// Whether this replaces all rows or only explicit positions.
+    pub fn kind(&self) -> Refresh {
+        match self.indices {
+            Some(_) => Refresh::Delta(self.staged.len()),
+            None => Refresh::Full,
+        }
+    }
+
+    /// Visit (position, previous row, proposed row) in increasing order.
+    /// A full snapshot includes every position. A delta includes every
+    /// supplied replacement, even when the old and new values compare equal.
+    pub fn changes(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (usize, &R, &R)> + DoubleEndedIterator + '_ {
+        self.staged.iter().enumerate().map(|(slot, new)| {
+            let index = match self.indices {
+                Some(indices) => position_at(indices, slot),
+                None => slot,
+            };
+            (index, &self.before.rows[index], new)
+        })
+    }
+}
+
+// The delta reader bounds the index buffer and slot count before iteration.
+#[inline]
+fn position_at(indices: &[u8], slot: usize) -> usize {
+    let at = slot * 4;
+    u32::from_le_bytes(indices[at..at + 4].try_into().unwrap()) as usize
+}
+
 /// A known base for positional row replacements.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot<R> {
@@ -120,7 +174,7 @@ impl<R> Snapshot<R> {
     where
         R: Record<'a>,
     {
-        let result = self.apply_inner(bytes, spare, limits);
+        let result = self.apply_inner(bytes, spare, limits, |_| Ok(()));
         if result.is_err() {
             spare.clear();
         }
@@ -132,6 +186,7 @@ impl<R> Snapshot<R> {
         mut bytes: &'a [u8],
         spare: &mut Vec<R>,
         limits: Limits,
+        validate: impl FnOnce(PendingRefresh<'_, R>) -> Result<()>,
     ) -> Result<usize>
     where
         R: Record<'a>,
@@ -157,11 +212,7 @@ impl<R> Snapshot<R> {
             return Err(Error::Invalid("delta count"));
         }
         let index = take(&mut bytes, n.checked_mul(4).ok_or(Error::Capacity)?)?;
-        let positions = || {
-            index
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-        };
+        let positions = || (0..n).map(|slot| position_at(index, slot));
         check_indices(positions(), count)?;
         // Bound decoded storage by the declared change count even for malicious headers.
         let inner = Limits {
@@ -172,6 +223,12 @@ impl<R> Snapshot<R> {
         if spare.len() != n {
             return Err(Error::Invalid("delta count"));
         }
+        validate(PendingRefresh {
+            before: self,
+            revision,
+            indices: Some(index),
+            staged: spare,
+        })?;
         // All validation and fallible conversions finish before the first swap.
         for (i, row) in positions().zip(spare) {
             std::mem::swap(&mut self.rows[i], row);

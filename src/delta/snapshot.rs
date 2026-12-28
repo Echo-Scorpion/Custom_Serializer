@@ -1,4 +1,4 @@
-use super::{take, wide, Delta, Snapshot};
+use super::{take, wide, Delta, PendingRefresh, Snapshot};
 use crate::{decode_into_with_limits, decode_with_limits, Error, Layout, Limits, Record, Result};
 
 /// Which kind of update the receiver has committed.
@@ -43,10 +43,34 @@ impl<R> Snapshot<R> {
     where
         R: Record<'a>,
     {
+        self.refresh_checked(bytes, spare, limits, |_| Ok(()))
+    }
+
+    /// Validate a complete update against application rules before committing.
+    ///
+    /// `validate` runs exactly once after decoding, including for a delta
+    /// with no changes. It can compare a trusted target revision, check stable
+    /// keys, update tentative totals or recheck access. Return an error to
+    /// reject the whole update. Ordinary decoding errors skip the callback.
+    ///
+    /// An error clears `spare` and leaves the current snapshot unchanged.
+    /// Success leaves the displaced rows in `spare`. Keep this storage private
+    /// to the stream. Publish any application side effects only after success.
+    pub fn refresh_checked<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        spare: &mut Vec<R>,
+        limits: Limits,
+        validate: impl FnOnce(PendingRefresh<'_, R>) -> Result<()>,
+    ) -> Result<Refresh>
+    where
+        R: Record<'a>,
+    {
         let result = if bytes.starts_with(b"CSD1") {
-            self.apply_inner(bytes, spare, limits).map(Refresh::Delta)
+            self.apply_inner(bytes, spare, limits, validate)
+                .map(Refresh::Delta)
         } else {
-            self.replace(bytes, spare, limits)
+            self.replace(bytes, spare, limits, validate)
         };
         if result.is_err() {
             spare.clear();
@@ -59,6 +83,7 @@ impl<R> Snapshot<R> {
         bytes: &'a [u8],
         spare: &mut Vec<R>,
         limits: Limits,
+        validate: impl FnOnce(PendingRefresh<'_, R>) -> Result<()>,
     ) -> Result<Refresh>
     where
         R: Record<'a>,
@@ -71,6 +96,12 @@ impl<R> Snapshot<R> {
             return Err(Error::SnapshotMismatch);
         }
         decode_into_with_limits(frame, spare, limits)?;
+        validate(PendingRefresh {
+            before: self,
+            revision,
+            indices: None,
+            staged: spare,
+        })?;
         std::mem::swap(&mut self.rows, spare);
         self.revision = revision;
         Ok(Refresh::Full)

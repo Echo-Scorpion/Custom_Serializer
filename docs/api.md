@@ -288,3 +288,48 @@ With the `delta` feature, `Snapshot::encode` adds a stream and revision to a ful
 - For repeated updates use `refresh_reusing(message, &mut spare, limits)`. Keep the staging vector private to the same stream. On success it holds displaced records. On failure it is empty. A receiver that misses an update can request a newer full snapshot. Never retry a rejected packet under a different codec.
 
 Stream IDs and revisions are unsigned 64-bit values. Use a new stream before revision overflow. Revisions are monotonic within a stream and need not be consecutive.
+
+### Check keys and totals before publication
+
+The decoder knows positions. The application knows whether a particular field is a key. Use `refresh_checked` to check an independently approved target and inspect every proposed replacement before the first swap. The callback runs once for a valid update, including an empty delta. Decoding failures skip it. A full snapshot visits every row, while a delta only visits the supplied positions. The iteration borrows the current rows, staged replacements and original index bytes.
+
+```rust
+# #[cfg(feature = "delta")]
+# {
+use custom_serializer::{Delta, Error, Limits, Record, Snapshot};
+
+#[derive(Record)]
+#[record(id = 620, version = 1)]
+struct Stock {
+    #[field(id = 1)]
+    key: u32,
+    #[field(id = 2)]
+    units: i64,
+}
+
+let mut current = Snapshot::new(8, 2, vec![Stock { key: 7, units: 15 }]);
+let message = Delta::encode_changes(
+    current.checkpoint(), 4, &[(0, Stock { key: 7, units: 12 })],
+)?;
+let approved_revision = 4;
+let mut spare = Vec::new();
+let mut proposed_total = 15_i128;
+current.refresh_checked(&message, &mut spare, Limits::portable(), |update| {
+    if update.target().revision != approved_revision {
+        return Err(Error::SnapshotMismatch);
+    }
+    for (_, old, new) in update.changes() {
+        if old.key != new.key {
+            return Err(Error::Invalid("selection key"));
+        }
+        proposed_total += i128::from(new.units) - i128::from(old.units);
+    }
+    Ok(())
+})?;
+// Publish only after acceptance. Discard tentative state on error.
+assert_eq!((current.revision(), proposed_total), (4, 12));
+# }
+# Ok::<(), custom_serializer::Error>(())
+```
+
+A rejected update preserves all current rows and clears the staging vector. External callback effects cannot be rolled back. Keep tentative changes private, recheck access before release and start a new authorized stream if membership or order changes.
