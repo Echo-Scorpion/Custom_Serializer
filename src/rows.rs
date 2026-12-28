@@ -108,3 +108,48 @@ impl<'a, R: Record<'a>> Iterator for Rows<'a, R> {
 }
 
 impl<'a, R: Record<'a>> std::iter::FusedIterator for Rows<'a, R> {}
+
+// Advance before converting. A mapped range runs its callback on every
+// skipped item, including work performed by user-provided adapters.
+pub(crate) fn indexed<T>(
+    len: usize,
+    read: impl Fn(usize) -> T,
+) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator {
+    Positions {
+        remaining: 0..len,
+        read,
+    }
+}
+
+struct Positions<F> {
+    remaining: std::ops::Range<usize>,
+    read: F,
+}
+
+impl<T, F: Fn(usize) -> T> Iterator for Positions<F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.remaining.next().map(&self.read)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<T> {
+        self.remaining.nth(n).map(&self.read)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.remaining.size_hint()
+    }
+}
+
+impl<T, F: Fn(usize) -> T> DoubleEndedIterator for Positions<F> {
+    fn next_back(&mut self) -> Option<T> {
+        self.remaining.next_back().map(&self.read)
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<T> {
+        self.remaining.nth_back(n).map(&self.read)
+    }
+}
+
+impl<T, F: Fn(usize) -> T> ExactSizeIterator for Positions<F> {}

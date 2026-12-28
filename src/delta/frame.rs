@@ -156,7 +156,7 @@ impl<'a> PendingFrame<'a> {
         let old = self.before.batch.reader::<R>()?;
         let new = self.patch.reader::<R>()?;
         let indices = self.indices;
-        Ok((0..self.patch.len()).map(move |slot| {
+        Ok(crate::rows::indexed(self.patch.len(), move |slot| {
             let i = indices.map_or(slot, |list| position_at(list, slot));
             Ok((i, old(i)?, new(slot)?))
         }))

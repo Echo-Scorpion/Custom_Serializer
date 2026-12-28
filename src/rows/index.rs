@@ -150,7 +150,7 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
     pub fn iter(
         &self,
     ) -> impl DoubleEndedIterator<Item = Result<R>> + ExactSizeIterator + use<'_, 'a, R> {
-        (0..self.len()).map(|i| self.read_at(i))
+        super::indexed(self.len(), |i| self.read_at(i))
     }
 
     /// Return a stand-alone frame containing the indicated half-open range.
@@ -262,7 +262,7 @@ impl PreparedBatch {
         &'a self,
     ) -> Result<impl ExactSizeIterator<Item = Result<R>> + DoubleEndedIterator + use<'a, R>> {
         let read = self.reader::<R>()?;
-        Ok((0..self.len()).map(read))
+        Ok(super::indexed(self.len(), read))
     }
 
     // Only call the returned reader with a checked index into this batch.
