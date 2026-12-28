@@ -831,3 +831,62 @@ fn selection_charges_repeated_rows_and_the_complete_snapshot_to_the_source_limit
     );
     assert!(out.is_empty());
 }
+
+#[test]
+fn prepared_records_borrow_the_stored_bytes_and_check_the_requested_schema() {
+    use custom_serializer::Error;
+    #[derive(Record)]
+    #[record(id = 32, version = 4)]
+    struct Incompatible {
+        #[field(id = 1)]
+        quantity: i64,
+    }
+    fn check_batch(batch: custom_serializer::PreparedBatch) {
+        let mut iter = batch.records::<Part<'_>>().unwrap();
+        assert_eq!(iter.len(), 4);
+        let second = iter.nth(1).unwrap().unwrap();
+        assert_eq!(second.code, "Ж-12");
+        assert_eq!(second.qty, i64::MIN);
+        assert!(batch
+            .as_bytes()
+            .as_ptr_range()
+            .contains(&second.code.as_ptr()));
+        assert_eq!(
+            iter.next_back().unwrap().unwrap().label,
+            Presence::Value("")
+        );
+        assert_eq!(iter.next().unwrap().unwrap().label, Presence::Value("Ø"));
+        assert!(iter.next().is_none());
+        assert!(matches!(
+            batch.records::<Incompatible>(),
+            Err(Error::SchemaMismatch)
+        ));
+    }
+
+    check_batch(General::prepare(&fixture()).unwrap());
+    #[cfg(feature = "compact")]
+    check_batch(custom_serializer::Compact::prepare(&fixture()).unwrap());
+
+    let limits = Limits {
+        max_row_storage: 16,
+        ..Limits::portable()
+    };
+    let encoded = General::prepare_with_limits(&fixture(), limits).unwrap();
+    assert!(matches!(
+        encoded.records::<Part<'_>>(),
+        Err(Error::Limit("row storage"))
+    ));
+    let empty = General::prepare_with_limits::<Part<'_>>(
+        &[],
+        Limits {
+            max_row_storage: 0,
+            ..limits
+        },
+    )
+    .unwrap();
+    assert_eq!(empty.records::<Part<'_>>().unwrap().len(), 0);
+    assert!(matches!(
+        empty.records::<Incompatible>(),
+        Err(Error::SchemaMismatch)
+    ));
+}

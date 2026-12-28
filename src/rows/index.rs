@@ -85,21 +85,25 @@ indexed!(General, crate::layout::GENERAL);
 #[cfg(feature = "compact")]
 indexed!(crate::Compact, crate::layout::COMPACT);
 
+// The index and a transient record share the row storage allowance.
+fn check_index_storage<R>(count: usize, limits: Limits) -> Result<()> {
+    if count != 0 {
+        let available = limits
+            .max_row_storage
+            .checked_sub(std::mem::size_of::<R>())
+            .ok_or(Error::Limit("row storage"))?;
+        if count > available / std::mem::size_of::<u32>() {
+            return Err(Error::Limit("row storage"));
+        }
+    }
+    Ok(())
+}
+
 impl<'a, R: Record<'a>> RowIndex<'a, R> {
     fn open<const L: u8>(frame: &'a [u8], limits: Limits) -> Result<Self> {
         let mut scan = Rows::<R>::open::<L>(frame, limits)?;
         let count = scan.left;
-        let available = if count == 0 {
-            limits.max_row_storage
-        } else {
-            limits
-                .max_row_storage
-                .checked_sub(std::mem::size_of::<R>())
-                .ok_or(Error::Limit("row storage"))?
-        };
-        if count > available / std::mem::size_of::<u32>() {
-            return Err(Error::Limit("row storage"));
-        }
+        check_index_storage::<R>(count, limits)?;
         let body = scan.data;
         let header = &frame[..frame.len() - body.len()];
         let mut ends = Vec::new();
@@ -247,6 +251,43 @@ impl PreparedBatch {
         self.frame
             .capacity()
             .saturating_add(self.ends.capacity() * std::mem::size_of::<u32>())
+    }
+
+    /// Read the stored records as a matching Rust type. This checks the
+    /// descriptors and charges one transient record in addition to the
+    /// offsets. Field conversions run only on visited rows and can fail.
+    /// Borrowed fields point into this batch. Both directions and skipping
+    /// to a position use the existing index.
+    pub fn records<'a, R: Record<'a>>(
+        &'a self,
+    ) -> Result<impl ExactSizeIterator<Item = Result<R>> + DoubleEndedIterator + use<'a, R>> {
+        let read = self.reader::<R>()?;
+        Ok((0..self.len()).map(read))
+    }
+
+    // Only call the returned reader with a checked index into this batch.
+    pub(crate) fn reader<'a, R: Record<'a>>(
+        &'a self,
+    ) -> Result<impl Fn(usize) -> Result<R> + use<'a, R>> {
+        #[cfg(feature = "compact")]
+        use crate::layout::COMPACT;
+        use crate::layout::GENERAL;
+
+        let decode: fn(&'a [u8], Limits) -> Result<R> = match self.frame[4] {
+            GENERAL => {
+                wire::payload::<R, GENERAL>(&self.frame, self.limits, R::SCHEMA)?;
+                wire::read_one::<R, GENERAL>
+            }
+            #[cfg(feature = "compact")]
+            COMPACT => {
+                wire::payload::<R, COMPACT>(&self.frame, self.limits, R::SCHEMA)?;
+                wire::read_one::<R, COMPACT>
+            }
+            _ => return Err(Error::LayoutMismatch),
+        };
+        check_index_storage::<R>(self.len(), self.limits)?;
+        let view = self.view();
+        Ok(move |i| decode(&view.body[view.offset(i)..view.offset(i + 1)], *view.limits))
     }
 
     /// Create a new batch by replacing whole records at strictly increasing
