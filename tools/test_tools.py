@@ -837,6 +837,59 @@ class Evidence(unittest.TestCase):
                 else:
                     self.assertNotIn("selected", row)
 
+    def test_transport_accounts_for_ack_and_compares_the_identical_checked_page(self):
+        from tools import report
+
+        cases = list(bench.transport_cases())
+        self.assertEqual(len(cases), 240)
+
+        def records(extra=0, mismatch=False):
+            for key in cases:
+                _, n, op, codec = key
+                size = (
+                    1
+                    + int(n)
+                    * {"json": 256, "postcard": 84, "general": 145, "compact": 90}[
+                        codec.removesuffix("_vectored")
+                    ]
+                )
+                ns = {"json": 1300, "postcard": 1400, "general": 100}.get(codec, 150)
+                if codec == "general_vectored":
+                    ns = 10
+                    if mismatch and op == "send_scattered":
+                        size += 1
+                for i in range(51 if n == "4096" else 101):
+                    yield [1, *key, size, 1, i, ns + extra]
+
+        with self.assertRaisesRegex(ValueError, "transport"):
+            self.report(records(mismatch=True))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.report(list(records())[:-1])
+        with tempfile.TemporaryDirectory() as root:
+            a = self.write_study(Path(root) / "a", list(records()))
+            b = self.write_study(Path(root) / "b", list(records(1)))
+            left = bench.verified(a)
+            paired = bench.compare(left, bench.verified(b))
+            self.assertEqual(paired["transport_send", "all"][0], 48)
+            (panel,) = report.pairs([(a, b)])
+            item = next(
+                r
+                for r in panel["rows"]
+                if r["n"] == 500
+                and r["task"] == "send_scattered"
+                and r["variant"] == "general_vectored"
+            )
+            self.assertEqual(item["values"][0][2], 72501)
+            self.assertEqual(item["samples"], 101)
+            controls = item["controls"]
+            self.assertEqual(controls["Contiguous · same codec"][0]["gain"], [10, 10])
+            self.assertEqual(
+                controls["Contiguous · same codec"][1]["pass"], [False, False]
+            )
+            self.assertEqual(controls["Packet · same codec"][0]["gain"], [10, 10])
+            self.assertEqual(controls["Fresh · JSON"][0]["gain"], [130, 130])
+            self.assertEqual(controls["Postcard"][0]["values"][2], 42001)
+
     def test_batched_threshold_is_checked_before_per_call_rounding(self):
         # Dividing both numbers by 96 first would give 9.999999999999998.
         def records():

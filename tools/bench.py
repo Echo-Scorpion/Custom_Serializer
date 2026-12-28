@@ -45,6 +45,16 @@ def index_cases():
         yield "index", count, "lookup", "decoded"
 
 
+def transport_cases():
+    for n in ("1", "200", "500", "4096"):
+        for order in ("range", "scattered", "repeated"):
+            for stage in ("capture", "send", "fresh", "packet"):
+                for codec in ("json", "postcard", "general", "compact"):
+                    yield "transport", n, f"{stage}_{order}", codec
+                    if stage in ("capture", "send") and codec in ("general", "compact"):
+                        yield "transport", n, f"{stage}_{order}", codec + "_vectored"
+
+
 def validation_cases():
     for n in ("1", "200", "500", "4096"):
         for shape in ("mixed", "ledger", "floats", "flags"):
@@ -103,6 +113,8 @@ def fresh_page(operation):
 
 
 def calls(key):
+    if key[0] == "transport":
+        return 1
     if key[0] == "validation" and key[1] != "1":
         if key[2] == "ledger":
             return 32
@@ -201,6 +213,8 @@ def load_samples(path):
     quick = counts == {"200"} and not sweep
     if all(key[0] == "validation" for key in data):
         cases = validation_cases()
+    elif all(key[0] == "transport" for key in data):
+        cases = transport_cases()
     elif all(key[0] == "index" for key in data):
         cases = index_cases()
     elif all(key[0] == "pages" for key in data):
@@ -220,6 +234,13 @@ def load_samples(path):
     if set(data) != set(cases):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
+        if key[0] == "transport":
+            order = key[2].split("_", 1)[1]
+            base = (*key[:2], "packet_" + order, key[3].removesuffix("_vectored"))
+            if sizes[key] <= 1 or sizes[key] != sizes[base]:
+                raise ValueError(
+                    "transport length differs from the reference packet plus acknowledgment"
+                )
         if key[0] in ("pages", "revisions", "exclusive"):
             fresh = fresh_page(key[2])
             if sizes[key] != sizes[(*key[:2], fresh, key[3])]:
@@ -385,6 +406,7 @@ def summarize_times(times):
 
 def run(folder, runs, workload, offline):
     name = {
+        "--transport": "serializer-pages",
         "--validation": "serializer-index",
         "--single": "serializer-single",
         "--index": "serializer-index",
@@ -481,7 +503,7 @@ def compare(first, second):
         if codec in CONTROLS:
             continue
         group = model if model in ("update", "index", "validation") else "codec"
-        if model in ("pages", "revisions", "exclusive"):
+        if model in ("pages", "revisions", "exclusive", "transport"):
             group = model + "_" + operation.split("_")[0]
         if operation.startswith(("direct_", "vector_")):
             group = operation.split("_")[0]
@@ -506,6 +528,10 @@ def print_comparison(first, second):
         "vector",
         "index",
         "validation",
+        "transport_capture",
+        "transport_fresh",
+        "transport_send",
+        "transport_packet",
         "pages_capture",
         "pages_fresh",
         "pages_select",
@@ -527,6 +553,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--transport",
+        dest="workload",
+        action="store_const",
+        const="--transport",
+        help="Time one verified TCP loopback delivery including a one-byte reply",
+    )
     workload.add_argument(
         "--validation",
         dest="workload",

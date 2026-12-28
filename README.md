@@ -90,6 +90,7 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Compare 59 patterns of changed rows | `python tools/bench.py --sweep` |
 | Compare indexes, scans, lookups and range copies | `python tools/bench.py --index` |
 | Compare fresh writes, prepared pages and replacement | `python tools/bench.py --pages` |
+| [Compare contiguous and vectored writes over loopback](docs/performance.md#sending-a-prepared-page-over-tcp) | `python tools/bench.py --transport` |
 | Compare change packets with matching prepared controls | `python tools/bench.py --revisions` |
 | Compare exclusive and immutable batch updates | `python tools/bench.py --exclusive` |
 | Compare complete frame validation paths | `python tools/bench.py --validation` |

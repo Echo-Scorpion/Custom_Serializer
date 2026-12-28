@@ -94,6 +94,10 @@ jobs:
           python tools/bench.py --verify target/revisions-smoke
           python tools/bench.py --exclusive --runs 1 --output target/exclusive-smoke
           python tools/bench.py --verify target/exclusive-smoke
+      - name: Verify page delivery over loopback
+        run: |
+          python tools/bench.py --transport --runs 1 --output target/transport-smoke
+          python tools/bench.py --verify target/transport-smoke
       - name: Check complete frames with typed and dynamic readers
         run: |
           python tools/bench.py --validation --runs 1 --output target/validation-smoke

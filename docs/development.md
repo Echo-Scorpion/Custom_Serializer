@@ -16,6 +16,7 @@ python tools/bench.py --sweep --runs 5
 python tools/bench.py --single --runs 5
 python tools/bench.py --index --runs 10
 python tools/bench.py --pages --runs 10
+python tools/bench.py --transport --runs 10
 python tools/bench.py --revisions --runs 10
 python tools/bench.py --exclusive --runs 10
 python tools/bench.py --validation --runs 10
@@ -40,7 +41,7 @@ Use `--offline` after fetching Cargo dependencies. Type-checking uses the TypeSc
 
 Use `cargo build --locked --release` for an optimized library. The workspace requests thin link-time optimization and one code generation unit in release builds. Consumers control their own release profiles. Measure their actual compiler and target before changing their settings.
 
-The benchmarks live in a separate workspace package. The Python driver builds only the requested executable. The batch and update studies use `serializer-bench`. The `--single` study uses `serializer-single` and `--index` uses `serializer-index`. They use the same [records, sample order and timer](../benchmarks/src/shared.rs).
+The benchmarks live in a separate workspace package. The Python driver builds only the requested executable. The batch and update studies use `serializer-bench`. The `--single` study uses `serializer-single` and `--index` uses `serializer-index`. The page, revision, exclusive edit and loopback transport studies share `serializer-pages`. The transport study requires access to IPv4 loopback. They use the same [records, sample order and timer](../benchmarks/src/shared.rs).
 
 On a memory-constrained computer, start with the development tests. A short timed run still builds an optimized executable on first use. To compile before taking measurements, build each target separately with `cargo build --release --locked -j 1 -p serializer-bench --bin serializer-bench` and then `cargo build --release --locked -j 1 -p serializer-bench --bin serializer-single`. Let other builds finish before timing. Keep the same profile and target across comparisons. The [performance guide](performance.md) describes the full studies.
 

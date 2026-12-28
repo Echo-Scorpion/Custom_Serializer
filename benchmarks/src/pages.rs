@@ -3,6 +3,7 @@
 mod exclusive;
 mod revisions;
 mod shared;
+mod transport;
 
 use custom_serializer::{Compact, General, PreparedBatch};
 use shared::{case, project, source, Item, Study};
@@ -289,9 +290,12 @@ fn main() {
     let raw = std::env::args().skip(1).any(|s| s == "--raw");
     let changes = std::env::args().skip(1).any(|s| s == "--revisions");
     let exclusive = std::env::args().skip(1).any(|s| s == "--exclusive");
+    let transport = std::env::args().skip(1).any(|s| s == "--transport");
     let study = Study::new(false, raw);
     for n in [1, 200, 500, 4096] {
-        if exclusive {
+        if transport {
+            transport::exercise(&study, n);
+        } else if exclusive {
             exclusive::exercise(&study, n);
         } else if changes {
             revisions::exercise(&study, n);

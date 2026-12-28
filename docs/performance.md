@@ -18,6 +18,21 @@ For index tests, the size selector refers to source rows. A lookup returns one r
 
 Use another `--pair` for each nonoverlapping Rust study. Timings from different releases remain historical evidence. Run both sides on the same machine, compiler and revision to measure a new release. The report rejects mismatched trial counts, different payload sizes, edited summaries, repeated samples and overlapping workload groups. It cannot verify which compiler, machine or binary produced a CSV. The pilot uses a different measurement format and has [its own verifier](pilot.md).
 
+## Sending a prepared page over TCP
+
+Run `python tools/bench.py --transport --runs 10 --output target/transport-a`, repeat with a new directory and pass both directories to `tools/report.py --pair`. The sender and receiver use IPv4 loopback with Nagle's algorithm disabled. Each format has a persistent connection. Every timed call ends after the receiver checks the exact bytes against the ordinary encoder and replies with one acknowledgment byte. The byte column includes this reply. No connection setup, network headers, application request, parsing or rendering is charged.
+
+The receiver already knows the expected page, including its length. This is a benchmark of delivery to a byte-checking sink. Applications still need their own framing, authorization and receiver checks. The source has twice as many records as the output. The selection is a contiguous range, scattered positions or the first eight positions repeated in order. The one-record case has no repetition.
+
+| Stage | Work in the timed request |
+| --- | --- |
+| Capture | Prepare the entire source, select and send |
+| Send | Select from a prepared source and send |
+| Fresh | Serialize the requested records already in order and send |
+| Packet | Send a complete, previously assembled response |
+
+All four formats have an ordinary send path that reuses a contiguous buffer. JSON and Postcard also have prepared row offsets. The General and Compact variants ending in `_vectored` use [`write_to`](api.md) to send at most 16 slices at a time. Choose **Contiguous · same codec** to isolate the effect of changing the write strategy. A long list of unrelated rows can require many writes. A single copy can be faster there. **Packet · same codec** isolates how much time is spent beyond sending the same prebuilt bytes. Packet reuse only applies when both the revision and the authorized selection still match.
+
 ## Checking a complete frame
 
 Run `python tools/bench.py --validation --runs 10 --output target/validation-a` twice with distinct output directories. Compare them with `python tools/bench.py --compare target/validation-a target/validation-b`. This measures a count after consuming an entire valid message, including its length checks. It excludes network transport, identity verification, record retention and authorization. The mixed case uses the standard 15 fields. The other three cases isolate required integers, finite doubles and boolean flags.

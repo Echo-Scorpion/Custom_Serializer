@@ -13,6 +13,7 @@ else:
     from evidence import typical
 
 DESCRIPTIONS = {
+    "transport": "Loopback through a byte-checking receiver. Bytes include one reply byte. Capture prepares twice the returned rows. Send reuses preparation. Packet sends complete bytes.",
     "validation": "Consume the complete valid payload. Integer-only records can be checked by width. Offsets also builds an index.",
     "pages": "Capture includes preparation. Select and replace reuse a prepared batch. Fresh and rebuild use the ordinary encoder.",
     "exclusive": "Mutate and apply edit one owner’s batch. Staged and apply start with a prepared patch. Discovery is excluded.",
@@ -60,6 +61,20 @@ def controls(keys, key):
     yield "JSON", (*key[:3], "json")
     if (*key[:3], "postcard") in keys:
         yield "Postcard", (*key[:3], "postcard")
+    if scope == "transport":
+        stage, order = task.split("_", 1)
+        codec = variant.removesuffix("_vectored")
+        if codec != variant:
+            yield "Contiguous · same codec", (*key[:3], codec)
+        if stage != "packet":
+            yield "Packet · same codec", (scope, n, "packet_" + order, codec)
+        if stage in ("capture", "send"):
+            for other, label in (
+                (codec, "same codec"),
+                ("json", "JSON"),
+                ("postcard", "Postcard"),
+            ):
+                yield "Fresh · " + label, (scope, n, "fresh_" + order, other)
     if scope == "validation" and variant != "general":
         yield "Typed General", (*key[:3], "general")
     if scope in ("pages", "revisions", "exclusive"):
