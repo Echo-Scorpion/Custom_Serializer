@@ -89,6 +89,136 @@ fn a_dynamic_relay_checks_the_whole_general_frame_before_serving_ranges() {
         .is_err());
 }
 
+#[cfg(feature = "bindings")]
+#[test]
+fn a_relay_can_borrow_verified_input_and_reuse_its_offset_storage() {
+    use custom_serializer::{FrameRows, Template};
+    let schema = General::encode::<Part>(&[]).unwrap();
+    let codec = Template::from_bytes(&schema).unwrap();
+    let limits = Limits::portable();
+    let bytes = General::encode(&fixture()).unwrap();
+    let mut offsets = Vec::with_capacity(8);
+    offsets.push(u32::MAX);
+    let storage = offsets.as_ptr();
+    let rows = codec
+        .index_frame_into(&bytes, &mut offsets, &limits)
+        .unwrap();
+    let typed = General::index::<Part>(&bytes).unwrap();
+    let prepared = General::prepare(&fixture()).unwrap();
+    let write = |view: FrameRows<'_>| {
+        assert_eq!(view.len(), 4);
+        assert!(!view.is_empty());
+        let mut out = Vec::new();
+        view.select(&[1, 3, 1, 0])
+            .unwrap()
+            .write_into(&mut out)
+            .unwrap();
+        assert!(view.select(&[4]).is_err());
+        assert!(view.select_range(0..5).is_err());
+        out
+    };
+    assert_eq!(write(rows), write(typed.view()));
+    assert_eq!(write(rows), write(prepared.view()));
+    let page = rows.select_range(1..4).unwrap();
+    for segment in page.segments() {
+        if let Some(at) = segment.frame_offset {
+            assert_eq!(segment.bytes.as_ptr(), bytes[at..].as_ptr());
+        }
+    }
+    assert_eq!(offsets.as_ptr(), storage);
+    assert_eq!(offsets.len(), 4);
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() = 2;
+    assert!(codec
+        .index_frame_into(&damaged, &mut offsets, &limits)
+        .is_err());
+    assert!(offsets.is_empty());
+    assert!(codec
+        .index_frame_into(&schema, &mut offsets, &limits)
+        .unwrap()
+        .is_empty());
+    assert_eq!(offsets.as_ptr(), storage);
+}
+
+#[cfg(feature = "bindings")]
+#[test]
+fn retaining_an_owned_frame_keeps_its_allocation_after_validation() {
+    use custom_serializer::Template;
+    let schema = General::encode::<Part>(&[]).unwrap();
+    let codec = Template::from_bytes(&schema).unwrap();
+    let mut bytes = General::encode(&fixture()).unwrap();
+    bytes.reserve(4096);
+    let cap = bytes.capacity();
+    let ptr = bytes.as_ptr();
+    let limits = Limits::portable();
+    let batch = codec.prepare_owned_frame(bytes, limits).unwrap();
+    assert_eq!(batch.as_bytes().as_ptr(), ptr);
+    assert!(batch.allocated_bytes() >= cap + 4 * batch.len());
+    let mut offset = vec![u32::MAX; 4];
+    let mut out = vec![255; 8192];
+    let old = out.as_ptr();
+    let partial = batch.view().select_range(0..2).unwrap();
+    partial.write_into(&mut out).unwrap();
+    assert_eq!(out.as_ptr(), old);
+    assert_eq!(out, General::encode(&fixture()[..2]).unwrap());
+    for bit in 0..batch.as_bytes().len() * 8 {
+        let mut changed = batch.as_bytes().to_vec();
+        changed[bit / 8] ^= 1 << (bit % 8);
+        let expected = General::decode::<Part>(&changed).is_ok();
+        let valid = codec
+            .index_frame_into(&changed, &mut offset, &limits)
+            .is_ok();
+        assert_eq!(valid, expected, "bit {bit}");
+        if !valid {
+            assert!(offset.is_empty());
+        }
+        assert_eq!(codec.prepare_owned_frame(changed, limits).is_ok(), expected);
+    }
+    let mut frame = batch.as_bytes().to_vec();
+    for constraint in [
+        Limits {
+            max_row_storage: 15,
+            ..limits
+        },
+        Limits {
+            max_value_bytes: 1,
+            ..limits
+        },
+        Limits {
+            max_rows: 3,
+            ..limits
+        },
+        Limits {
+            max_frame_bytes: frame.len() - 1,
+            ..limits
+        },
+    ] {
+        offset.push(33);
+        assert!(codec
+            .index_frame_into(&frame, &mut offset, &constraint)
+            .is_err());
+        assert!(offset.is_empty());
+        assert!(codec
+            .prepare_owned_frame(frame.clone(), constraint)
+            .is_err());
+    }
+    frame.extend_from_slice(&[0; 7]);
+    assert!(codec
+        .index_frame_into(&frame, &mut offset, &limits)
+        .is_err());
+    assert!(offset.is_empty());
+    frame.truncate(batch.as_bytes().len());
+    let accepted = codec
+        .index_frame_into(&frame, &mut offset, &limits)
+        .unwrap();
+    accepted
+        .select_range(0..accepted.len())
+        .unwrap()
+        .write_into(&mut out)
+        .unwrap();
+    assert_eq!(out, frame);
+}
+
 #[test]
 fn consecutive_endpoints_never_skip_interior_positions_or_wrap() {
     let mut rows = fixture();

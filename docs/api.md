@@ -252,6 +252,36 @@ assert_eq!(General::decode::<Stock>(shelf.as_bytes())?[0].count, 5);
 # Ok::<(), custom_serializer::Error>(())
 ```
 
+### Relay from a checked input buffer
+
+With the `bindings` feature, compile a trusted empty General frame as a `Template`. Use `index_frame_into` to validate all records and reuse the offsets across reads. The input stays borrowed until the view, selections and segments are finished. Pass the exact slice the upstream reader filled. Spare bytes in a receive buffer would make a different, invalid frame.
+
+```rust
+# #[cfg(feature = "bindings")]
+# {
+use custom_serializer::{General, Limits, Record, Template};
+
+#[derive(Record)]
+#[record(id = 184, version = 1)]
+struct Product {
+    #[field(id = 1)]
+    id: u64,
+}
+
+let template = Template::from_bytes(&General::encode::<Product>(&[])?)?;
+let frame = General::encode(&[Product { id: 17 }, Product { id: 20 }])?;
+let limits = Limits::portable();
+let mut offsets = Vec::new();
+let mut response = Vec::new();
+let checked = template.index_frame_into(&frame, &mut offsets, &limits)?;
+checked.select_range(1..2)?.write_into(&mut response)?;
+assert_eq!(response, General::encode(&[Product { id: 20 }])?);
+# }
+# Ok::<(), custom_serializer::Error>(())
+```
+
+`RowIndex::view` and `PreparedBatch::view` supply the same `FrameRows` interface. A view borrows the complete source. Forward only the authorized selection. If the frame must outlive a temporary buffer, use `prepare_frame` to retain a checked copy. When the caller already owns a vector it can give up, `prepare_owned_frame` keeps that allocation. Charge its entire capacity against the retention budget. Decoding limits apply to the length of the supplied frame.
+
 ## Read large responses a row at a time
 
 `rows::<T>(&frame)` validates the envelope first. It then decodes one record per call and borrows text or bytes from the frame. General, Fixed and Compact need no row vector. Columnar keeps one cursor per field. Use `rows_with_limits` to bound the whole frame while allowing just one record's worth of row storage. If you keep every result, your collection will still need memory for those records.

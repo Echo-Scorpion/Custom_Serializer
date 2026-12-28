@@ -174,7 +174,7 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
     /// Invalid positions or resource failures leave the destination empty.
     pub fn copy_selected_into(&self, positions: &[usize], out: &mut Vec<u8>) -> Result<()> {
         out.clear();
-        self.select(positions)?.append(out)
+        self.select(positions)?.write_into(out)
     }
 
     /// Copy a selection as a complete snapshot. Assign a new stream
@@ -190,10 +190,11 @@ impl<'a, R: Record<'a>> RowIndex<'a, R> {
         out.clear();
         self.select(positions)?
             .snapshot(stream, revision)?
-            .append(out)
+            .write_into(out)
     }
 
-    fn view(&self) -> FrameRows<'_> {
+    /// Borrow the validated rows for code shared with other indexed sources.
+    pub fn view(&self) -> FrameRows<'_> {
         FrameRows {
             header: self.header,
             body: self.body,
@@ -463,14 +464,9 @@ impl PreparedBatch {
         self.ends.is_empty()
     }
 
-    fn view(&self) -> FrameRows<'_> {
-        let (header, body) = self.frame.split_at(self.start);
-        FrameRows {
-            header,
-            body,
-            ends: &self.ends,
-            limits: &self.limits,
-        }
+    /// Borrow the validated rows for code shared with other indexed sources.
+    pub fn view(&self) -> FrameRows<'_> {
+        FrameRows::checked(&self.frame, self.start, &self.ends, &self.limits)
     }
 
     /// Copy one half-open range. Errors leave the destination empty.
@@ -494,7 +490,7 @@ impl PreparedBatch {
     /// Errors leave the destination empty.
     pub fn copy_selected_into(&self, positions: &[usize], out: &mut Vec<u8>) -> Result<()> {
         out.clear();
-        self.select(positions)?.append(out)
+        self.select(positions)?.write_into(out)
     }
 
     /// Write a complete snapshot of these positions. Assign a fresh stream
@@ -510,11 +506,14 @@ impl PreparedBatch {
         out.clear();
         self.select(positions)?
             .snapshot(stream, revision)?
-            .append(out)
+            .write_into(out)
     }
 }
 
-struct FrameRows<'a> {
+/// A checked, read-only index over a frame. A view borrows the bytes, offsets
+/// and limits of its source. A selection cannot outlive any of them.
+#[derive(Clone, Copy)]
+pub struct FrameRows<'a> {
     header: &'a [u8],
     body: &'a [u8],
     ends: &'a [u32],
@@ -522,6 +521,31 @@ struct FrameRows<'a> {
 }
 
 impl<'a> FrameRows<'a> {
+    pub(crate) fn checked(
+        frame: &'a [u8],
+        start: usize,
+        ends: &'a [u32],
+        limits: &'a Limits,
+    ) -> Self {
+        let (header, body) = frame.split_at(start);
+        Self {
+            header,
+            body,
+            ends,
+            limits,
+        }
+    }
+
+    /// Number of validated records.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether the frame contains no records.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
     // The caller has checked the final byte count, offsets and storage budget.
     fn append(&self, rows: Range<usize>, frame: &mut Vec<u8>, ends: &mut Vec<u32>) {
         if rows.is_empty() {
@@ -540,10 +564,11 @@ impl<'a> FrameRows<'a> {
 
     fn range(self, range: Range<usize>, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
-        self.select_range(range)?.append(out)
+        self.select_range(range)?.write_into(out)
     }
 
-    fn select_range(self, range: Range<usize>) -> Result<RowSelection<'a>> {
+    /// Select a checked half-open range in constant time, including an empty page.
+    pub fn select_range(self, range: Range<usize>) -> Result<RowSelection<'a>> {
         if range.start > range.end || range.end > self.ends.len() {
             return Err(Error::Invalid("row range"));
         }
@@ -561,7 +586,8 @@ impl<'a> FrameRows<'a> {
         }
     }
 
-    fn select(self, positions: &'a [usize]) -> Result<RowSelection<'a>> {
+    /// Select authorized row positions in caller order, including repeats.
+    pub fn select(self, positions: &'a [usize]) -> Result<RowSelection<'a>> {
         // A contiguous order is common for page requests and complete
         // revisions. Confirm every interior position before using the range.
         if let Some(&first) = positions.first() {
@@ -774,7 +800,10 @@ impl<'a> RowSelection<'a> {
         Ok(())
     }
 
-    fn append(&self, out: &mut Vec<u8>) -> Result<()> {
+    /// Write a complete frame or snapshot into reusable storage. Allocation
+    /// failure clears the destination without releasing its capacity.
+    pub fn write_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
         out.try_reserve(self.byte_len())?;
         self.append_reserved(out);
         Ok(())

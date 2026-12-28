@@ -119,10 +119,68 @@ impl Template {
     /// The index costs four bytes of row storage per row. Applications remain
     /// responsible for authorizing the source and each outgoing selection.
     pub fn prepare_frame(&self, frame: &[u8], limits: Limits) -> Result<crate::PreparedBatch> {
+        let mut ends = Vec::new();
+        self.scan(frame, &mut ends, limits)?;
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(frame.len())?;
+        owned.extend_from_slice(frame);
+        Ok(crate::PreparedBatch::new(
+            owned,
+            self.bytes.len(),
+            ends,
+            limits,
+        ))
+    }
+
+    /// Validate and retain the supplied General frame without copying it.
+    /// Input capacity, including spare space, stays with the batch. The frame
+    /// limit applies to its length. Use [`crate::PreparedBatch::allocated_bytes`]
+    /// to charge retained capacity, or [`Self::prepare_frame`] for a fresh copy.
+    pub fn prepare_owned_frame(
+        &self,
+        frame: Vec<u8>,
+        limits: Limits,
+    ) -> Result<crate::PreparedBatch> {
+        let mut ends = Vec::new();
+        self.scan(&frame, &mut ends, limits)?;
+        Ok(crate::PreparedBatch::new(
+            frame,
+            self.bytes.len(),
+            ends,
+            limits,
+        ))
+    }
+
+    /// Check a General frame in place and reuse caller-owned offset storage.
+    /// All fields and limits are checked before the view is returned.
+    /// Four bytes per row count toward the row storage limit. On failure
+    /// `offsets` is empty. Its capacity is retained for the next call.
+    ///
+    /// The returned view borrows the original frame. Pass only the portion
+    /// filled by the upstream reader, excluding unused workspace.
+    pub fn index_frame_into<'a>(
+        &self,
+        frame: &'a [u8],
+        offsets: &'a mut Vec<u32>,
+        limits: &'a Limits,
+    ) -> Result<crate::FrameRows<'a>> {
+        offsets.clear();
+        if let Err(error) = self.scan(frame, offsets, *limits) {
+            offsets.clear();
+            return Err(error);
+        }
+        Ok(crate::FrameRows::checked(
+            frame,
+            self.bytes.len(),
+            offsets,
+            limits,
+        ))
+    }
+
+    fn scan(&self, frame: &[u8], ends: &mut Vec<u32>, limits: Limits) -> Result<()> {
         let (count, mut data) = self.body(frame, limits)?;
         limits.storage::<u32>(count)?;
         let size = data.len();
-        let mut ends = Vec::new();
         ends.try_reserve_exact(count)?;
         for _ in 0..count {
             for &field in &self.fields {
@@ -134,15 +192,7 @@ impl Template {
         if !data.is_empty() {
             return Err(Error::Invalid("trailing bytes"));
         }
-        let mut owned = Vec::new();
-        owned.try_reserve_exact(frame.len())?;
-        owned.extend_from_slice(frame);
-        Ok(crate::PreparedBatch::new(
-            owned,
-            self.bytes.len(),
-            ends,
-            limits,
-        ))
+        Ok(())
     }
 
     /// Read a General frame matching the trusted template. The callback sees

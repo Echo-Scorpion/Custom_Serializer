@@ -2,7 +2,7 @@ use crate::{wire, Error, Limits, Record, Result, RowReader};
 mod index;
 #[cfg(feature = "delta")]
 pub use index::PreparedDelta;
-pub use index::{PreparedBatch, RowIndex, RowSegment, RowSelection};
+pub use index::{FrameRows, PreparedBatch, RowIndex, RowSegment, RowSelection};
 
 /// A fallible, forward-only scan of one frame, created with [`crate::rows`].
 ///
