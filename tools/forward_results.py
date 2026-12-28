@@ -35,7 +35,7 @@ def inputs(packages):
     return names
 
 
-def validate_metadata(info):
+def validate_metadata(info, *, files=inputs):
     def digest(value):
         return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
 
@@ -51,14 +51,14 @@ def validate_metadata(info):
             else info.get("clients") is not None
         )
         or not isinstance(checks, dict)
-        or checks.keys() != set(inputs(packages))
+        or checks.keys() != set(files(packages))
         or not all(map(digest, checks.values()))
         or not isinstance(extra, dict)
         or extra.keys() != ({"orjson", "msgspec"} if info["design"]["fast"] else set())
         or not all(isinstance(v, str) and v for v in extra.values())
         or info.get("warmups") != 4
     ):
-        raise ValueError("incomplete forwarding metadata")
+        raise ValueError("incomplete producer metadata")
 
 
 def scenarios():

@@ -275,6 +275,96 @@ class PilotEvidence(unittest.TestCase):
                 )
 
 
+class ColumnEvidence(unittest.TestCase):
+    @staticmethod
+    def fixture():
+        from tools import column_results
+
+        rows = []
+        for run in (1, 2):
+            for n, task, route in column_results.cases(True, True):
+                value = {"json": 90, "orjson": 30, "msgspec": 20, "msgpack": 10}.get(
+                    route, 3
+                )
+                for sample in range(3):
+                    if route == "native-packed":
+                        value = 1 if task.endswith(".ready") and sample != 2 else 2
+                    size = 840 if task.startswith("key.") else 1016
+                    rows.append(
+                        [run, n, task, route, sample, size, 1234, 800, run * value]
+                    )
+        return rows
+
+    def summary(self, rows):
+        from tools import column_results
+
+        return column_results.summarize(rows, runs=2, samples=3, native=True, fast=True)
+
+    def test_starting_representation_and_fastest_matched_control(self):
+        from tools import column_results
+
+        summary = self.summary(self.fixture())
+        self.assertEqual(len(summary), 180)
+        for r in summary:
+            if r["route"] == "native-packed":
+                ready = r["task"].endswith(".ready")
+                self.assertEqual(r["median_ge10"], int(ready))
+                self.assertEqual(r["p95_ge10"], 0)
+                self.assertEqual(float(r["vs_best_json"]), 20 if ready else 10)
+                self.assertEqual(float(r["vs_best"]), 10 if ready else 5)
+        with self.assertRaisesRegex(ValueError, "differ"):
+            column_results.compare(
+                summary, [*summary[:-1], dict(summary[-1], bytes=4001)]
+            )
+
+    def test_completeness_equal_frames_and_independent_runs(self):
+        records = self.fixture()
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.summary(records + records[:1])
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.summary(records[:-1])
+        for i in (5, 6, 7, 8):
+            bad = self.fixture()
+            for row in bad:
+                if row[3] == "native-packed" and row[2] == "stock.ready":
+                    row[i] = 0 if i == 8 else row[i] + 1
+            with self.assertRaises(ValueError):
+                self.summary(bad)
+        for row in records:
+            row[-1] //= row[0]
+        with self.assertRaisesRegex(ValueError, "same samples"):
+            self.summary(records)
+
+    def test_archives_bind_readers_and_require_every_producer_input(self):
+        from tools import column_results
+
+        records = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = repack(tmp, column_results.HEADER, records)
+            for folder in folders:
+                info = dict(
+                    study="columns",
+                    warmups=4,
+                    packages=True,
+                    clients="0" * 64,
+                    extra={"orjson": "3", "msgspec": "0"},
+                    design=dict(runs=2, samples=3, native=True, fast=True),
+                    inputs={n: "a" * 64 for n in column_results.inputs(True)},
+                    sample_sha256=pilot_results.checksum(folder / "samples.csv.gz"),
+                )
+                (folder / "study.json").write_text(json.dumps(info), encoding="ascii")
+                (folder / "summary.csv").write_bytes(
+                    pilot_results.summary_bytes(self.summary(records))
+                )
+                pilot_results.verify(folder)
+            with self.assertRaisesRegex(ValueError, "cannot count twice"):
+                pilot_results.compare(*folders)
+            del info["inputs"]["columns.py"]
+            (folder / "study.json").write_text(json.dumps(info), encoding="ascii")
+            with self.assertRaises(ValueError):
+                pilot_results.verify(folder)
+
+
 class ForwardingEvidence(unittest.TestCase):
     def fixture(self):
         # Two independent timings expose a win against standard JSON that

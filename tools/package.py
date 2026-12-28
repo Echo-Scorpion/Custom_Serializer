@@ -78,6 +78,7 @@ FILES = (
         "bindings/tests/shapes.ts",
         "pilot/bench.mjs",
         "pilot/forward.py",
+        "pilot/columns.py",
         "pilot/forward.mjs",
         "pilot/json_rows.py",
         "pilot/batch.mjs",

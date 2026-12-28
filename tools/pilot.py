@@ -17,6 +17,7 @@ if __package__:
         batch_results,
         client_packages,
         clients,
+        column_results,
         demo,
         forward_results,
         pilot_protocol,
@@ -26,6 +27,7 @@ else:
     import batch_results
     import client_packages
     import clients
+    import column_results
     import demo
     import forward_results
     import pilot_protocol
@@ -126,6 +128,7 @@ def measure(app, relay, env, opt, output, *, mode):
         "inventory": (pilot_results, "bench.mjs"),
         "batch": (batch_results, "batch.mjs"),
         "forward": (forward_results, "forward.mjs"),
+        "columns": (column_results, None),
     }[mode]
     plan = dict(
         scenarios=study.scenarios(),
@@ -158,6 +161,13 @@ def measure(app, relay, env, opt, output, *, mode):
         info["study"] = mode
     if mode == "forward":
         info["inputs"] = forward_inputs(app, relay, env, opt.packages)
+    if mode == "columns":
+        shutil.copyfile(ROOT / "pilot" / "columns.py", app / "columns.py")
+        (app / "key.py").write_bytes(subprocess.check_output([relay, "key-python"]))
+        info["inputs"] = {
+            name: pilot_results.checksum(app / name)
+            for name in column_results.inputs(opt.packages is not None)
+        }
     staged = app.parent / mode
     staged.mkdir()
     with (
@@ -166,14 +176,16 @@ def measure(app, relay, env, opt, output, *, mode):
     ):
         samples.write((",".join(study.HEADER) + "\n").encode("ascii"))
         for run in range(1, opt.runs + 1):
-            commands = [["node", program, relay, sys.executable, str(run)]]
-            if mode == "forward":
+            commands = (
+                [["node", program, relay, sys.executable, str(run)]] if program else []
+            )
+            if mode in ("forward", "columns"):
                 commands.append(
                     [
                         sys.executable,
                         "-B",
                         *([] if opt.fast_json else ["-S"]),
-                        "forward.py",
+                        mode + ".py",
                         str(run),
                     ]
                 )
@@ -185,7 +197,7 @@ def measure(app, relay, env, opt, output, *, mode):
                 samples.write(data)
                 n += data.count(b"\n")
             print(
-                f"Measured {run}/{opt.runs} processes with {n:,} verified reads",
+                f"Measured {run}/{opt.runs} processes with {n:,} verified samples",
                 flush=True,
             )
     info["sample_sha256"] = pilot_results.checksum(staged / "samples.csv.gz")
@@ -229,6 +241,11 @@ def main():
         help="Measure checked row operations and reuse in Python and TypeScript",
     )
     p.add_argument(
+        "--columns-output",
+        type=Path,
+        help="Compare Python producers starting with dictionaries or packed buffers",
+    )
+    p.add_argument(
         "--demo",
         type=Path,
         help="Export a standalone offline HTML replay to a new file",
@@ -248,7 +265,7 @@ def main():
     )
     opt = p.parse_args()
     if opt.verify or opt.compare:
-        if opt.demo or opt.batch_output or opt.forward_output:
+        if opt.demo or opt.batch_output or opt.forward_output or opt.columns_output:
             p.error("choose either verification or a new pilot run")
         if opt.verify:
             pilot_results.verify(opt.verify)
@@ -261,7 +278,13 @@ def main():
         p.error("use 1..20 runs and 1..1001 samples")
     destinations = [
         p.resolve()
-        for p in (opt.output, opt.batch_output, opt.forward_output, opt.demo)
+        for p in (
+            opt.output,
+            opt.batch_output,
+            opt.forward_output,
+            opt.columns_output,
+            opt.demo,
+        )
         if p
     ]
     for i, path in enumerate(destinations):
@@ -272,7 +295,9 @@ def main():
             p.error("choose separate, new paths for each output")
     if opt.native and not opt.packages:
         p.error("--native requires --packages")
-    if opt.fast_json and not (opt.output or opt.batch_output or opt.forward_output):
+    if opt.fast_json and not (
+        opt.output or opt.batch_output or opt.forward_output or opt.columns_output
+    ):
         p.error("--fast-json requires measurements")
     os.environ.setdefault("CARGO_BUILD_JOBS", "1")
     relay = build_relay(opt.debug, opt.offline)
@@ -298,6 +323,7 @@ def main():
             ("inventory", opt.output),
             ("batch", opt.batch_output),
             ("forward", opt.forward_output),
+            ("columns", opt.columns_output),
         ):
             if destination:
                 measure(app, relay, env, opt, destination.resolve(), mode=mode)

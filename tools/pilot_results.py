@@ -9,11 +9,12 @@ from collections import defaultdict
 from fractions import Fraction
 
 if __package__:
-    from . import batch_results, forward_results
+    from . import batch_results, column_results, forward_results
     from .evidence import check_design, record_run, typical
     from .pilot_protocol import STREAMS, Writer
 else:
     import batch_results
+    import column_results
     import forward_results
     from evidence import check_design, record_run, typical
     from pilot_protocol import STREAMS, Writer
@@ -225,6 +226,8 @@ def compare(first, second):
     right = verify(second, seen=seen)
     if a.get("study") == "batch":
         return batch_results.compare(left, right)
+    if a.get("study") == "columns":
+        return column_results.compare(left, right)
     if a.get("study") == "forward":
         return forward_results.compare(left, right)
     # Summaries are in canonical case order. Count just General with
@@ -254,6 +257,9 @@ def analyze(samples, info, seen=None):
     name = info.get("study", "inventory")
     if name == "batch":
         header, compute = batch_results.HEADER, batch_results.summarize
+    elif name == "columns":
+        forward_results.validate_metadata(info, files=column_results.inputs)
+        header, compute = column_results.HEADER, column_results.summarize
     elif name == "forward":
         forward_results.validate_metadata(info)
         header, compute = forward_results.HEADER, forward_results.summarize

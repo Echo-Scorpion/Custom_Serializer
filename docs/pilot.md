@@ -86,6 +86,26 @@ The cases use 1, 16 and 200 records. Each selection has its own authorized strea
 - Each process reports a median and a nearest-rank p95. The tables use the median of each statistic across processes. A gain is the median of the ratios within paired processes. Rounding or dividing displayed times can give a different value. The verifier recomputes the summaries and tests the threshold before rounding.
 - This is a local IPC measurement on synthetic data. It excludes process startup, a database query, business validation outside the serializers, user authentication, Tauri and React, DOM layout and screen painting. The real browser checks test behavior and responsive layout separately.
 
+## Measure Python column producers
+
+```console
+python tools/pilot.py --native --packages target/clients --fast-json --columns-output target/columns-py-a
+python tools/pilot.py --native --packages target/clients --fast-json --columns-output target/columns-py-b
+python tools/pilot.py --verify target/columns-py-a
+python tools/pilot.py --compare target/columns-py-a target/columns-py-b
+```
+
+This is a producer-only study. The Rust generator supplies a trusted schema for a short key and for the same 13-field stock record used in the inventory path. A fresh Python process interleaves writers over 1, 16, 200, 500 and 2,048 records. Timings include allocating the returned bytes. The timer stops before verifying every byte. Each case also runs an independent read or checks a reference frame before measurement. To run from a source checkout without optional packages, omit `--native`, `--packages target/clients` and `--fast-json`.
+
+| Source | What the producer receives | Work included |
+| --- | --- | --- |
+| `rows` | Ordinary dictionaries | General and Compact encode records. The standard Columnar writer visits records by column. Both packed paths must first gather all fields, build presence tags and offsets, encode text and pack integers |
+| `ready` | Immutable, dense little-endian buffers | The portable and native writers bind, check and write the existing columns. The source has already supplied row order and presence |
+
+JSON and MessagePack receive identical inputs within each group. For rows, they encode the original dictionaries. For ready buffers they encode the count and the same ordered list of field IDs, kinds, values, offsets and tags. JSON includes base64 conversion and MessagePack supports binary values. The checks recover every input buffer and reproduce the original records. Buffer controls trust the supplied values. The Columnar writer additionally checks field domains. The `copy` measurement copies a complete pre-existing frame into independent storage. It has no target score.
+
+`--fast-json` enables orjson, msgspec JSON and msgspec MessagePack. The paired gate uses the fastest enabled control within each process, separately for median and p95. The JSON-only and MessagePack comparisons are also available. The packed writers must agree byte for byte with ordinary Columnar for both sources. The `buffers` column counts just the packed input bytes, excluding Python object and allocator overhead. `vs_staged` compares ready buffers with charging the same writer for gathering. A speedup there requires a producer that can supply columns directly. Include query, ordering, transfer, recovery and reader costs separately before choosing a path.
+
 ## Isolate forwarding and reuse
 
 Use the same installed packages in two separate runs. For a quick check from source, omit `--packages`, `--native` and `--fast-json`, and pass `--runs 1 --samples 3`. The full build also runs a short check against the installed clients.

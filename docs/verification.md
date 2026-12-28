@@ -57,6 +57,8 @@ The [pilot](pilot.md) opens pages, applies known and discovered replacements, re
 
 A range reader assembles each complete selection and verifies its first and last visible rows. The tests include a short final chunk, an incorrect range, a wrong count, a stale revision and a truncated final reply. The batching report checks stage order, request counts, payload sizes and transport overhead. It tests grouping within the same writer separately from comparing writers at the same batch size.
 
+The [column producer study](pilot.md#measure-python-column-producers) checks dictionary conversion, reusable input buffers and independent output bytes. The archive rejects mismatched offsets and frame byte totals, changed payload identities across producers, missing input inventories, missing samples and repeated process measurements. Each local build exercises the packaged writers.
+
 The [forwarding study](pilot.md#isolate-forwarding-and-reuse) checks a common generated source in Node and Python, verifies repeated positions and changed records, and rejects late invalid inputs. It tests exact retention of JSON escapes and independence from mutable inputs. Its archive verifier checks complete samples, input inventories, payload identities across backends, charged buffers and fresh processes in each runtime. A repeat of only the JavaScript measurements also invalidates a pair.
 
 The offline browser test exercises the layout switch, filters, page navigation, update ordering, truncation, full recovery and narrow screens. It requires a local browser and treats network requests and JavaScript errors as failures. Run `node bindings/typescript/browser.mjs target/inventory.html msedge` after exporting the demo. Substitute `chrome` for Chrome.
