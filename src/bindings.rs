@@ -3,6 +3,7 @@
 use crate::{Error, General, Kind, Limits, Mode, Record, Result};
 use std::fmt::Write;
 
+mod scan;
 mod template;
 pub use template::{Cells, Template};
 

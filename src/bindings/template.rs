@@ -1,4 +1,5 @@
 //! Checked General codec for adapters whose schema arrives at runtime.
+use super::scan::Scan;
 use crate::layout::GENERAL;
 use crate::wire::{estimate, len32, minimum_cell, take, word};
 use crate::{Error, Field, Kind, Limits, Mode, Result, RowWriter, Schema, Value};
@@ -10,6 +11,7 @@ pub struct Template {
     bytes: Vec<u8>,
     fields: Vec<Field>,
     minimum_row: usize,
+    scan: Scan,
 }
 
 /// A single row of a dynamic General frame, visited in field-ID order.
@@ -88,6 +90,7 @@ impl Template {
         Ok(Self {
             bytes: bytes.to_vec(),
             minimum_row: fields.iter().copied().map(minimum_cell::<GENERAL>).sum(),
+            scan: Scan::compile(&fields),
             fields,
         })
     }
@@ -120,7 +123,7 @@ impl Template {
     /// responsible for authorizing the source and each outgoing selection.
     pub fn prepare_frame(&self, frame: &[u8], limits: Limits) -> Result<crate::PreparedBatch> {
         let mut ends = Vec::new();
-        self.scan(frame, &mut ends, limits)?;
+        self.check(frame, limits, Some(&mut ends))?;
         let mut owned = Vec::new();
         owned.try_reserve_exact(frame.len())?;
         owned.extend_from_slice(frame);
@@ -142,7 +145,7 @@ impl Template {
         limits: Limits,
     ) -> Result<crate::PreparedBatch> {
         let mut ends = Vec::new();
-        self.scan(&frame, &mut ends, limits)?;
+        self.check(&frame, limits, Some(&mut ends))?;
         Ok(crate::PreparedBatch::new(
             frame,
             self.bytes.len(),
@@ -165,7 +168,7 @@ impl Template {
         limits: &'a Limits,
     ) -> Result<crate::FrameRows<'a>> {
         offsets.clear();
-        if let Err(error) = self.scan(frame, offsets, *limits) {
+        if let Err(error) = self.check(frame, *limits, Some(offsets)) {
             offsets.clear();
             return Err(error);
         }
@@ -177,22 +180,17 @@ impl Template {
         ))
     }
 
-    fn scan(&self, frame: &[u8], ends: &mut Vec<u32>, limits: Limits) -> Result<()> {
-        let (count, mut data) = self.body(frame, limits)?;
-        limits.storage::<u32>(count)?;
-        let size = data.len();
-        ends.try_reserve_exact(count)?;
-        for _ in 0..count {
-            for &field in &self.fields {
-                crate::wire::get::<GENERAL>(&mut data, field, limits)?;
-            }
-            // The header already bounds the payload length to a u32.
-            ends.push((size - data.len()) as u32);
-        }
-        if !data.is_empty() {
-            return Err(Error::Invalid("trailing bytes"));
-        }
-        Ok(())
+    /// Validate the entire General frame and return its record count without
+    /// allocating decoded rows or offsets. This checks the wire schema and
+    /// values. Adapter conversions and application rules require a typed read.
+    pub fn validate_frame(&self, frame: &[u8], limits: Limits) -> Result<usize> {
+        self.check(frame, limits, None)
+    }
+
+    fn check(&self, frame: &[u8], limits: Limits, ends: Option<&mut Vec<u32>>) -> Result<usize> {
+        let (count, data) = self.body(frame, limits)?;
+        self.scan.validate(data, count, limits, ends)?;
+        Ok(count)
     }
 
     /// Read a General frame matching the trusted template. The callback sees

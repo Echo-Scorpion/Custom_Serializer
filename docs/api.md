@@ -254,7 +254,7 @@ assert_eq!(General::decode::<Stock>(shelf.as_bytes())?[0].count, 5);
 
 ### Relay from a checked input buffer
 
-With the `bindings` feature, compile a trusted empty General frame as a `Template`. Use `index_frame_into` to validate all records and reuse the offsets across reads. The input stays borrowed until the view, selections and segments are finished. Pass the exact slice the upstream reader filled. Spare bytes in a receive buffer would make a different, invalid frame.
+With the `bindings` feature, compile a trusted empty General frame as a `Template`. Use `validate_frame` to check a complete message and get the row count with no row or offset allocation. If a selection will follow, call `index_frame_into` once to validate all records and reuse the offsets across reads. Both verify the General wire rules. A typed read still owns adapter conversions and the host must check access and business rules. The input stays borrowed until the view, selections and segments are finished. Pass the exact slice the upstream reader filled. Spare bytes in a receive buffer would make a different, invalid frame.
 
 ```rust
 # #[cfg(feature = "bindings")]
