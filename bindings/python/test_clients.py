@@ -32,6 +32,82 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_layout_is_derived_from_the_captured_bytes(self):
+        from dataclasses import replace
+
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            for selected, other in (
+                (Layout.GENERAL, Layout.COMPACT),
+                (Layout.COMPACT, Layout.GENERAL),
+            ):
+                batch = codec.prepare(ROWS, layout=selected)
+                self.assertIs(batch.layout, selected)
+                self.assertEqual(batch.select([])[4], selected)
+                with self.assertRaises((TypeError, ValueError)):
+                    replace(batch, layout=other)
+                self.assertIs(replace(batch).layout, selected)
+
+    def test_prepare_compact_pages_snapshots_and_replacements(self):
+        from custom_serializer import Checkpoint
+
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            batch = codec.prepare(ROWS, layout=Layout.COMPACT)
+            self.assertEqual(batch.layout, Layout.COMPACT)
+            self.assertEqual(codec.prepare(ROWS).layout, Layout.GENERAL)
+            for order in ((), [2, 0, 2], range(3), range(2, -1, -1)):
+                rows = [ROWS[i] for i in order]
+                self.assertEqual(
+                    batch.select(order), codec.encode(rows, Layout.COMPACT)
+                )
+                expected = codec.snapshot(12, 91, rows, Layout.COMPACT)
+                self.assertEqual(batch.snapshot(12, 91, order), expected)
+                pages = batch.pages(order)
+                self.assertEqual(pages.snapshot(12, 91, 0, len(order)), expected)
+                self.assertEqual(list(codec.open(12, expected).rows), rows)
+            patch = codec.prepare([ROWS[2]], layout=Layout.COMPACT)
+            updated = batch.replaced([0], patch)
+            self.assertEqual(updated.layout, Layout.COMPACT)
+            self.assertEqual(
+                updated.select(range(3)),
+                codec.encode([ROWS[2], *ROWS[1:]], Layout.COMPACT),
+            )
+            self.assertEqual(batch.select(range(3)), codec.encode(ROWS, Layout.COMPACT))
+            with self.assertRaises(ValueError):
+                batch.changes(Checkpoint(12, 91, 3), 92, [0])
+            for indices in ([], [0], range(3)):
+                general = codec.prepare(ROWS[: len(indices)])
+                with self.assertRaises(ValueError):
+                    batch.replaced(indices, general)
+            for bad in (
+                Layout.FIXED,
+                Layout.COLUMNAR,
+                0,
+                5,
+                True,
+                1.0,
+                "compact",
+                None,
+            ):
+                with self.assertRaises(ValueError):
+                    codec.prepare(ROWS, layout=bad)
+            for invalid in (
+                {"sku": "é" * 5},
+                {"stock": 2**63},
+                {"stock": True},
+                {"ready": 3},
+                {"more": 1},
+            ):
+                with self.assertRaises(ValueError):
+                    codec.prepare(
+                        [ROWS[1], {**ROWS[0], **invalid}], layout=Layout.COMPACT
+                    )
+            self.assertEqual(
+                codec.prepare([], layout=Layout.COMPACT).select([]),
+                codec.encode([], Layout.COMPACT),
+            )
+
     def test_prepared_storage_includes_frame_and_offsets_for_each_revision(self):
         for backend in ("portable", "auto"):
             codec = NamedCodec(TEMPLATE, NAMES, backend=backend)

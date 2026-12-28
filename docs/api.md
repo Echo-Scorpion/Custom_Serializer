@@ -198,7 +198,7 @@ assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }
 # Ok::<(), custom_serializer::Error>(())
 ```
 
-`General::prepare` and `Compact::prepare` encode every input once. The returned [`PreparedBatch`] owns the entire frame plus four bytes per row for offsets. Use `batch.allocated_bytes()` to include spare capacity in both buffers. Budget separately for the batch value, allocator overhead and any external selections. The frame must fit the byte and dimension limits. Offsets count against the row storage limit. Preparation costs at least one full encode and makes sense when multiple requests reuse the same source. Use `Template::try_prepare` with the `bindings` feature for dynamic General inputs.
+`General::prepare` and `Compact::prepare` encode every input once. The returned [`PreparedBatch`] owns the entire frame plus four bytes per row for offsets. Use `batch.allocated_bytes()` to include spare capacity in both buffers. Budget separately for the batch value, allocator overhead and any external selections. The frame must fit the byte and dimension limits. Offsets count against the row storage limit. Preparation costs at least one full encode and makes sense when multiple requests reuse the same source. Use `Template::try_prepare` with the `bindings` feature for dynamic General inputs. Enable `compact` too for `Template::try_prepare_compact`.
 
 For an incoming General frame and a trusted dynamic template, `template.prepare_frame(bytes, limits)` checks the descriptors, dimensions, payload length and every cell before returning a [`PreparedBatch`]. It copies the frame once and retains four bytes per row. This avoids building application records for a relay. For borrowed typed inputs use `General::index`. Check the surrounding stream and authorization separately. The frame method only accepts a bare General frame.
 
@@ -290,6 +290,32 @@ assert_eq!(response, General::encode(&[Product { id: 20 }])?);
 ```
 
 `RowIndex::view` and `PreparedBatch::view` supply the same `FrameRows` interface. A view borrows the complete source. Forward only the authorized selection. If the frame must outlive a temporary buffer, use `prepare_frame` to retain a checked copy. When the caller already owns a vector it can give up, `prepare_owned_frame` keeps that allocation. Charge its entire capacity against the retention budget. Decoding limits apply to the length of the supplied frame.
+
+With both `compact` and `bindings`, `Template::try_prepare_compact` writes the same Compact bytes as the typed encoder. The trusted schema template stays General. Supply one value for every field in ID order and use `Value::Missing` for an omitted optional field. Reordered pages and snapshots keep the Compact layout. Use General records for delta payloads.
+
+```rust
+# #[cfg(all(feature = "bindings", feature = "compact"))]
+# {
+use custom_serializer::{Compact, General, Limits, Record, Template, Value};
+
+#[derive(Record, PartialEq, Debug)]
+#[record(id = 418, version = 1)]
+struct Key<'a> {
+    #[field(id = 1, max_len = 40)]
+    code: &'a str,
+}
+
+let template = Template::from_bytes(&General::encode::<Key>(&[])?)?;
+let names = ["A3", "A5", "C9"];
+let batch = template.try_prepare_compact(names.len(), Limits::portable(), |i, cells| {
+    cells.push(Value::Text(names[i]))
+})?;
+let mut out = Vec::new();
+batch.copy_selected_into(&[2, 0], &mut out)?;
+assert_eq!(out, Compact::encode(&[Key { code: "C9" }, Key { code: "A3" }])?);
+# }
+# Ok::<(), custom_serializer::Error>(())
+```
 
 ## Read a page from external storage
 

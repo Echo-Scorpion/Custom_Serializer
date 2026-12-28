@@ -42,6 +42,12 @@ const first = codec.open(915n, packet(frames.General));
 const selected = codec.open(916n, new Uint8Array(readFileSync("prepared.bin")));
 assert.equal(selected.revision, 2n ** 64n - 1n);
 assert.deepEqual(selected.rows, [original[2], original[0], original[2]]);
+const compact = new Uint8Array(readFileSync("prepared-compact.bin"));
+assert.deepEqual(
+  compact,
+  codec.snapshot(916n, selected.revision, selected.rows, 4),
+);
+assert.deepEqual(codec.open(916n, compact).rows, selected.rows);
 const replacement = { ...original[1], note: "Revised" };
 const prepared = codec.prepare(original);
 assert.deepEqual(

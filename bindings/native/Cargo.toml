@@ -13,7 +13,7 @@ name = "_custom_serializer_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-custom-serializer = { path = "../..", default-features = false, features = ["bindings", "delta"] }
+custom-serializer = { path = "../..", default-features = false, features = ["bindings", "compact", "delta"] }
 pyo3 = { version = "=0.28.3", default-features = false, features = ["macros"] }
 
 [lints.rust]

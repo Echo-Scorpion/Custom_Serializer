@@ -1,4 +1,4 @@
-//! A schema-driven General codec. The core crate owns the wire format.
+//! Schema-driven row conversion. The core crate owns the wire format.
 use custom_serializer::{
     Cells, Checkpoint, Error, Kind, Limits, PreparedBatch, RowSelection, Template, Value,
 };
@@ -24,8 +24,8 @@ impl From<PyErr> for Failure {
 }
 
 #[inline]
-fn emit(
-    cells: &mut Cells<'_, '_>,
+fn emit<const L: u8>(
+    cells: &mut Cells<'_, '_, L>,
     kind: Kind,
     accept_int: bool,
     item: &Bound<'_, PyAny>,
@@ -133,6 +133,13 @@ impl Prepared {
 impl Prepared {
     fn __len__(&self) -> usize {
         self.batch.len()
+    }
+
+    #[getter]
+    fn layout(&self) -> PyResult<u8> {
+        custom_serializer::Layout::peek(self.batch.as_bytes())
+            .map(|layout| layout as u8)
+            .map_err(invalid)
     }
 
     #[getter]
@@ -260,12 +267,20 @@ impl<'a, 'py> Batch<'a, 'py> {
 }
 
 impl Codec {
-    fn row(&self, input: &Bound<'_, PyAny>, cells: &mut Cells<'_, '_>) -> PyResult<()> {
+    fn row<const L: u8>(
+        &self,
+        input: &Bound<'_, PyAny>,
+        cells: &mut Cells<'_, '_, L>,
+    ) -> PyResult<()> {
         let row = input.cast_exact::<PyDict>()?;
         pyo3::sync::critical_section::with_critical_section(row, || self.write_dict(row, cells))
     }
 
-    fn write_dict(&self, row: &Bound<'_, PyDict>, cells: &mut Cells<'_, '_>) -> PyResult<()> {
+    fn write_dict<const L: u8>(
+        &self,
+        row: &Bound<'_, PyDict>,
+        cells: &mut Cells<'_, '_, L>,
+    ) -> PyResult<()> {
         let py = row.py();
         let fields = self.template.fields();
         if row.len() > fields.len() {
@@ -418,6 +433,22 @@ impl Codec {
         Ok(Prepared { batch })
     }
 
+    fn prepare_compact(&self, rows: &Bound<'_, PyAny>) -> PyResult<Prepared> {
+        let rows = Batch::new(rows)?;
+        let batch = self
+            .template
+            .try_prepare_compact(
+                rows.len(),
+                Limits::portable(),
+                |i, cells| -> Result<(), Failure> {
+                    self.row(&rows.get(i)?, cells)?;
+                    Ok(())
+                },
+            )
+            .map_err(|failure| failure.0)?;
+        Ok(Prepared { batch })
+    }
+
     fn encode<'py>(
         &self,
         py: Python<'py>,
@@ -525,6 +556,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 9)?;
+    module.add("BACKEND_API", 10)?;
     module.add_class::<Codec>()
 }

@@ -146,7 +146,7 @@ impl RowSize {
 
 // A short estimate grows on demand and a long one is truncated.
 #[inline]
-fn estimate(start: usize, count: usize, width: usize, limits: Limits) -> usize {
+pub(crate) fn estimate(start: usize, count: usize, width: usize, limits: Limits) -> usize {
     start
         .saturating_add(count.saturating_mul(width))
         .min(limits.max_frame_bytes)

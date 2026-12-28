@@ -1,4 +1,4 @@
-//! Checked General codec for adapters whose schema arrives at runtime.
+//! Checked row codecs for adapters whose schema arrives at runtime.
 use super::scan::Scan;
 use crate::layout::GENERAL;
 use crate::wire::{len32, take, word, RowSize};
@@ -14,14 +14,19 @@ pub struct Template {
     scan: Scan,
 }
 
-/// A single row of a dynamic General frame, visited in field-ID order.
-pub struct Cells<'a, 'out> {
-    writer: &'a mut RowWriter<'out, GENERAL>,
+/// A single row of a dynamic frame, visited in field-ID order.
+/// The template selects the layout. General is the default.
+pub struct Cells<'a, 'out, const L: u8 = GENERAL> {
+    writer: &'a mut RowWriter<'out, L>,
     pending: &'a [Field],
     failed: Option<Error>,
 }
 
-impl Cells<'_, '_> {
+/// A row supplied by [`Template::try_prepare_compact`].
+#[cfg(feature = "compact")]
+pub type CompactCells<'a, 'out> = Cells<'a, 'out, { crate::layout::COMPACT }>;
+
+impl<const L: u8> Cells<'_, '_, L> {
     /// Copy one checked value into the frame. Use `Value::Missing` for omissions.
     #[inline]
     pub fn push(&mut self, value: Value<'_>) -> Result<()> {
@@ -257,6 +262,29 @@ impl Template {
         limits: Limits,
         visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<crate::PreparedBatch, E> {
+        self.capture(count, limits, visit)
+    }
+
+    /// Prepare Compact rows using the same trusted General schema template.
+    /// Each row must supply all fields, including explicit omissions. The
+    /// result supports pages, replacement and snapshots. Delta payloads
+    /// require General rows.
+    #[cfg(feature = "compact")]
+    pub fn try_prepare_compact<E: From<Error>>(
+        &self,
+        count: usize,
+        limits: Limits,
+        visit: impl FnMut(usize, &mut CompactCells<'_, '_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<crate::PreparedBatch, E> {
+        self.capture(count, limits, visit)
+    }
+
+    fn capture<E: From<Error>, const L: u8>(
+        &self,
+        count: usize,
+        limits: Limits,
+        visit: impl FnMut(usize, &mut Cells<'_, '_, L>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<crate::PreparedBatch, E> {
         let mut out = Vec::new();
         let mut ends = Vec::new();
         limits.check(count, self.fields.len())?;
@@ -345,13 +373,13 @@ impl Template {
 
     // Reserve the envelope first. A delta index is filled as soon as its
     // corresponding row has been written and checked in full.
-    fn packet<E: From<Error>, T, const N: usize>(
+    fn packet<E: From<Error>, T, const N: usize, const L: u8>(
         &self,
         count: usize,
         out: &mut Vec<u8>,
         limits: Limits,
         start: impl FnOnce() -> Result<([u8; N], usize)>,
-        mut visit: impl FnMut(usize, &mut Cells<'_, '_>) -> std::result::Result<T, E>,
+        mut visit: impl FnMut(usize, &mut Cells<'_, '_, L>) -> std::result::Result<T, E>,
         mut commit: impl FnMut(&mut [u8], usize, usize, T) -> Result<()>,
     ) -> std::result::Result<(), E> {
         crate::output::replace(out, |out| {
@@ -362,12 +390,19 @@ impl Template {
                 .ok_or(Error::Capacity)?;
             limits.frame(payload)?;
             let n = len32(count)?;
-            let capacity = self.size.initial(payload, count, limits);
-            crate::output::initialize::<GENERAL>(out, capacity, limits)?;
+            let capacity = if L == GENERAL {
+                self.size.initial(payload, count, limits)
+            } else {
+                crate::wire::estimate(payload, count, self.fields.len().saturating_mul(8), limits)
+            };
+            crate::output::initialize::<L>(out, capacity, limits)?;
             out[..N].copy_from_slice(&prefix);
             out[offset..payload].copy_from_slice(&self.bytes);
+            if L != GENERAL {
+                out[offset + 4] = L;
+            }
             out[offset + 16..offset + 20].copy_from_slice(&n);
-            let mut writer = RowWriter::<GENERAL> {
+            let mut writer = RowWriter::<L> {
                 out,
                 cursor: payload,
                 limits,

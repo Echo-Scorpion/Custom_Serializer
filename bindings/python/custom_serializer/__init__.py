@@ -590,6 +590,10 @@ class _PortableBatch:
         return len(self.offsets) - 1
 
     @property
+    def layout(self):
+        return self.frame[4]
+
+    @property
     def allocated_bytes(self):
         return len(self.frame) + self.offsets.nbytes
 
@@ -716,7 +720,7 @@ class PreparedPages:
         return self._batch.page(self._order, start, stop, identity)
 
     def frame(self, start: int, stop: int) -> bytes:
-        """Write [start, stop) as a General frame."""
+        """Write [start, stop) in the batch's original layout."""
         return self._page(start, stop, None)
 
     def snapshot(self, stream: int, revision: int, start: int, stop: int) -> bytes:
@@ -728,10 +732,15 @@ class PreparedPages:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class PreparedBatch:
-    """Immutable General records. Rebuild or replace rows after a change."""
+    """Immutable General or Compact records captured for repeated selection."""
 
     _schema: Schema
     _batch: _PortableBatch
+
+    @property
+    def layout(self) -> Layout:
+        """The layout of the captured frame and every selected page."""
+        return Layout(self._batch.layout)
 
     def __len__(self) -> int:
         return len(self._batch)
@@ -746,7 +755,7 @@ class PreparedBatch:
             type(positions) in (list, tuple, range), "expected list, tuple or range"
         )
         try:
-            positions = _bounded_input(self._schema, positions, Layout.GENERAL)
+            positions = _bounded_input(self._schema, positions, self._batch.layout)
         except OverflowError as exc:
             raise ValueError("row limit") from exc
         if type(positions) is range:
@@ -762,7 +771,7 @@ class PreparedBatch:
         return tuple(positions)
 
     def select(self, positions: Sequence[int]) -> bytes:
-        """Write a General frame of authorized positions, in order with repeats."""
+        """Write authorized positions in the original layout, in order with repeats."""
         try:
             indices = self._positions(positions)
             if type(indices) is range:
@@ -779,7 +788,8 @@ class PreparedBatch:
         *,
         source_positions: Sequence[int] | None = None,
     ) -> bytes:
-        """Replace increasing positions from this revision or a mapped selection."""
+        """Replace increasing positions from General rows or a mapped selection."""
+        _require(self.layout == Layout.GENERAL, "changes require General rows")
         _require(type(base) is Checkpoint, "expected checkpoint")
         _integer(revision, 0, _U64)
         if revision <= base.revision:
@@ -810,8 +820,9 @@ class PreparedBatch:
         _require(
             type(patch) is PreparedBatch
             and self._schema == patch._schema
+            and self.layout == patch.layout
             and type(self._batch) is type(patch._batch),
-            "replacement schema or backend",
+            "replacement schema, layout or backend",
         )
         indices = self._positions(positions)
         _require(len(indices) == len(patch), "replacement count")
@@ -968,7 +979,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 9:
+                if getattr(native, "BACKEND_API", None) != 10:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,
@@ -978,7 +989,7 @@ class NamedCodec(Generic[_Row]):
 
     @property
     def backend(self) -> str:
-        """The selected General backend. All other layouts use the portable codec."""
+        """The backend for General operations and Compact preparation."""
         return "native" if self._native is not None else "portable"
 
     def with_backend(self, backend: str) -> "NamedCodec[_Row]":
@@ -1029,19 +1040,32 @@ class NamedCodec(Generic[_Row]):
         batch = _PortableBatch(data, memoryview(offsets.tobytes()).cast("I"))
         return PreparedBatch(self._schema, batch)
 
-    def prepare(self, rows: Sequence[_Row]) -> PreparedBatch:
-        """Capture every record once, including records outside the first page."""
+    def prepare(
+        self, rows: Sequence[_Row], *, layout: Layout = Layout.GENERAL
+    ) -> PreparedBatch:
+        """Capture every record once in General or Compact for repeated reads."""
         _require(type(rows) in (list, tuple), "expected list or tuple")
+        if layout is not Layout.GENERAL:
+            _require(
+                type(layout) in (Layout, int)
+                and layout in (Layout.GENERAL, Layout.COMPACT),
+                "preparation requires General or Compact",
+            )
+            layout = Layout(layout)
         if self._native is not None:
             try:
-                return PreparedBatch(self._schema, self._native.prepare(rows))
+                if layout == Layout.COMPACT:
+                    batch = self._native.prepare_compact(rows)
+                else:
+                    batch = self._native.prepare(rows)
+                return PreparedBatch(self._schema, batch)
             except (TypeError, OverflowError) as exc:
                 raise ValueError("invalid field type or range") from exc
         offsets = array("I")
         frame = _encode(
             self._schema,
             rows,
-            Layout.GENERAL,
+            layout,
             self._names,
             str,
             offsets=offsets,

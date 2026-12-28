@@ -29,7 +29,7 @@ next_page = current.refresh(update)
 assert next_page.rows[0]["quantity"] == 9
 ```
 
-For repeated selections the Python producer can retain a General frame and row offsets. Capture the entire source once. Positions are zero-based and follow the application's authorized order.
+For repeated selections the Python producer can retain a General or Compact frame and row offsets. The default is General. Capture the entire source once. Positions are zero-based and follow the application's authorized order.
 
 ```python
 batch = codec.prepare(rows)
@@ -47,9 +47,21 @@ delta = patch.changes(current.checkpoint, 8, [0], source_positions=[0])
 assert current.refresh(delta).rows[0]["quantity"] == 9
 ```
 
+For short text or small integers, compare Compact with General on your records. The selected layout applies to the entire prepared batch, every page and every full snapshot. Patch a Compact batch with another Compact batch. Use a General batch to produce a delta.
+
+```python
+from custom_serializer import Layout
+
+compact = codec.prepare(rows, layout=Layout.COMPACT)
+assert compact.layout == Layout.COMPACT
+assert compact.select([0]) == codec.encode(rows, Layout.COMPACT)
+packet = compact.pages([0]).snapshot(93, 1, 0, 1)
+assert codec.open(93, packet).rows[0] == rows[0]
+```
+
 For an already prepared new revision with the same row count, `updated.changes(base, revision, positions)` reads the same positions it replaces. With a separate patch or reordered source, pass `source_positions` explicitly. For example, `[2, 0, 2]` identifies source values for destinations `[1, 3, 7]`. The targets must be strictly increasing. This copies the checked General records straight into the ordinary delta message. The sender must verify stream identity, schema, row keys, authorization and the complete change list.
 
-`replaced` requires the same schema and backend and one strictly increasing position per patch record. It allocates a new batch and copies all output bytes. Old pages stay attached to the old batch. Verify that the changed records still have the expected identities, update any derived totals and rebuild affected selections before serving the new revision. Prefer preparing the complete input when most records change.
+`replaced` requires the same schema, layout and backend and one strictly increasing position per patch record. It allocates a new batch and copies all output bytes. Old pages stay attached to the old batch. Verify that the changed records still have the expected identities, update any derived totals and rebuild affected selections before serving the new revision. Prefer preparing the complete input when most records change.
 
 Pass a list, tuple or range of positions. Descending positions and repeats are valid. Page bounds are strict half-open intervals. A page with `start > stop`, a negative position, a boolean or an out-of-bounds index raises `ValueError`. Keep inputs stable during preparation. Changing the original dictionaries afterwards has no effect on captured values. Invalidate the capture on a source change, recheck authorization before serving any page and assign each distinct page or authority its own stream. Avoid caching many selections without a memory budget.
 
@@ -203,8 +215,8 @@ Omit `--native` on both commands to build the two portable packages. The tool cr
 
 Install the exact wheel filenames for your platform with `python -m pip install --no-index --no-deps` followed by the paths. Install the JavaScript package with `npm install --ignore-scripts ./dist/clients-0.3.0/custom-serializer-reference-0.3.0.tgz`. It exports ECMAScript modules and declarations. The generated TypeScript file imports that package by name.
 
-Python's `codec.backend` reports the selected implementation. By default it uses the native General reader and writer when installed. `codec.with_backend("portable")` and `codec.with_backend("native")` request a specific implementation. An unavailable required extension fails at import. An incompatible installed extension or invalid message is an error and never triggers a second decoder. The other three layouts use the portable codec. Pass `bytes` for native reads and plain Python dictionaries containing built-in values for writes.
+Python's `codec.backend` reports the selected implementation. When installed, the matching native package handles General reads and writes and prepares Compact batches. `codec.with_backend("portable")` and `codec.with_backend("native")` request a specific implementation. An unavailable required extension fails at import. An incompatible installed extension or invalid message is an error and never triggers a second decoder. Other Compact operations, Fixed and Columnar use the portable codec. Use matching 0.3 packages with native interface version 10. Pass `bytes` for native reads and plain Python dictionaries containing built-in values for writes.
 
-The extension compiles a trusted template into an ordered field list. It writes borrowed text and bytes into the General frame before releasing Python objects. Already ordered keys need no second lookup. A reordered or omitted key switches the rest of that row to checked name lookup. Each call returns independent bytes, and the codec retains a reusable output allocation. The reader stages Python dictionaries until the whole frame succeeds. The Rust `Template` interface is also available directly to other language adapters with the `bindings` feature. It validates the wire kinds, bounds and presence rules. An adapter must preserve application semantics associated with tags.
+The extension compiles a trusted template into an ordered field list. It writes borrowed text and bytes into the output frame before releasing Python objects. Already ordered keys need no second lookup. A reordered or omitted key switches the rest of that row to checked name lookup. Each call returns independent bytes, and the codec retains a reusable output allocation. The reader stages Python dictionaries until the whole frame succeeds. The Rust `Template` interface is also available directly to other language adapters with the `bindings` feature. It validates the wire kinds, bounds and presence rules. An adapter must preserve application semantics associated with tags.
 
 Packaging uses [PyO3](https://pyo3.rs/v0.28.3/building-and-distribution.html), [Maturin](https://www.maturin.rs/distribution.html) and [npm pack](https://docs.npmjs.com/cli/v11/commands/npm-pack). The native build [remaps source paths](https://doc.rust-lang.org/rustc/remap-source-paths.html). The package tool retains the CycloneDX dependency inventory, replaces local checkout references with crate identities and regenerates the [wheel file inventory](https://packaging.python.org/en/latest/specifications/binary-distribution-format/).

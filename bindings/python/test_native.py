@@ -25,6 +25,40 @@ GOOD = {
 
 
 class NativeCodecTests(unittest.TestCase):
+    def test_compact_preparation_matches_portable_on_variable_integers(self):
+        native = NamedCodec(TEMPLATE, NAMES, backend="native")
+        portable = native.with_backend("portable")
+        values = [0, 1, 63, 64, 127, 128, 16383, 16384, 2**32, 2**63 - 1]
+        rows = [
+            {
+                **GOOD,
+                "count": x if i % 2 else -x - 1,
+                "version": 2**64 - 1 - x,
+                "bytes": b"" if i % 2 else None,
+            }
+            for i, x in enumerate(values)
+        ] + [GOOD]
+        order = [10, 0, 1, 8, 9, 10, 0]
+        batch = native.prepare(rows, layout=Layout.COMPACT)
+        self.assertEqual(batch.layout, Layout.COMPACT)
+        selected = [rows[i] for i in order]
+        self.assertEqual(batch.select(order), portable.encode(selected, Layout.COMPACT))
+        self.assertEqual(
+            batch.snapshot(2**64 - 1, 0, order),
+            portable.snapshot(2**64 - 1, 0, selected, Layout.COMPACT),
+        )
+        for wrong in (
+            {"rating": float("inf")},
+            {"count": 2**63},
+            {"version": -1},
+            {"bytes": b"12345"},
+        ):
+            with self.assertRaises(ValueError):
+                native.prepare([GOOD, {**GOOD, **wrong}], layout=Layout.COMPACT)
+        self.assertEqual(
+            batch.select(range(len(rows))), portable.encode(rows, Layout.COMPACT)
+        )
+
     def test_sparse_replacement_agrees_across_backends_and_fails_atomically(self):
         native = NamedCodec(TEMPLATE, NAMES, backend="native")
         portable = native.with_backend("portable")

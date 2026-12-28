@@ -4,6 +4,8 @@
 #[cfg(feature = "bindings")]
 mod bindings;
 mod bounded;
+#[cfg(all(feature = "bindings", feature = "compact"))]
+pub use bindings::CompactCells;
 #[cfg(feature = "bindings")]
 pub use bindings::{Bindings, Cells, Template};
 mod error;

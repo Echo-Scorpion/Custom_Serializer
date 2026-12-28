@@ -34,6 +34,11 @@ def main():
     batch = codec.prepare(original)
     assert batch.select([2, 0, 2]) == codec.encode([original[i] for i in (2, 0, 2)])
     Path("prepared.bin").write_bytes(batch.snapshot(916, 2**64 - 1, (2, 0, 2)))
+    compact = codec.prepare(original, layout=4)
+    assert compact.select(range(3)) == frames["Compact"]
+    Path("prepared-compact.bin").write_bytes(
+        compact.pages([2, 0, 2]).snapshot(916, 2**64 - 1, 0, 3)
+    )
     assert (
         codec.prepare_frame(frames["General"]).snapshot(916, 2**64 - 1, (2, 0, 2))
         == Path("prepared.bin").read_bytes()
