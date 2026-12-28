@@ -633,13 +633,24 @@ class _PortableBatch:
         changed = patch.offsets
         size = len(self.frame) + len(patch.frame) - changed[0]
         last = -1
-        for i in self.order(positions):
+        same_widths = True
+        for j, i in enumerate(self.order(positions)):
             _require(i > last, "replacement position")
-            size -= offsets[i + 1] - offsets[i]
+            width = offsets[i + 1] - offsets[i]
+            size -= width
+            if same_widths and width != changed[j + 1] - changed[j]:
+                same_widths = False
             last = i
         _require(size <= _LIMIT, "byte limit")
-        src = memoryview(self.frame)
+        if len(positions) == len(self):
+            return patch
         updates = memoryview(patch.frame)
+        if same_widths:
+            out = bytearray(self.frame)
+            for j, i in enumerate(positions):
+                out[offsets[i] : offsets[i + 1]] = updates[changed[j] : changed[j + 1]]
+            return _PortableBatch(bytes(out), memoryview(offsets))
+        src = memoryview(self.frame)
         out = bytearray(src[: offsets[0]])
         ends = array("I", [len(out)])
         start = 0
@@ -794,7 +805,7 @@ class PreparedBatch:
     def replaced(
         self, positions: Sequence[int], patch: "PreparedBatch"
     ) -> "PreparedBatch":
-        """Copy the batch, replacing strictly increasing positions from a matching patch."""
+        """Return an immutable batch with strictly increasing positions replaced."""
         _require(
             type(patch) is PreparedBatch
             and self._schema == patch._schema
@@ -803,6 +814,11 @@ class PreparedBatch:
         )
         indices = self._positions(positions)
         _require(len(indices) == len(patch), "replacement count")
+        if not indices:
+            return self
+        # A checked unit-step range of this length covers exactly [0, len).
+        if type(indices) is range and len(indices) == len(self):
+            return patch
         try:
             batch = self._batch.replaced(tuple(indices), patch._batch)
         except (TypeError, OverflowError) as exc:

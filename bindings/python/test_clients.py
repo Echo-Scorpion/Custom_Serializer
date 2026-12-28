@@ -329,6 +329,32 @@ class NamedClientTests(unittest.TestCase):
             batch.replaced(range(3), other)
         self.assertEqual(batch.select(range(3)), codec.encode(ROWS))
 
+    def test_empty_and_complete_range_replacements_share_immutable_batches(self):
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            source = codec.prepare(ROWS)
+            original = source.pages([1, 2, 0])
+            all_rows = codec.prepare(ROWS[::-1])
+            self.assertIs(source.replaced([], codec.prepare([])), source)
+            self.assertIs(source.replaced(range(len(source)), all_rows), all_rows)
+            self.assertEqual(
+                original.frame(0, 3), codec.encode([ROWS[1], ROWS[2], ROWS[0]])
+            )
+            for invalid in ((False, 1, 2), (0, 1.0, 2), (0, 2, 1), range(2, -1, -1)):
+                with self.assertRaises(ValueError):
+                    source.replaced(invalid, all_rows)
+            a = codec.prepare(
+                [dict(ROWS[0], sku="aa"), dict(ROWS[1], sku="bbbb"), ROWS[2]]
+            )
+            # Unchanged total length can hide row boundaries that moved.
+            for sizes in (("ab", "cccc"), ("xxxx", "ab"), ("", "z"), ("12345678", "a")):
+                revised = [dict(ROWS[0], sku=sizes[0]), dict(ROWS[1], sku=sizes[1])]
+                updated = a.replaced((0, 1), codec.prepare(revised))
+                self.assertEqual(
+                    updated.select([1, 0, 1, 2]),
+                    codec.encode([revised[1], revised[0], revised[1], ROWS[2]]),
+                )
+
     def test_integer_projection_refuses_loss_or_coercion_and_can_be_disabled(self):
         class Wrapper(int):
             pass
