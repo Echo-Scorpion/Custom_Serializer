@@ -69,9 +69,13 @@ def run_consumers(
     env = dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
     env.pop("PYTHONPATH", None)
     env.setdefault("CARGO_BUILD_JOBS", "1")
-    for suffix, mode in (("py", "--python"), ("ts", "--typescript")):
+    for filename, mode in (
+        ("entry.py", "--python"),
+        ("entry.ts", "--typescript"),
+        ("line.ts", "--typescript-line"),
+    ):
         source = subprocess.check_output([*cmd, mode], cwd=ROOT, env=env)
-        (app / f"entry.{suffix}").write_bytes(source)
+        (app / filename).write_bytes(source)
     shutil.copyfile(ROOT / "vectors/v1.txt", app / "v1.txt")
     for name in ("consumer.py", "consumer.mjs"):
         shutil.copyfile(ROOT / "bindings/tests" / name, app / name)

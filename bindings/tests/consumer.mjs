@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { codec } from "./entry.ts";
+import { codec as line } from "./line.ts";
+
+// No optional properties. The generated literal must keep every required key
+// and consume nullable fields in wire order, including an explicit null.
+const lines = [
+  { "part.no": "0004-Ø", cost: null, posted: true, serial: (1n << 64n) - 1n },
+  { "part.no": "板/2", cost: -0, posted: false, serial: 0n },
+];
+for (const layout of [1, 2, 3, 4]) {
+  const encoded = line.snapshot(2n, 8n, lines, layout);
+  const decoded = line.open(2n, encoded);
+  assert.deepEqual(decoded.rows, lines);
+  assert.deepEqual(Object.keys(decoded.rows[0]), Object.keys(lines[0]));
+  const update = line.changes(decoded.checkpoint, 9n, [[0, lines[1]]]);
+  assert.deepEqual(decoded.refresh(update).rows, [lines[1], lines[1]]);
+  assert.throws(() => line.open(2n, encoded.subarray(0, -1)));
+}
 
 const frames = Object.fromEntries(
   readFileSync("v1.txt", "ascii")

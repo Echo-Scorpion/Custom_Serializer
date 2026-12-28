@@ -147,6 +147,28 @@ fn main() -> custom_serializer::Result<()> {
             );
             return Ok(());
         }
+        Some("--typescript-line") => {
+            // Exercise the generated row literal with unsorted declarations
+            // and a nullable field that still has to appear in each row.
+            #[derive(Record)]
+            #[record(id = 414, version = 1)]
+            struct Line<'a> {
+                #[field(id = 3)]
+                posted: bool,
+                #[field(id = 1, client_name = "part.no", max_len = 48)]
+                code: &'a str,
+                #[field(id = 2)]
+                cost: Option<f64>,
+                #[field(id = 4)]
+                serial: u64,
+            }
+
+            print!(
+                "{}",
+                custom_serializer::Bindings::for_record::<Line>()?.typescript
+            );
+            return Ok(());
+        }
         Some("--typescript") => {
             print!(
                 "{}",

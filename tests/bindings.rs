@@ -51,6 +51,33 @@ fn generated_modules_expose_named_types_for_the_same_portable_template() {
 
 #[cfg(feature = "bindings")]
 #[test]
+fn named_typescript_rows_with_every_property_use_a_single_literal_in_id_order() {
+    #[derive(Record)]
+    #[record(id = 302, version = 1)]
+    struct Line {
+        #[field(id = 3)]
+        posted: bool,
+        #[field(id = 1, client_name = "part.no", max_len = 48)]
+        code: String,
+        #[field(id = 2)]
+        cost: Option<f64>,
+    }
+
+    let files = custom_serializer::Bindings::for_record::<Line>().unwrap();
+    let constructor = files.typescript.split_once("(next) => {").unwrap().1;
+    assert_eq!(
+        constructor.trim(),
+        r#"return {
+    "part.no": next() as string,
+    "cost": next() as number | null,
+    "posted": next() as boolean,
+  };
+});"#
+    );
+}
+
+#[cfg(feature = "bindings")]
+#[test]
 fn a_name_mapping_cannot_shadow_another_field_or_change_the_object_prototype() {
     use custom_serializer::Bindings;
     #[derive(Record)]

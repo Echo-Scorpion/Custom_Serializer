@@ -42,7 +42,14 @@ impl Bindings {
              export type Row = {\n",
         );
         let mut names = String::new();
-        let mut assignments = String::new();
+        // Required and nullable properties always exist, even for null.
+        // When any field can be absent, keep conditional stores in wire order.
+        let literal = fields.iter().all(|field| field.mode != Mode::Optional);
+        let mut assignments = if literal {
+            String::from("  return {\n")
+        } else {
+            String::from("  const row = {} as Row;\n")
+        };
         let mut seen = std::collections::BTreeSet::new();
         for (field, &name) in fields.iter().zip(R::FIELD_NAMES) {
             // An absent property must never resolve to an inherited JS value.
@@ -89,9 +96,9 @@ impl Bindings {
             };
             writeln!(python, "    {quoted}: {start}{py}{none}{end},").unwrap();
             writeln!(typescript, "  {quoted}{optional}: {ts}{null};").unwrap();
-            // Literal property stores avoid a dictionary lookup per field.
-            // The runtime still checks every cell against the trusted schema.
-            if field.mode == Mode::Optional {
+            if literal {
+                writeln!(assignments, "    {quoted}: next() as {ts}{null},").unwrap();
+            } else if field.mode == Mode::Optional {
                 writeln!(assignments, "  {{\n    const value = next();").unwrap();
                 writeln!(
                     assignments,
@@ -118,7 +125,12 @@ impl Bindings {
             typescript.push('\n');
         }
         writeln!(python, "), (\n{names}))").unwrap();
-        writeln!(typescript, "]), [\n{names}], (next) => {{\n  const row = {{}} as Row;\n{assignments}  return row;\n}});").unwrap();
+        let end = if literal { "  };" } else { "  return row;" };
+        writeln!(
+            typescript,
+            "]), [\n{names}], (next) => {{\n{assignments}{end}\n}});"
+        )
+        .unwrap();
         Ok(Self {
             template,
             python,

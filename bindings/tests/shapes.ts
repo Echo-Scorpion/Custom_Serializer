@@ -1,5 +1,6 @@
 // Compile against the declarations produced from the actual Rust record.
 import { codec, type Row } from "./entry.ts";
+import { codec as line } from "./line.ts";
 
 declare const data: Uint8Array;
 const rows: Row[] = codec.decode(data);
@@ -32,3 +33,8 @@ codec.encode([{ ...row, note: undefined }]);
 codec.snapshot(1n, 5, rows);
 // @ts-expect-error This name is not in the Rust schema.
 codec.encode([{ ...row, stockk: 3 }]);
+
+const item = { "part.no": "0001", cost: null, posted: false, serial: 2n };
+line.encode([item, { ...item, cost: 0.5 }]);
+// @ts-expect-error An explicitly nullable property cannot be omitted.
+line.encode([{ "part.no": "0001", posted: false, serial: 2n }]);
