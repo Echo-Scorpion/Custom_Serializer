@@ -879,11 +879,15 @@ class Writer {
       return this.text(f, v, layout);
     }
     check(v instanceof Uint8Array, "bytes required");
-    checkSize(f, v.length);
-    if (layout === Layout.Compact) this.small(v.length);
-    else this.word(v.length);
-    const start = this.reserve(v.length);
-    this.b.set(v, start);
+    const bytes = frameInput(
+      v,
+      false,
+      Math.min(maxValue, f.maxLen || maxValue),
+    );
+    if (layout === Layout.Compact) this.small(bytes.length);
+    else this.word(bytes.length);
+    const start = this.reserve(bytes.length);
+    this.b.set(bytes, start);
   }
   cell(f: Field, row: object, layout: number, key: string | number) {
     const present = Object.hasOwn(row, key);
@@ -909,25 +913,47 @@ export function encode(
   rows: readonly Row[],
   layout: number = Layout.General,
 ): Uint8Array {
-  return encodeRows(s, rows, layout);
+  // Copy caller-owned descriptors once so a record getter cannot change
+  // the body layout after the header or bounds have been checked.
+  const { id, version, fields } = s;
+  const count = fields.length;
+  uint(count, 1024, 1);
+  const captured = new Array<Field>(count);
+  for (let i = 0; i < count; i++) {
+    const f = fields[i];
+    captured[i] = {
+      id: f.id,
+      kind: f.kind,
+      mode: f.mode ?? 0,
+      maxLen: f.maxLen ?? 0,
+      tag: f.tag ?? 0,
+    };
+  }
+  return encodeRows({ id, version, fields: captured }, rows, layout);
 }
 
 function encodeRows(
   s: Schema,
-  rows: readonly object[],
+  source: readonly object[],
   layout: number,
   names?: readonly string[],
   w = new Writer(),
   plan?: NamedPlan,
   offsets?: Uint32Array,
 ): Uint8Array {
-  check(Array.isArray(rows), "row array required");
+  check(Array.isArray(source), "row array required");
+  const n = source.length;
   let sizeHint = 0;
   if (plan && layout !== Layout.Fixed) {
     uint(layout, 4, 1);
-    counts(s, rows.length);
-    if (layout !== Layout.Compact) sizeHint = rows.length * plan.minimum;
-  } else sizeHint = limits(s, rows.length, layout);
+    counts(s, n);
+    if (layout !== Layout.Compact) sizeHint = n * plan.minimum;
+  } else sizeHint = limits(s, n, layout);
+  if (offsets) check(offsets.length === n + 1, "row count");
+  // A getter may resize the caller's array. Capture references by index
+  // after applying the count limits, before checking any of their keys.
+  const rows = new Array<object>(n);
+  for (let i = 0; i < n; i++) rows[i] = source[i];
   const ids = plan?.keys ?? new Set(s.fields.map((f) => String(f.id)));
   for (const row of rows) {
     check(
@@ -1165,7 +1191,7 @@ function rowLayout(layout: number) {
   check(layout === Layout.General || layout === Layout.Compact, "row layout");
 }
 
-function frameInput(frame: Uint8Array, retain: boolean) {
+function frameInput(frame: Uint8Array, retain: boolean, limit = maxBytes) {
   check(
     frame instanceof Uint8Array &&
       ArrayBuffer.isView(frame) &&
@@ -1173,7 +1199,7 @@ function frameInput(frame: Uint8Array, retain: boolean) {
     "expected byte array",
   );
   const length = Reflect.get(typedArray, "byteLength", frame);
-  check(length <= maxBytes, "expected bounded frame");
+  check(length <= limit, "byte limit");
   const buffer = Reflect.get(typedArray, "buffer", frame);
   // Fix the observed length even on a growable shared backing store.
   const bytes = new Uint8Array(
@@ -1539,12 +1565,16 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     names: readonly string[],
     build?: BuildRow<T>,
   ) {
-    this.#schema = schemaFromTemplate(template);
+    const header = frameInput(template, true, 24 + 1024 * 12);
+    this.#schema = schemaFromTemplate(header);
     check(
       Array.isArray(names) && names.length === this.#schema.fields.length,
       "name count",
     );
-    for (const name of names) {
+    const captured = new Array<string>(this.#schema.fields.length);
+    for (let i = 0; i < captured.length; i++) {
+      const name = names[i];
+      captured[i] = name;
       check(
         typeof name === "string" &&
           !reservedNames.has(name) &&
@@ -1552,12 +1582,12 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
         "invalid field name",
       );
     }
-    check(new Set(names).size === names.length, "duplicate name");
-    this.#names = names.slice();
-    const header = Uint8Array.from(template);
+    const keys = new Set(captured);
+    check(keys.size === captured.length, "duplicate name");
+    this.#names = captured;
     this.#plan = {
       header,
-      keys: new Set(this.#names),
+      keys,
       template: view(header),
       integers: this.#schema.fields.every((f) => !f.mode && f.kind <= Kind.I64),
       hint: this.#schema.fields.reduce(
@@ -1621,14 +1651,11 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     check(Array.isArray(rows), "row array required");
     const n = rows.length;
     counts(this.#schema, n);
-    // A getter on one record can change the caller's array. Capture each
-    // reference once, before any size-sensitive encoding begins.
-    const stable = new Array<T>(n);
-    for (let i = 0; i < n; i++) stable[i] = rows[i];
+
     const offsets = new Uint32Array(n + 1);
     const packet = encodeRows(
       this.#schema,
-      stable,
+      rows,
       layout,
       this.#names,
       undefined,

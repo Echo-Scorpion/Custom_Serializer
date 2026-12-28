@@ -24,6 +24,102 @@ const numeric = [
   { 2: "", 4: 0n, 8: true, 22: new Uint8Array([0, 255]) },
 ];
 const codec = new NamedCodec(template, names);
+{
+  // Preserve the input order and count even when a value getter resizes
+  // the array. Each entry must be read only once, under the original cap.
+  for (const layout of Object.values(Layout)) {
+    const changed = (source, property) => {
+      let reads = 0;
+      const rows = source.slice();
+      Object.defineProperty(rows, 1, {
+        get() {
+          assert.equal(++reads, 1);
+          return source[1];
+        },
+      });
+      rows[0] = {
+        ...source[0],
+        get [property]() {
+          rows.length = 1;
+          return source[0][property];
+        },
+      };
+      return rows;
+    };
+    assert.deepEqual(
+      codec.encode(changed(records, "sku"), layout),
+      codec.encode(records, layout),
+    );
+    assert.deepEqual(
+      codec.snapshot(2n, 7n, changed(records, "sku"), layout),
+      codec.snapshot(2n, 7n, records, layout),
+    );
+    assert.deepEqual(
+      encode(schema, changed(numeric, 2), layout),
+      encode(schema, numeric, layout),
+    );
+  }
+}
+{
+  const local = template.slice();
+  const supplied = names.slice();
+  let calls = 0;
+  Object.defineProperty(supplied, 0, {
+    get() {
+      local.fill(0);
+      return ++calls === 1 ? names[0] : "stock";
+    },
+  });
+  const captured = new NamedCodec(local, supplied);
+  assert.equal(calls, 1);
+  assert.deepEqual(captured.encode(records), codec.encode(records));
+}
+{
+  // The public numeric schema is caller-owned, including the fields.
+  for (const layout of Object.values(Layout)) {
+    const fields = schema.fields.map((f) => ({ ...f }));
+    const row = {
+      ...numeric[0],
+      get 2() {
+        fields[1].kind = Kind.Bool;
+        fields.length = 1;
+        return numeric[0][2];
+      },
+    };
+    assert.deepEqual(
+      encode({ ...schema, fields }, [row], layout),
+      encode(schema, [numeric[0]], layout),
+    );
+  }
+}
+{
+  // Derive the byte count from the actual slice for all layouts.
+  class Misleading extends Uint8Array {
+    get length() {
+      return 1;
+    }
+    get byteLength() {
+      throw new Error("unexpected getter");
+    }
+    get buffer() {
+      throw new Error("unexpected getter");
+    }
+  }
+  const bytes = new Uint8Array([7, 0, 255, 9, 8, 1]);
+  for (const layout of Object.values(Layout)) {
+    const row = { ...records[2], raw: new Misleading(bytes.buffer, 1, 2) };
+    assert.deepEqual(
+      codec.encode([row], layout),
+      codec.encode([records[2]], layout),
+    );
+    assert.throws(
+      () =>
+        codec.encode([{ ...row, raw: new Misleading(bytes.buffer) }], layout),
+      RangeError,
+    );
+  }
+}
+
 for (const layout of Object.values(Layout)) {
   const expected = encode(schema, numeric, layout);
   assert.deepEqual(codec.encode(records, layout), expected);
