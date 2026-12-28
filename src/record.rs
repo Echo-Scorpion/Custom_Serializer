@@ -117,6 +117,9 @@ pub trait Wire<'de>: Sized {
     const MODE: Mode = Mode::Required;
     const MAX_LEN: u32 = 0;
     const TAG: u32 = 0;
+    // A type with a primitive spelling may still be a custom Wire.
+    #[doc(hidden)]
+    const BUILTIN_SCALAR: bool = false;
     fn as_value(&self) -> Result<Value<'_>>;
     fn from_value(value: Value<'de>) -> Result<Self>;
     #[doc(hidden)]
@@ -185,6 +188,7 @@ macro_rules! primitive {
     ($ty:ty, $k:ident) => {
         impl<'de> Wire<'de> for $ty {
             const KIND: Kind = Kind::$k;
+            const BUILTIN_SCALAR: bool = true;
             #[inline]
             fn as_value(&self) -> Result<Value<'_>> {
                 Ok(Value::$k(*self))
@@ -363,6 +367,23 @@ pub trait Record<'de>: Sized {
             writer.cell(Self::SCHEMA.fields[i], self.field(i)?)?;
         }
         Ok(())
+    }
+
+    /// Called only for a complete fixed-width block of built-in primitives.
+    #[doc(hidden)]
+    fn fill_block(&self, _out: &mut crate::ScalarBlock<'_>) -> Result<()> {
+        Err(Error::SchemaMismatch)
+    }
+
+    /// Write a slice of required primitives, or return false without any
+    /// effects to use the ordinary per-record visitor.
+    #[doc(hidden)]
+    #[inline]
+    fn try_visit_slice<const L: u8>(
+        _rows: &[Self],
+        _writer: &mut crate::RowWriter<'_, L>,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// Select the field once for a full column.

@@ -205,7 +205,7 @@ pub(crate) fn encode<'a, R: Record<'a>, const L: u8, const N: usize>(
     if L == COLUMNAR {
         crate::columnar::encode(rows, &mut writer)?;
     }
-    if L != COLUMNAR {
+    if L != COLUMNAR && !R::try_visit_slice(rows, &mut writer)? {
         let size = const { RowSize::general(R::SCHEMA.fields) };
         for (i, row) in rows.iter().enumerate() {
             size.sample(&mut writer, start, i, rows.len())?;

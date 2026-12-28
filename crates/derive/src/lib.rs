@@ -138,6 +138,14 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let mut comparisons = Vec::new();
     let mut build = Vec::new();
     let mut writes = Vec::new();
+    // Bound the extra expansion. The Wire constants below decide eligibility
+    // even when a primitive name is shadowed, or is spelled through an alias.
+    let candidate = (2..=32).contains(&sorted.len())
+        && sorted
+            .values()
+            .all(|(_, _, _, _, adapter, _)| adapter.is_none());
+    let mut builtins = Vec::new();
+    let mut block = Vec::new();
     let mut updates = Vec::new();
     let mut cols = Vec::new();
     for (i, (fid, (key, ty, width, tag, custom, client_name))) in sorted.into_iter().enumerate() {
@@ -163,6 +171,10 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
             id: #fid, kind: #adapter::KIND, mode: #adapter::MODE, max_len: #max_len, tag: #tag
         }));
         writes.push(quote!(#adapter::write_cell(&self.#key, #field, writer)?;));
+        if candidate {
+            builtins.push(quote!(#adapter::BUILTIN_SCALAR));
+            block.push(quote!(out.cell(#field, #adapter::as_value(&self.#key)?)?;));
+        }
         cols.push(quote!(#i => {
             for row in rows {
                 #adapter::write_cell(&row.#key, #field, writer)?;
@@ -177,6 +189,29 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         updates.push(quote!(#adapter::update(&mut self.#key, reader.cell(#field)?)?;));
         build.push(quote!(#key: #adapter::from_value(reader.cell(#field)?)?));
     }
+    let bulk = candidate.then(|| quote! {
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        fn try_visit_slice<const __L: u8>(
+            rows: &[Self],
+            writer: &mut ::custom_serializer::RowWriter<'_, __L>,
+        ) -> ::custom_serializer::Result<bool> {
+            if !(#(#builtins)&&*) {
+                return ::core::result::Result::Ok(false);
+            }
+            let width = const { <Self as ::custom_serializer::Record<#lt>>::SCHEMA.fixed_width() }?;
+            writer.try_blocks(width, rows)
+        }
+
+        // Call the generated method directly in the row loop. Passing a
+        // closure hides the fixed width from the optimizer in wide records.
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        fn fill_block(&self, out: &mut ::custom_serializer::ScalarBlock<'_>)
+            -> ::custom_serializer::Result<()>
+        {
+            #(#block)*
+            ::core::result::Result::Ok(())
+        }
+    });
     let hint = preferred.map(|layout| {
         quote!(
             const PREFERRED: ::custom_serializer::Layout = ::custom_serializer::Layout::#layout;
@@ -213,9 +248,16 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 &self,
                 writer: &mut ::custom_serializer::RowWriter<'_, __L>,
             ) -> ::custom_serializer::Result<()> {
+                if <Self as ::custom_serializer::Record<#lt>>::try_visit_slice(
+                    ::core::slice::from_ref(self), writer,
+                )? {
+                    return ::core::result::Result::Ok(());
+                }
                 #(#writes)*
                 ::core::result::Result::Ok(())
             }
+
+            #bulk
 
             #[inline]
             fn visit_column<const __L: u8>(

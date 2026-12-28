@@ -28,6 +28,8 @@ pub use rows::{FrameRows, PreparedBatch, RowIndex, RowSegment, RowSelection, Row
 #[cfg(feature = "serde")]
 mod serde_support;
 mod slot;
+#[doc(hidden)]
+pub use slot::ScalarBlock;
 mod stream;
 pub use stream::FrameReader;
 mod wire;
