@@ -12,6 +12,7 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 - Opt into a one-stream TypeScript receiver that recognizes an identical complete reply and protects retained rows and byte fields. Delta replay remains invalid.
 - Use a Python receiver to accept exact repeats and copy independent row dictionaries for all or part of a verified snapshot.
 - Send authorized page and snapshot selections to blocking Rust writers with bounded vectored I/O. Indexed reads now advance before running adapters, even when skipping backward.
+- Retain a Rust row directory after releasing a General or Compact frame. Rebuild a page or snapshot with one verified range read from an application-owned store.
 - Compare pairs of Rust studies in an offline report. Check exact median and p95 gains against JSON, Postcard and matching ownership controls.
 
 ## Private preview · 0.2.0

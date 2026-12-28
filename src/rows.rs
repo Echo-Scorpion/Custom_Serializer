@@ -3,7 +3,7 @@ mod index;
 mod write;
 #[cfg(feature = "delta")]
 pub use index::PreparedDelta;
-pub use index::{FrameRows, PreparedBatch, RowIndex, RowSegment, RowSelection};
+pub use index::{FrameRows, PreparedBatch, RowDirectory, RowIndex, RowSegment, RowSelection};
 
 /// A fallible, forward-only scan of one frame, created with [`crate::rows`].
 ///

@@ -24,7 +24,7 @@ mod record;
 mod rows;
 #[cfg(feature = "delta")]
 pub use rows::PreparedDelta;
-pub use rows::{FrameRows, PreparedBatch, RowIndex, RowSegment, RowSelection, Rows};
+pub use rows::{FrameRows, PreparedBatch, RowDirectory, RowIndex, RowSegment, RowSelection, Rows};
 #[cfg(feature = "serde")]
 mod serde_support;
 mod slot;

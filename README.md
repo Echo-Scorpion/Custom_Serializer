@@ -63,6 +63,8 @@ For a lookup inside a larger batch, `Fixed::index::<Part>(&bytes)?.get(i)?` chec
 
 For repeated reads of variable-width rows, `General::index` and `Compact::index` check the entire frame once. They keep four bytes of offsets per record and let a relay copy a page into another frame without serializing values again. For a single pass, try `rows::<Part>(&bytes)?.finish()?` to check all records with bounded storage. See the [Rust API guide](docs/api.md#look-up-a-record-or-forward-a-range).
 
+If an immutable store can verify a byte range, [keep a row directory](docs/api.md#read-a-page-from-external-storage) after releasing the original General or Compact frame. Read a page with one request for its exact payload. The host verifies access and content on each request.
+
 All layouts support `encode_into`. It replaces a vector's contents while retaining usable capacity. A failed write clears the destination. For page refreshes, `custom_serializer::decode_into(&bytes, &mut rows)` or `General::decode_into(&bytes, &mut rows)` can reuse existing `String` and `Vec<u8>` storage. Errors clear the entire destination. To preserve a previous page, decode separately and swap on success. Call `custom_serializer::decode::<Part>(&frame)` to dispatch from a checked layout ID. Use a layout-specific reader to reject other formats.
 
 Enable `bindings` and call `Bindings::for_record::<Part>()?` to generate a Python TypedDict, TypeScript declarations, and checked named clients from a Rust record. Applications using numeric field IDs can still export `General::encode::<Part>(&[])?` as a trusted template. See the [client guide](bindings/README.md).

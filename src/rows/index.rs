@@ -3,6 +3,40 @@ use super::Rows;
 use crate::{wire, Error, General, Limits, Record, Result};
 use std::ops::Range;
 
+mod directory;
+pub use directory::RowDirectory;
+
+fn row_offset(ends: &[u32], i: usize) -> usize {
+    if i == 0 {
+        0
+    } else {
+        ends[i - 1] as usize
+    }
+}
+
+fn row_span(ends: &[u32], rows: &Range<usize>) -> Result<Range<usize>> {
+    if rows.start > rows.end || rows.end > ends.len() {
+        return Err(Error::Invalid("row range"));
+    }
+    Ok(row_offset(ends, rows.start)..row_offset(ends, rows.end))
+}
+
+fn append_header(
+    out: &mut Vec<u8>,
+    source: &[u8],
+    count: [u8; 4],
+    payload: [u8; 4],
+    prefix: Option<&[u8; 20]>,
+) {
+    if let Some(prefix) = prefix {
+        out.extend_from_slice(prefix);
+    }
+    let header = out.len();
+    out.extend_from_slice(source);
+    out[header + 16..header + 20].copy_from_slice(&count);
+    out[header + 20..header + 24].copy_from_slice(&payload);
+}
+
 /// A fully checked General or Compact frame with one 32-bit end offset per row.
 ///
 /// Creating the index decodes and discards every row once. A subsequent lookup
@@ -641,21 +675,14 @@ impl<'a> FrameRows<'a> {
 
     /// Select a checked half-open range in constant time, including an empty page.
     pub fn select_range(self, range: Range<usize>) -> Result<RowSelection<'a>> {
-        if range.start > range.end || range.end > self.ends.len() {
-            return Err(Error::Invalid("row range"));
-        }
         // A subset of a checked source cannot exceed its row or cell limits.
-        let size = self.offset(range.end) - self.offset(range.start);
+        let size = row_span(self.ends, &range)?.len();
         let count = wire::len32(range.len())?;
         self.selection(Runs::Range(range), count, size)
     }
 
     fn offset(&self, i: usize) -> usize {
-        if i == 0 {
-            0
-        } else {
-            self.ends[i - 1] as usize
-        }
+        row_offset(self.ends, i)
     }
 
     /// Select authorized row positions in caller order, including repeats.
@@ -882,13 +909,13 @@ impl<'a> RowSelection<'a> {
     }
 
     fn append_reserved(&self, out: &mut Vec<u8>) {
-        if let Some(prefix) = &self.prefix {
-            out.extend_from_slice(prefix);
-        }
-        let header = out.len();
-        out.extend_from_slice(self.source.header);
-        out[header + 16..header + 20].copy_from_slice(&self.count);
-        out[header + 20..header + 24].copy_from_slice(&self.payload);
+        append_header(
+            out,
+            self.source.header,
+            self.count,
+            self.payload,
+            self.prefix.as_ref(),
+        );
         for part in self.body_segments() {
             out.extend_from_slice(part.bytes);
         }

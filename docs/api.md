@@ -291,6 +291,40 @@ assert_eq!(response, General::encode(&[Product { id: 20 }])?);
 
 `RowIndex::view` and `PreparedBatch::view` supply the same `FrameRows` interface. A view borrows the complete source. Forward only the authorized selection. If the frame must outlive a temporary buffer, use `prepare_frame` to retain a checked copy. When the caller already owns a vector it can give up, `prepare_owned_frame` keeps that allocation. Charge its entire capacity against the retention budget. Decoding limits apply to the length of the supplied frame.
 
+## Read a page from external storage
+
+When an immutable store can verify byte ranges, persist the exact General or Compact frame and keep a [`RowDirectory`] in the application. Consume a prepared batch with `into_directory(source)` to reuse its offsets, or call `view().directory(source)` on a checked index to copy them. Either way the original frame can leave memory. The directory retains its schema header and four bytes per row. `allocated_bytes()` counts both buffers including spare capacity. Budget the source handle, storage metadata, cache, fetch result and output separately.
+
+```rust
+use custom_serializer::{General, Record};
+#[derive(Record)]
+#[record(id = 72, version = 1)]
+struct Slot {
+    #[field(id = 1)]
+    stock: u32,
+}
+
+let batch = General::prepare(&[Slot { stock: 3 }, Slot { stock: 8 }])?;
+// An immutable in-memory store stands in for a versioned object store.
+let object = ("shelf A", 42_u64);
+let stored = batch.as_bytes().to_vec();
+let directory = batch.into_directory(object)?;
+let mut page = Vec::new();
+let allowed = Some(object);
+directory.try_read_into(1..2, &mut page, |source, span| {
+    if allowed.as_ref() != Some(source) || *source != object {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+    }
+    Ok::<_, Box<dyn std::error::Error>>(&stored[span])
+})?;
+assert_eq!(General::decode_one::<Slot>(&page)?.stock, 8);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The host must check current access to the selection and verify the source identity, revision, coordinates and bytes on every read. Replace the directory when the source changes. Protect the directory itself, since row lengths and counts can be sensitive. A short or long response fails. Substituting the same number of bytes from another object can pass length and decoding checks. Only use a store that guarantees the exact range you requested, including on cache hits.
+
+`source_range(start..end)` gives a half-open byte range from the start of the bare frame. It skips the schema header. Both `try_read_into` and, with `delta`, `try_read_snapshot_into(stream, revision, rows, &mut page, fetch)` call the host once, including for an empty page. They reject bad positions and size limits before I/O. An error or unwind clears the output. Check the returned frame with the ordinary reader. Assign the snapshot stream to the exact authorized order of this page.
+
 ## Read large responses a row at a time
 
 `rows::<T>(&frame)` validates the envelope first. It then decodes one record per call and borrows text or bytes from the frame. General, Fixed and Compact need no row vector. Columnar keeps one cursor per field. Use `rows_with_limits` to bound the whole frame while allowing just one record's worth of row storage. If you keep every result, your collection will still need memory for those records.
