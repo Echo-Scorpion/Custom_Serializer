@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import tempfile
 from collections import defaultdict
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
@@ -22,6 +23,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 CALLS_PER_SAMPLE = {"1": 96, "16": 8}
 CODECS = ("json", "postcard", "general", "compact", "columnar", "fixed")
+CONTROLS = frozenset(("json", "postcard", "copy_frame", "clone_rows", "decoded"))
 OWNERS = ("borrow", "owned", "inline")
 TRANSFERS = (
     "json",
@@ -272,6 +274,16 @@ def load_samples(path):
     return data, sizes
 
 
+@dataclass(frozen=True)
+class ProcessTimes:
+    """One study. Keep raw integer durations grouped by case and process."""
+
+    sizes: dict
+    medians: dict
+    highs: dict
+    counts: dict
+
+
 def process_times(path, *, seen=None):
     """Check raw samples and retain each process's integer batch timings."""
     data, sizes = load_samples(path)
@@ -299,14 +311,16 @@ def process_times(path, *, seen=None):
         for trial in trials:
             record_run(seen, ((key, series[trial]) for key, series in data.items()))
 
-    return sizes, medians, highs
+    counts = {key: len(series[1]) for key, series in data.items()}
+    return ProcessTimes(sizes, medians, highs, counts)
 
 
 def summarize(path, *, seen=None):
-    yield from summarize_times(*process_times(path, seen=seen))
+    yield from summarize_times(process_times(path, seen=seen))
 
 
-def summarize_times(sizes, medians, highs):
+def summarize_times(times):
+    sizes, medians, highs = times.sizes, times.medians, times.highs
     median = statistics.median
     trials = set(next(iter(medians.values())))
     for key in medians:
@@ -435,7 +449,7 @@ def verified_study(folder, *, seen=None):
     times = process_times(
         folder / "samples.csv.gz", seen=set() if seen is None else seen
     )
-    rows = list(summarize_times(*times))
+    rows = list(summarize_times(times))
     if csv_text(rows) != (folder / "summary.csv").read_text(encoding="ascii"):
         raise ValueError("summary disagrees with samples")
     return rows, times
@@ -464,7 +478,7 @@ def compare(first, second):
             raise ValueError("different trial counts in the two studies")
         if left["bytes"] != right["bytes"]:
             raise ValueError("different payload sizes in the two studies")
-        if codec in ("json", "postcard", "copy_frame", "clone_rows", "decoded"):
+        if codec in CONTROLS:
             continue
         group = model if model in ("update", "index", "validation") else "codec"
         if model in ("pages", "revisions", "exclusive"):

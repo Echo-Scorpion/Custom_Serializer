@@ -159,7 +159,7 @@ function summary(row) {
   const met = [0, 1].map(i => refs.every(d => d.pass[i]));
   return { row, refs, gain, met, floor: Math.min(...gain) };
 }
-function inspector(values, ref, index, runs) {
+function inspector(values, ref, index, runs, samples) {
   const part = node("div");
   part.append(node("h3", index === 0 ? "Study A" : "Study B"));
   const table = node("table");
@@ -178,6 +178,7 @@ function inspector(values, ref, index, runs) {
   for (const i of [0, 1]) row.insertCell().append(number(ref.gain[i], ref.pass[i]));
   row.insertCell();
   part.append(table);
+  if (samples) part.append(node("p", samples + " samples per process"));
   if (ref.runs) part.append(node("p", "Runs at 10× · median " + ref.runs[0] + "/" + runs + " · p95 " + ref.runs[1] + "/" + runs));
   return part;
 }
@@ -192,6 +193,10 @@ function draw() {
     " at or above 10× on both median and p95");
   byId("subtitle").textContent = "Median ≥ 10× in " + list.filter(x => x.met[0]).length +
     " · p95 ≥ 10× in " + list.filter(x => x.met[1]).length;
+  if (panel.quick) {
+    byId("headline").textContent = "Quick check";
+    byId("subtitle").textContent = "11 samples per process · p95 is the maximum. Use full runs to assess the 10× target.";
+  }
   const xs = list.flatMap(x => x.gain);
   const lo = Math.min(-.35, Math.floor(Math.min(...xs.map(x => Math.log10(x)))));
   const hi = Math.max(1.3, Math.ceil(Math.max(...xs.map(x => Math.log10(x)))));
@@ -215,7 +220,8 @@ function draw() {
     const task = label(row.task).replace(/^(direct|vector) (\d+)$/, "$1 read · sample $2");
     const title = node("span", task.charAt(0).toUpperCase() + task.slice(1), "case");
     const unit = row.n === 1 ? (panel.singular || "row") : (panel.unit || "rows");
-    title.append(node("small", label(row.variant) + " · " + num(row.n) + " " + unit));
+    const selection = row.selected ? " · " + num(row.selected) + " returned" : "";
+    title.append(node("small", label(row.variant) + " · " + num(row.n) + " " + unit + selection));
     const plot = node("span", null, "track");
     plot.setAttribute("aria-hidden", "true");
     place(plot, 1, "rule");
@@ -227,7 +233,7 @@ function draw() {
     group.addEventListener("toggle", () => {
       if (group.open && group.children.length === 1) {
         const detail = node("div", null, "bench samples");
-        row.values.forEach((values, i) => detail.append(inspector(values, refs[i], i, panel.runs)));
+        row.values.forEach((values, i) => detail.append(inspector(values, refs[i], i, panel.runs, row.samples || panel.samples)));
         group.append(detail);
       }
     });

@@ -14,6 +14,8 @@ Open the result locally. It works offline. Change the control to Postcard to see
 
 A row clears the target when **both** studies reach 10× for the median and p95 ratios. The two dots show the lower result for each measure separately. A lower result below 1× means the control was faster in at least one study. Expand a row to inspect both measurements, byte counts and how often the gain reached 10× in individual processes. The targets use exact ratios of raw batch durations, with calls per batch accounted for before comparisons. The times shown separately can have different middle processes, so dividing the displayed times can give a different result. The p95 describes the distribution of timed batches within each process.
 
+For index tests, the size selector refers to source rows. A lookup returns one record. Page operations return at most the last 16. The byte count covers the indexed input for a lookup and the emitted frame for a page. Expand a case to check the samples per process. In a quick check with 11 samples the nearest-rank p95 is the maximum, so use full studies for decisions about the target.
+
 Use another `--pair` for each nonoverlapping Rust study. Timings from different releases remain historical evidence. Run both sides on the same machine, compiler and revision to measure a new release. The report rejects mismatched trial counts, different payload sizes, edited summaries, repeated samples and overlapping workload groups. It cannot verify which compiler, machine or binary produced a CSV. The pilot uses a different measurement format and has [its own verifier](pilot.md).
 
 ## Checking a complete frame

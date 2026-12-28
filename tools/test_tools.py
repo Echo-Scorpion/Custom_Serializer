@@ -636,11 +636,23 @@ class Evidence(unittest.TestCase):
             self.assertEqual(row["runs_ge10"], int(expected == 10))
             self.assertEqual(row["p95_ge10"], int(expected == 10))
 
+    def write_study(self, folder, records):
+        folder.mkdir()
+        with gzip.open(folder / "samples.csv.gz", "wt", newline="") as out:
+            w = csv.writer(out)
+            w.writerow(
+                "trial ownership rows operation codec bytes batch iteration ns".split()
+            )
+            w.writerows(records)
+        (folder / "summary.csv").write_text(
+            bench.csv_text(self.report(records)), encoding="ascii"
+        )
+        return folder
+
     def test_offline_report_keeps_exact_gates_and_checks_both_raw_studies(self):
         from tools import report
 
         def write(folder, json_ns, postcard_tail):
-            folder.mkdir()
             records = list(self.samples())
             for row in records:
                 row[-1] = {"json": json_ns, "postcard": 1000000}.get(row[4], 100000)
@@ -648,16 +660,7 @@ class Evidence(unittest.TestCase):
                     row[-1] = postcard_tail
                 if row[4] == "general" and row[-2] == 10:
                     row[-1] = 200000
-            with gzip.open(folder / "samples.csv.gz", "wt", newline="") as out:
-                w = csv.writer(out)
-                w.writerow(
-                    "trial ownership rows operation codec bytes batch iteration ns".split()
-                )
-                w.writerows(records)
-            (folder / "summary.csv").write_text(
-                bench.csv_text(self.report(records)), encoding="ascii"
-            )
-            return folder
+            return self.write_study(folder, records)
 
         with tempfile.TemporaryDirectory() as root:
             a = write(Path(root) / "a", 1000000, 2000000)
@@ -665,6 +668,8 @@ class Evidence(unittest.TestCase):
             panels = report.pairs([(a, b)])
             rows = [row for p in panels for row in p["rows"]]
             self.assertEqual(len(rows), 74)
+            self.assertTrue(all(panel["quick"] for panel in panels))
+            self.assertTrue(all(row["samples"] == 11 for row in rows))
             self.assertFalse(
                 any(r["variant"] in ("copy_frame", "clone_rows") for r in rows)
             )
@@ -810,6 +815,27 @@ class Evidence(unittest.TestCase):
         self.assertEqual(paired["index", "all"], (48, 48, 48, 48))
         with self.assertRaisesRegex(ValueError, "index"):
             self.report(records(True))
+
+        from tools import report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write_study(Path(tmp) / "a", list(records()))
+            repeat = list(records())
+            for trial in repeat:
+                trial[-1] += 1
+            b = self.write_study(Path(tmp) / "b", repeat)
+            (panel,) = report.pairs([(a, b)])
+            self.assertFalse(panel["quick"])
+            self.assertEqual(panel["unit"], "source rows")
+            for row in panel["rows"]:
+                n = row["n"]
+                self.assertEqual(row["samples"], 51 if n == 4096 else 101)
+                if row["task"] in ("page", "serialize_page"):
+                    self.assertEqual(row["selected"], min(n, 16))
+                elif row["task"] == "lookup":
+                    self.assertEqual(row["selected"], 1)
+                else:
+                    self.assertNotIn("selected", row)
 
     def test_batched_threshold_is_checked_before_per_call_rounding(self):
         # Dividing both numbers by 96 first would give 9.999999999999998.

@@ -12,13 +12,12 @@ else:
     import bench
     from evidence import typical
 
-EXCLUDED = {"clone_rows", "copy_frame", "decoded", "json", "postcard"}
 DESCRIPTIONS = {
     "validation": "Consume the complete valid payload. Integer-only records can be checked by width. Offsets also builds an index.",
     "pages": "Capture includes preparation. Select and replace reuse a prepared batch. Fresh and rebuild use the ordinary encoder.",
     "exclusive": "Mutate and apply edit one owner’s batch. Staged and apply start with a prepared patch. Discovery is excluded.",
     "revisions": "Compare revision messages from ordinary records and prepared inputs with the same changed positions.",
-    "index": "Lookup and page reuse the index. Build includes the initial scan. The retained vector lookup is a separate memory tradeoff.",
+    "index": "Lookup reads one record from the indexed input. Page and serialize page return the last 16 records or fewer. Bytes show the input for lookup and the output for pages.",
     "update": "JSON and Postcard send full replacements. Known deltas begin with a list of changed positions.",
     "scan": "Aggregate quantities without materializing all rows. This test has no Postcard control.",
     "inline": "Inline strings use a fixed capacity. Keep these results separate from heap-owned and borrowed text.",
@@ -28,18 +27,16 @@ DESCRIPTIONS = {
 
 
 def values(times, key):
-    sizes, medians, highs = times
     return [
         *(
             float(typical(list(d[key].values())) / bench.calls(key))
-            for d in (medians, highs)
+            for d in (times.medians, times.highs)
         ),
-        sizes[key],
+        times.sizes[key],
     ]
 
 
 def reference(times, key, control):
-    _, medians, highs = times
     # Divide within each process before combining runs. Never take the
     # ratio of two independently rounded summaries to determine a pass.
     ratios = [
@@ -47,7 +44,7 @@ def reference(times, key, control):
             Fraction(total * bench.calls(key), data[key][trial] * bench.calls(control))
             for trial, total in data[control].items()
         ]
-        for data in (medians, highs)
+        for data in (times.medians, times.highs)
     ]
     gains = [typical(samples) for samples in ratios]
     return {
@@ -86,12 +83,15 @@ def pairs(inputs):
         left, a = bench.verified_study(first, seen=seen)
         right, b = bench.verified_study(second, seen=seen)
         bench.compare(left, right)
-        keys = a[0].keys()
+        keys = a.sizes.keys()
+        if a.counts != b.counts:
+            raise ValueError("different sample counts")
+        quick = set(a.counts.values()) == {11}
         sweep = all(k[0] == "update" for k in keys)
         groups = {}
         for key in sorted(keys):
             scope, n, task, variant = key
-            if variant in EXCLUDED:
+            if variant in bench.CONTROLS:
                 continue
             title = scope.capitalize()
             if task.startswith(("direct_", "vector_")):
@@ -103,12 +103,17 @@ def pairs(inputs):
             panel = groups.setdefault(
                 title,
                 dict(
-                    title=title, note=DESCRIPTIONS[scope], runs=left[0]["runs"], rows=[]
+                    title=title,
+                    note=DESCRIPTIONS[scope],
+                    runs=left[0]["runs"],
+                    quick=quick,
+                    rows=[],
                 ),
             )
             panel["rows"].append(
                 {
                     "task": task,
+                    "samples": a.counts[key],
                     "n": int(n),
                     "variant": variant,
                     "values": [values(data, key) for data in (a, b)],
@@ -118,6 +123,12 @@ def pairs(inputs):
                     },
                 }
             )
+            if scope == "index":
+                panel.update(unit="source rows", singular="source row")
+                if task in ("page", "serialize_page", "lookup"):
+                    panel["rows"][-1]["selected"] = (
+                        1 if task == "lookup" else min(16, int(n))
+                    )
         panels.update(groups)
     if not panels:
         raise ValueError("at least one pair is required")
