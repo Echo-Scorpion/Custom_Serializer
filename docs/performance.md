@@ -2,6 +2,21 @@
 
 The target is at least 10× for each operation against a named baseline. Track each size and ownership model separately. Faster serialization alone cannot establish the time to query, transfer and display a page.
 
+## Checking a complete frame
+
+Run `python tools/bench.py --validation --runs 10 --output target/validation-a` twice with distinct output directories. Compare them with `python tools/bench.py --compare target/validation-a target/validation-b`. This measures a count after consuming an entire valid message, including its length checks. It excludes network transport, identity verification, record retention and authorization. The mixed case uses the standard 15 fields. The other three cases isolate required integers, finite doubles and boolean flags.
+
+| Reader | What the timed call does |
+| --- | --- |
+| `json` and `postcard` | Visit the typed sequence and check the remainder without building a vector. Mixed text borrows the input. |
+| `general` | Walk the typed General reader, discarding each row. |
+| `dynamic` | Run the template callback once per row with a reusable array of cells. |
+| `check` | Validate the complete General frame against a previously checked template. |
+| `offsets` | Also fill a reusable offset vector for later selections. |
+| `compile` | Compile the trusted empty frame inside each timed call, then validate. |
+
+The controls use their native rules on the same valid records. They do not carry the General descriptors or impose every adapter and width rule. For an all-integer record with no presence tags, the header and body length prove wire validity. No array scan is necessary. An offsets request still records every boundary. Floats, booleans, tags and text require inspecting the values. This distinction matters when interpreting ratios. `typed_x` and `typed_p95_x` compare with the typed General reader. `speedup` compares with JSON and `postcard_x` compares with Postcard. A factor above one favors the measured reader.
+
 ## Measuring exclusive updates
 
 Use `python tools/bench.py --exclusive --runs 10 --output target/edits` and verify with `python tools/bench.py --verify target/edits`. Repeat with a new directory and use `--compare` on both. The benchmark alternates two revisions and checks all bytes in both directions against ordinary encoding. JSON and Postcard keep their own encoded rows and offsets and can also overwrite equal-width rows. The operation excludes discovery of changed positions, transfer and rendering.

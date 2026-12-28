@@ -19,7 +19,7 @@ name = "serializer-pages"
 path = "src/pages.rs"
 
 [dependencies]
-custom-serializer = { path = "..", features = ["serde"] }
+custom-serializer = { path = "..", features = ["serde", "bindings"] }
 serde = { version = "1.0.228", features = ["derive"] }
 # Enable Serde's field reuse for a like-for-like page refresh baseline.
 serde_derive = { version = "1.0.228", features = ["deserialize_in_place"] }

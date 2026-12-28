@@ -78,6 +78,8 @@ impl Study {
 
     pub(super) fn time(&self, count: usize, ownership: &str, op: &str, mut cases: Vec<Timed<'_>>) {
         let batch = match count {
+            2.. if ownership == "validation" && op == "ledger" => 32,
+            2..=500 if ownership == "validation" => 8,
             _ if ownership == "exclusive" && op.contains("_sparse_") => 8,
             _ if ownership == "exclusive" && op.contains("_tenth_") => 4,
             _ if ownership == "revisions" && op.ends_with("_none") => 96,

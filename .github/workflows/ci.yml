@@ -94,6 +94,10 @@ jobs:
           python tools/bench.py --verify target/revisions-smoke
           python tools/bench.py --exclusive --runs 1 --output target/exclusive-smoke
           python tools/bench.py --verify target/exclusive-smoke
+      - name: Check complete frames with typed and dynamic readers
+        run: |
+          python tools/bench.py --validation --runs 1 --output target/validation-smoke
+          python tools/bench.py --verify target/validation-smoke
       - run: python tools/interop.py --typecheck
       - name: Rehearse a portable distribution
         run: python tools/build.py --fast-json --browser chrome --output target/portable

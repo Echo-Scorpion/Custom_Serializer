@@ -43,6 +43,21 @@ def index_cases():
         yield "index", count, "lookup", "decoded"
 
 
+def validation_cases():
+    for n in ("1", "200", "500", "4096"):
+        for shape in ("mixed", "ledger", "floats", "flags"):
+            for codec in (
+                "json",
+                "postcard",
+                "general",
+                "dynamic",
+                "check",
+                "offsets",
+                "compile",
+            ):
+                yield "validation", n, shape, codec
+
+
 def page_cases():
     for n in ("1", "200", "500", "4096"):
         changes = ("all",) if n == "1" else ("sparse", "tenth", "all")
@@ -86,6 +101,10 @@ def fresh_page(operation):
 
 
 def calls(key):
+    if key[0] == "validation" and key[1] != "1":
+        if key[2] == "ledger":
+            return 32
+        return 1 if key[1] == "4096" else 8
     if key[0] == "exclusive" and key[1] != "1":
         return {"sparse": 8, "tenth": 4, "all": 1}[key[2].split("_")[1]]
     if key[0] == "revisions" and key[1] != "1":
@@ -178,7 +197,9 @@ def load_samples(path):
     counts = {key[1] for key in data}
     sweep = all(key[0] == "update" for key in data)
     quick = counts == {"200"} and not sweep
-    if all(key[0] == "index" for key in data):
+    if all(key[0] == "validation" for key in data):
+        cases = validation_cases()
+    elif all(key[0] == "index" for key in data):
         cases = index_cases()
     elif all(key[0] == "pages" for key in data):
         cases = page_cases()
@@ -212,6 +233,9 @@ def load_samples(path):
                 and sizes[key] != sizes[(*key[:2], "capture", key[3])]
             ):
                 raise ValueError("inconsistent prepared page lengths")
+        if key[0] == "validation" and key[3] not in ("json", "postcard"):
+            if sizes[key] != sizes[(*key[:3], "general")]:
+                raise ValueError("validation paths read different General frames")
         if key[0] == "index" and key[3] != "decoded":
             page = key[2] in ("page", "serialize_page")
             full = sizes[("index", key[1], "build", key[3])]
@@ -283,6 +307,16 @@ def summarize(path, *, seen=None):
         post = medians.get((*key[:3], "postcard"))
         post_gain = median(post[t] / medians[key][t] for t in trials) if post else None
         extra = {}
+        if key[0] == "validation" and key[3] not in ("json", "postcard"):
+            typed = (*key[:3], "general")
+            extra["typed_x"] = round(
+                median(medians[typed][t] / medians[key][t] for t in trials), 4
+            )
+            extra["typed_p95_x"] = round(
+                median(highs[typed][t] / highs[key][t] for t in trials), 4
+            )
+        elif key[0] == "validation":
+            extra = dict(typed_x="", typed_p95_x="")
         if key[0] in ("pages", "revisions", "exclusive"):
             ref = (*key[:2], fresh_page(key[2]))
 
@@ -327,6 +361,7 @@ def summarize(path, *, seen=None):
 
 def run(folder, runs, workload, offline):
     name = {
+        "--validation": "serializer-index",
         "--single": "serializer-single",
         "--index": "serializer-index",
         "--pages": "serializer-pages",
@@ -416,7 +451,7 @@ def compare(first, second):
             raise ValueError("different payload sizes in the two studies")
         if codec in ("json", "postcard", "copy_frame", "clone_rows", "decoded"):
             continue
-        group = model if model in ("update", "index") else "codec"
+        group = model if model in ("update", "index", "validation") else "codec"
         if model in ("pages", "revisions", "exclusive"):
             group = model + "_" + operation.split("_")[0]
         if operation.startswith(("direct_", "vector_")):
@@ -441,6 +476,7 @@ def print_comparison(first, second):
         "direct",
         "vector",
         "index",
+        "validation",
         "pages_capture",
         "pages_fresh",
         "pages_select",
@@ -462,6 +498,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--validation",
+        dest="workload",
+        action="store_const",
+        const="--validation",
+        help="Check full General frames with and without a prepared row index",
+    )
     workload.add_argument(
         "--exclusive",
         dest="workload",

@@ -491,6 +491,35 @@ class Conformance(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_validation_gates_pair_equal_frames_without_charging_a_row_index_twice(
+        self,
+    ):
+        records = []
+        for key in bench.validation_cases():
+            model, count, op, codec = key
+            for index in range(51 if count == "4096" else 101):
+                ns = {"json": 500, "postcard": 200, "general": 100}.get(codec, 50)
+                size = {"json": 350, "postcard": 73}.get(codec, 133)
+                records.append(
+                    [1, model, count, op, codec, size, bench.calls(key), index, ns]
+                )
+        rows = self.report(records)
+        self.assertEqual(len(rows), 112)
+        paired = bench.compare(rows, rows)
+        self.assertEqual(paired["validation", "all"], (80, 64, 64, 64))
+        for row in rows:
+            if row["codec"] == "check":
+                self.assertEqual(row["typed_x"], 2)
+                self.assertEqual(row["typed_p95_x"], 2)
+                self.assertEqual(row["postcard_x"], 4)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.report(records[:-1])
+        for row in records:
+            if row[3] == "mixed" and row[4] == "check":
+                row[5] += 1
+        with self.assertRaisesRegex(ValueError, "validation"):
+            self.report(records)
+
     def test_exclusive_gates_distinguish_prepared_patches_and_row_width_changes(self):
         records = []
         for key in bench.exclusive_cases():
