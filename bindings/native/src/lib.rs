@@ -1,7 +1,7 @@
 //! Schema-driven row conversion. The core crate owns the wire format.
 use custom_serializer::{
-    Cells, Checkpoint, ColumnData, ColumnInput, Error, Kind, Limits, PreparedBatch, RowSelection,
-    Template, Value,
+    Cells, Checkpoint, ColumnData, ColumnInput, Error, Kind, Limits, Mode, PreparedBatch,
+    RowSelection, Template, Value,
 };
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -69,8 +69,25 @@ fn emit<const L: u8>(
 struct Codec {
     template: Template,
     names: Vec<Py<PyString>>,
+    complete: Option<CompleteRow>,
     integer_inputs: Vec<bool>,
     spare: Mutex<Vec<u8>>,
+}
+
+// Cloning a dictionary with the right keys avoids growing it several times.
+// Never delete keys from a copy for a sparse row. This would retain space
+// for all omitted entries and penalize small lookups.
+struct CompleteRow {
+    prototype: Py<PyDict>,
+    optional: Vec<usize>,
+}
+
+impl CompleteRow {
+    fn includes_all(&self, values: &[Value<'_>]) -> bool {
+        self.optional
+            .iter()
+            .all(|&i| !matches!(values[i], Value::Missing))
+    }
 }
 
 #[pyclass(frozen)]
@@ -358,11 +375,19 @@ impl Codec {
             .ok_or_else(|| PyValueError::new_err("short frame"))?;
         let rows = PyList::empty(py);
         let visit = |values: &[Value<'_>]| -> Result<(), Failure> {
-            let row = PyDict::new(py);
+            let complete = self
+                .complete
+                .as_ref()
+                .filter(|row| row.includes_all(values));
+            let row = match complete {
+                Some(row) => row.prototype.bind(py).copy()?,
+                None => PyDict::new(py),
+            };
             for (key, &value) in self.names.iter().zip(values) {
                 let key = key.bind(py);
                 match value {
                     Value::Missing => continue,
+                    Value::Null if complete.is_some() => continue,
                     Value::Null => row.set_item(key, py.None()),
                     Value::U8(n) => row.set_item(key, n),
                     Value::U16(n) => row.set_item(key, n),
@@ -439,13 +464,32 @@ impl Codec {
         {
             return Err(PyValueError::new_err("invalid names"));
         }
-        let names = names
+        let names: Vec<_> = names
             .iter()
             .map(|name| PyString::intern(py, name).unbind())
             .collect();
+        // Small dicts fit the initial allocation. The first growth point
+        // (six entries) also separated wins and losses in paired trials.
+        let complete = if names.len() >= 6 {
+            let prototype = PyDict::new(py);
+            let mut optional = Vec::new();
+            for (i, name) in names.iter().enumerate() {
+                prototype.set_item(name.bind(py), py.None())?;
+                if template.fields()[i].mode == Mode::Optional {
+                    optional.push(i);
+                }
+            }
+            Some(CompleteRow {
+                prototype: prototype.unbind(),
+                optional,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             template,
             names,
+            complete,
             integer_inputs,
             spare: Mutex::new(Vec::new()),
         })

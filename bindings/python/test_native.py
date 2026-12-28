@@ -331,6 +331,39 @@ class NativeCodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.encode([GOOD] * 100_001)
 
+    def test_each_decoded_record_owns_its_keys_and_preserves_omissions(self):
+        import math
+
+        for width in (5, 6, 10, 11, 22, 64):
+            fields = FIELDS[:width] + tuple(
+                Field(i + 1, Kind.U32, Mode.OPTIONAL) for i in range(6, width)
+            )
+            names = NAMES[:width] + tuple(f"k{i}" for i in range(6, width))
+            template = encode(Schema(812, 1, fields), [])
+            codec = NamedCodec(template, names, backend="native")
+            portable = codec.with_backend("portable")
+            full = {**GOOD, "bytes": b"raw"}
+            complete = {k: full[k] if k in full else i for i, k in enumerate(names)}
+            only_required = {k: GOOD[k] for k in names if k in GOOD}
+            explicit = {k: complete[k] if k in GOOD else None for k in names}
+            rows = [complete, only_required, explicit, complete]
+            for layout in (Layout.GENERAL, Layout.COMPACT):
+                frame = portable.encode(rows, layout)
+                read = codec.decode(frame)
+                self.assertEqual(read, rows)
+                for result, expected in zip(read, rows, strict=True):
+                    self.assertIs(type(result), dict)
+                    self.assertEqual(tuple(result), tuple(expected))
+                    self.assertEqual(math.copysign(1, result["rating"]), -1)
+                read[0].clear()
+                read[1]["bytes"] = b"new"
+                del read[2]["bytes"]
+                self.assertEqual(read[-1], complete)
+                with self.assertRaises(ValueError):
+                    codec.decode(frame[:-1])
+                self.assertEqual(codec.decode(frame), rows)
+                self.assertEqual(codec.encode(codec.decode(frame), layout), frame)
+
     def test_reader_agrees_on_every_bit_change_and_recovery(self):
         native = NamedCodec(TEMPLATE, NAMES, backend="native")
         portable = native.with_backend("portable")
