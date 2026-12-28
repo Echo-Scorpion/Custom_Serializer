@@ -282,6 +282,15 @@ pub(crate) fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
 pub(crate) fn word(data: &mut &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
 }
+
+// Checkpoint checks can reject a mismatched count before allocating any
+// rows. A matching number still requires validation of the whole frame.
+#[cfg(feature = "delta")]
+pub(crate) fn declared_count(frame: &[u8]) -> Result<usize> {
+    let mut count = frame.get(16..).ok_or(Error::Truncated)?;
+    Ok(word(&mut count)? as usize)
+}
+
 // The ends cover every byte when N <= len <= 2N. Evaluate both short
 // comparisons so the compiler can use fixed-width loads for common labels.
 #[cfg_attr(not(debug_assertions), inline(always))]

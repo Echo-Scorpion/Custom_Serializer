@@ -24,10 +24,8 @@ pub(super) fn envelope(stream: u64, mut bytes: &[u8], limits: Limits) -> Result<
 
 pub(super) fn recovery(current: Checkpoint, bytes: &[u8], limits: Limits) -> Result<(u64, &[u8])> {
     let (revision, frame) = envelope(current.stream, bytes, limits)?;
-    let count = frame.get(16..20).ok_or(Error::Truncated)?;
-    if revision <= current.revision
-        || u32::from_le_bytes(count.try_into().unwrap()) as usize != current.count
-    {
+    let count = crate::wire::declared_count(frame)?;
+    if revision <= current.revision || count != current.count {
         return Err(Error::SnapshotMismatch);
     }
     Ok((revision, frame))

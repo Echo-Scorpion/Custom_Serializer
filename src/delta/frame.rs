@@ -79,8 +79,7 @@ impl FrameSnapshot<'_> {
                 &mut bytes,
                 self.limits,
             )?;
-            let count = bytes.get(16..20).ok_or(Error::Truncated)?;
-            if u32::from_le_bytes(count.try_into().unwrap()) as usize != positions.len() / 4 {
+            if crate::wire::declared_count(bytes)? != positions.len() / 4 {
                 return Err(Error::Invalid("delta count"));
             }
             (revision, Some(positions), bytes)

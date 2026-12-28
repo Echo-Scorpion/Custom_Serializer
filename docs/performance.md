@@ -33,6 +33,14 @@ The receiver already knows the expected page, including its length. This is a be
 
 All four formats have an ordinary send path that reuses a contiguous buffer. JSON and Postcard also have prepared row offsets. The General and Compact variants ending in `_vectored` use [`write_to`](api.md) to send at most 16 slices at a time. Choose **Contiguous · same codec** to isolate the effect of changing the write strategy. A long list of unrelated rows can require many writes. A single copy can be faster there. **Packet · same codec** isolates how much time is spent beyond sending the same prebuilt bytes. Packet reuse only applies when both the revision and the authorized selection still match.
 
+## General writer storage
+
+In 0.3 the General writer sizes a fixed set of required scalars exactly. For variable text or bytes it starts with a four-byte length and up to 12 bytes of expected content. The estimate includes presence tags. For at least 64 records where the typical width is at least three times the minimum, it estimates the rest from the first 32 records already written. The same sizing rule applies to General replacements in deltas. There is no extra pass over the input or extra call to an adapter.
+
+A short or unusually sparse prefix can still trigger a resize. A long prefix can leave unused capacity. The estimate and each growth step respect the frame limit. The limit does not cap allocator overhead or the capacity a caller already retained. General can reuse initialized bytes on the next complete overwrite. Clearing a buffer on failure discards its length and preserves its allocation.
+
+For small records with only required built-in scalar fields, the derive macro can write a whole slice into initialized General or Fixed storage. This trades generated code size for fewer per-field checks. Short destinations use the ordinary field order, including the first failing value. Nonfinite numbers remain invalid. The optimization adds no platform-specific code or runtime dependency. Compare the final application binary with its deployment profile and include single-record cases.
+
 ## Checking a complete frame
 
 Run `python tools/bench.py --validation --runs 10 --output target/validation-a` twice with distinct output directories. Compare them with `python tools/bench.py --compare target/validation-a target/validation-b`. This measures a count after consuming an entire valid message, including its length checks. It excludes network transport, identity verification, record retention and authorization. The mixed case uses the standard 15 fields. The other three cases isolate required integers, finite doubles and boolean flags.
@@ -264,7 +272,7 @@ A patch including change discovery beat a full General replacement on both study
 
 The [batch executable](../benchmarks/src/main.rs) and [single-record executable](../benchmarks/src/single.rs) use [the same records and timing loop](../benchmarks/src/shared.rs). These studies used Rust 1.93.0 on Windows x64, an AMD Ryzen 7 7840HS, the workspace release profile with thin LTO and one code generation unit, Serde 1.0.228, serde_json 1.0.149 and Postcard 1.1.3. Each primary or repeat study used five processes and 192,430 timed samples across 436 cases. Each separate sweep used five processes and 238,360 samples across 472 cases. This was a shared laptop with background activity and intermittent memory pressure. Scheduling, allocation and timer resolution affect individual measurements. Production latency, transport, database time and rendering require separate application measurements.
 
-The row writer starts with an estimate of eight bytes per cell for variable-size layouts and delta replacements. It caps the estimate at the frame limit, initializes that space and grows if needed. This can use more temporary storage on narrow records. Reusing replacement rows retains their old allocations. Inlining the comparisons can increase the size of generated code. Measure the final consumer with its own compiler, target and release profile.
+The original 0.1 studies used an estimate of eight bytes per cell for variable-size layouts and delta replacements. That writer capped the estimate at the frame limit, initialized that space and grew as needed. It could use more temporary storage on narrow records. See [General writer storage](#general-writer-storage) for the current behavior. Reusing replacement rows retains their old allocations. Inlining the comparisons can increase the size of generated code. Measure the final consumer with its own compiler, target and release profile.
 
 ## Reproduction
 
