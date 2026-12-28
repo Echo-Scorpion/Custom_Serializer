@@ -9,11 +9,12 @@ from collections import defaultdict
 from fractions import Fraction
 
 if __package__:
-    from . import batch_results
+    from . import batch_results, forward_results
     from .evidence import check_design, record_run, typical
     from .pilot_protocol import STREAMS, Writer
 else:
     import batch_results
+    import forward_results
     from evidence import check_design, record_run, typical
     from pilot_protocol import STREAMS, Writer
 
@@ -224,6 +225,8 @@ def compare(first, second):
     right = verify(second, seen=seen)
     if a.get("study") == "batch":
         return batch_results.compare(left, right)
+    if a.get("study") == "forward":
+        return forward_results.compare(left, right)
     # Summaries are in canonical case order. Count just General with
     # its matched control, then report the separate strategy comparison.
     pairs = []
@@ -251,6 +254,9 @@ def analyze(samples, info, seen=None):
     name = info.get("study", "inventory")
     if name == "batch":
         header, compute = batch_results.HEADER, batch_results.summarize
+    elif name == "forward":
+        forward_results.validate_metadata(info)
+        header, compute = forward_results.HEADER, forward_results.summarize
     elif name == "inventory":
         header, compute = HEADER, summarize
     else:

@@ -275,6 +275,144 @@ class PilotEvidence(unittest.TestCase):
                 )
 
 
+class ForwardingEvidence(unittest.TestCase):
+    def fixture(self):
+        # Two independent timings expose a win against standard JSON that
+        # misses against the optimized control or at the tail.
+        from tools import forward_results
+
+        rows = []
+        controls = forward_results.routes(native=True, fast=True)
+        for run in (1, 2):
+            for shape, count in forward_results.scenarios():
+                for task in forward_results.tasks(shape):
+                    for route in controls:
+                        unit = {
+                            "py-json": 50,
+                            "py-orjson": 20,
+                            "py-msgspec": 12,
+                            "js-json": 22,
+                            "py-general": 7,
+                        }.get(route, 1)
+                        if task == "prepare":
+                            unit *= 15
+                        if task.startswith("fresh"):
+                            unit *= 6
+                        kept = 50000 if task in ("prepare", "capture") else 0
+                        for sample in range(3):
+                            tail = 2 if route == "native-compact" and sample == 2 else 1
+                            rows.append(
+                                (
+                                    run,
+                                    count,
+                                    f"{shape}.{task}",
+                                    route,
+                                    sample,
+                                    40000,
+                                    12345,
+                                    kept,
+                                    run * unit * tail,
+                                )
+                            )
+        return rows
+
+    def report(self, rows):
+        from tools import forward_results
+
+        return forward_results.summarize(
+            rows, runs=2, samples=3, native=True, fast=True
+        )
+
+    def test_paired_ratios_do_not_mix_runtimes_or_ignore_the_tail(self):
+        summary = self.report(self.fixture())
+
+        def find(route):
+            return next(
+                r
+                for r in summary
+                if r["route"] == route
+                and r["task"] == "stock.window"
+                and r["rows"] == 500
+            )
+
+        native = find("native-compact")
+        self.assertEqual(float(native["vs_best_json"]), 12)
+        self.assertEqual(float(native["p95_vs_best_json"]), 6)
+        self.assertEqual((native["median_ge10"], native["p95_ge10"]), (1, 0))
+        self.assertEqual(float(find("js-general")["vs_best_json"]), 22)
+        self.assertEqual(find("py-general")["median_ge10"], 0)
+        self.assertEqual(native["payback_reads"], 3)
+        self.assertEqual(float(native["vs_fresh"]), 6)
+        self.assertEqual(float(native["p95_vs_fresh"]), 6)
+
+    def test_missing_measurements_reused_trials_and_changed_bytes_fail(self):
+        rows = self.fixture()
+        for bad in (
+            rows[1:],
+            [*rows, rows[-1]],
+            [(*row[:-1], row[-1] // row[0]) for row in rows],
+        ):
+            with self.assertRaises(ValueError):
+                self.report(bad)
+        for index, value in (
+            (1, 2),
+            (3, "unknown"),
+            (5, 0),
+            (6, 12346),
+            (7, -1),
+            (8, 0),
+        ):
+            with self.subTest(column=index), self.assertRaises(ValueError):
+                entry = list(rows[0])
+                entry[index] = value
+                self.report([tuple(entry), *rows[1:]])
+
+    def test_rejects_undercharged_batches_and_repeated_js_only(self):
+        rows = self.fixture()
+        for bad in (
+            [(*r[:7], r[5], r[8]) if r[7] else r for r in rows],
+            [(*r[:-1], r[-1] // r[0]) if r[3].startswith("js-") else r for r in rows],
+        ):
+            with self.assertRaises(ValueError):
+                self.report(bad)
+
+    def test_comparison_rechecks_inputs_raw_processes_and_summaries(self):
+        from tools import forward_results
+
+        rows = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = repack(tmp, forward_results.HEADER, rows)
+            for path in folders:
+                info = dict(
+                    study="forward",
+                    version="0.3.0",
+                    warmups=4,
+                    packages=True,
+                    clients="0" * 64,
+                    extra={"orjson": "3", "msgspec": "0"},
+                    design=dict(runs=2, samples=3, native=True, fast=True),
+                    inputs={name: "a" * 64 for name in forward_results.inputs(True)},
+                    sample_sha256=pilot_results.checksum(path / "samples.csv.gz"),
+                )
+                (path / "study.json").write_text(json.dumps(info), encoding="ascii")
+                (path / "summary.csv").write_bytes(
+                    pilot_results.summary_bytes(self.report(rows))
+                )
+                pilot_results.verify(path)
+            with self.assertRaisesRegex(ValueError, "cannot count twice"):
+                pilot_results.compare(*folders)
+            del info["inputs"]["fixture.json"]
+            (path / "study.json").write_text(json.dumps(info), encoding="ascii")
+            with self.assertRaises(ValueError):
+                pilot_results.verify(path)
+
+    def test_consistent_but_different_outputs_fail_across_backends(self):
+        rows = self.fixture()
+        bad = [(*r[:6], 789, *r[7:]) if r[3] == "js-compact" else r for r in rows]
+        with self.assertRaises(ValueError):
+            self.report(bad)
+
+
 class BatchingEvidence(unittest.TestCase):
     def test_comparisons_separate_batching_and_codec_effects(self):
         from tools import batch_results

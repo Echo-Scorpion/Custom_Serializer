@@ -18,6 +18,7 @@ if __package__:
         client_packages,
         clients,
         demo,
+        forward_results,
         pilot_protocol,
         pilot_results,
     )
@@ -26,6 +27,7 @@ else:
     import client_packages
     import clients
     import demo
+    import forward_results
     import pilot_protocol
     import pilot_results
 
@@ -99,12 +101,32 @@ def check(app, relay, env):
     )
 
 
-def measure(app, relay, env, opt, output, *, batch):
+def forward_inputs(app, relay, env, packages):
+    for name in ("forward.py", "forward.mjs", "json_rows.py"):
+        shutil.copyfile(ROOT / "pilot" / name, app / name)
+    for language, suffix in (("python", "py"), ("typescript", "ts")):
+        (app / f"key.{suffix}").write_bytes(
+            subprocess.check_output([relay, "key-" + language])
+        )
+    subprocess.run(
+        [sys.executable, "-B", "-S", "forward.py", "fixture"],
+        cwd=app,
+        env=env,
+        check=True,
+    )
+    names = forward_results.inputs(packages is not None)
+    return {name: pilot_results.checksum(app / name) for name in names}
+
+
+def measure(app, relay, env, opt, output, *, mode):
     design = dict(
         runs=opt.runs, samples=opt.samples, native=opt.native, fast=opt.fast_json
     )
-    study = batch_results if batch else pilot_results
-    program = "batch.mjs" if batch else "bench.mjs"
+    study, program = {
+        "inventory": (pilot_results, "bench.mjs"),
+        "batch": (batch_results, "batch.mjs"),
+        "forward": (forward_results, "forward.mjs"),
+    }[mode]
     plan = dict(
         scenarios=study.scenarios(),
         routes=study.routes(opt.native, opt.fast_json),
@@ -132,9 +154,11 @@ def measure(app, relay, env, opt, output, *, batch):
         else None,
         extra=extra,
     )
-    if batch:
-        info["study"] = "batch"
-    staged = app.parent / ("grouped" if batch else "measured")
+    if mode != "inventory":
+        info["study"] = mode
+    if mode == "forward":
+        info["inputs"] = forward_inputs(app, relay, env, opt.packages)
+    staged = app.parent / mode
     staged.mkdir()
     with (
         (staged / "samples.csv.gz").open("wb") as raw,
@@ -142,14 +166,24 @@ def measure(app, relay, env, opt, output, *, batch):
     ):
         samples.write((",".join(study.HEADER) + "\n").encode("ascii"))
         for run in range(1, opt.runs + 1):
-            data = subprocess.check_output(
-                ["node", program, relay, sys.executable, str(run)],
-                cwd=app,
-                env=env,
-                timeout=3600,
-            )
-            samples.write(data)
-            n = data.count(b"\n")
+            commands = [["node", program, relay, sys.executable, str(run)]]
+            if mode == "forward":
+                commands.append(
+                    [
+                        sys.executable,
+                        "-B",
+                        *([] if opt.fast_json else ["-S"]),
+                        "forward.py",
+                        str(run),
+                    ]
+                )
+                if run % 2:
+                    commands.reverse()
+            n = 0
+            for command in commands:
+                data = subprocess.check_output(command, cwd=app, env=env, timeout=3600)
+                samples.write(data)
+                n += data.count(b"\n")
             print(
                 f"Measured {run}/{opt.runs} processes with {n:,} verified reads",
                 flush=True,
@@ -190,6 +224,11 @@ def main():
         help="Compare serial and grouped range requests in a new directory",
     )
     p.add_argument(
+        "--forward-output",
+        type=Path,
+        help="Measure checked row operations and reuse in Python and TypeScript",
+    )
+    p.add_argument(
         "--demo",
         type=Path,
         help="Export a standalone offline HTML replay to a new file",
@@ -209,7 +248,7 @@ def main():
     )
     opt = p.parse_args()
     if opt.verify or opt.compare:
-        if opt.demo or opt.batch_output:
+        if opt.demo or opt.batch_output or opt.forward_output:
             p.error("choose either verification or a new pilot run")
         if opt.verify:
             pilot_results.verify(opt.verify)
@@ -220,7 +259,11 @@ def main():
         p.error("--demo requires a new .html file")
     if not 1 <= opt.runs <= 20 or not 1 <= opt.samples <= 1001:
         p.error("use 1..20 runs and 1..1001 samples")
-    destinations = [p.resolve() for p in (opt.output, opt.batch_output, opt.demo) if p]
+    destinations = [
+        p.resolve()
+        for p in (opt.output, opt.batch_output, opt.forward_output, opt.demo)
+        if p
+    ]
     for i, path in enumerate(destinations):
         if path.exists() or any(
             path.is_relative_to(other) or other.is_relative_to(path)
@@ -229,8 +272,8 @@ def main():
             p.error("choose separate, new paths for each output")
     if opt.native and not opt.packages:
         p.error("--native requires --packages")
-    if opt.fast_json and not (opt.output or opt.batch_output):
-        p.error("--fast-json requires --output or --batch-output")
+    if opt.fast_json and not (opt.output or opt.batch_output or opt.forward_output):
+        p.error("--fast-json requires measurements")
     os.environ.setdefault("CARGO_BUILD_JOBS", "1")
     relay = build_relay(opt.debug, opt.offline)
     env = {
@@ -251,10 +294,13 @@ def main():
             demo.write(app, opt.demo, env)
         if opt.fast_json:
             env["PILOT_EXTRA_JSON"] = "1"
-        if opt.output:
-            measure(app, relay, env, opt, opt.output.resolve(), batch=False)
-        if opt.batch_output:
-            measure(app, relay, env, opt, opt.batch_output.resolve(), batch=True)
+        for mode, destination in (
+            ("inventory", opt.output),
+            ("batch", opt.batch_output),
+            ("forward", opt.forward_output),
+        ):
+            if destination:
+                measure(app, relay, env, opt, destination.resolve(), mode=mode)
 
 
 if __name__ == "__main__":

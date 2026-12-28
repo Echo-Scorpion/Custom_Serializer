@@ -20,7 +20,7 @@ function text(s, max) {
     (!/[^\x00-\x7f]/.test(s) || encoder.encode(s).length <= max)
   );
 }
-function validateRow(row) {
+export function validateRow(row) {
   valid(object(row));
   const note = Object.hasOwn(row, "note");
   valid(

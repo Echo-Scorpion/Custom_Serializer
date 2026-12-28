@@ -37,6 +37,13 @@ struct Stock<'a> {
     note: Presence<&'a str>,
 }
 
+#[derive(Record)]
+#[record(id = 504, version = 1)]
+struct Lookup<'a> {
+    #[field(id = 1, max_len = 12)]
+    sku: &'a str,
+}
+
 const MAX_MESSAGE: usize = 1 << 20;
 
 fn verify() -> Result<(), Box<dyn Error>> {
@@ -135,9 +142,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     match args.next().and_then(|v| v.into_string().ok()).as_deref() {
         Some("python") => print!("{}", Bindings::for_record::<Stock>()?.python),
         Some("typescript") => print!("{}", Bindings::for_record::<Stock>()?.typescript),
+        Some("key-python") => print!("{}", Bindings::for_record::<Lookup>()?.python),
+        Some("key-typescript") => print!("{}", Bindings::for_record::<Lookup>()?.typescript),
         Some("relay") => return relay(args.next().ok_or("expected Python executable")?),
         Some("verify") => return verify(),
-        _ => return Err("expected python, typescript, relay or verify".into()),
+        _ => {
+            return Err(
+                "expected python, typescript, key-python, key-typescript, relay or verify".into(),
+            )
+        }
     }
     Ok(())
 }

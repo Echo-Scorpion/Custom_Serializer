@@ -63,6 +63,7 @@ def main():
     demo = output / "inventory.html"
     smoke = output / "smoke"
     grouped = output / "batch-smoke"
+    forwarded = output / "forward-smoke"
     source = output / "source"
 
     def run(*command):
@@ -96,11 +97,14 @@ def main():
         smoke,
         "--batch-output",
         grouped,
+        "--forward-output",
+        forwarded,
         *(["--fast-json"] if opt.fast_json else []),
         *([] if opt.tag else ["--debug"]),
     )
     tool("pilot", "--verify", smoke)
     tool("pilot", "--verify", grouped)
+    tool("pilot", "--verify", forwarded)
     if opt.browser:
         run("node", "bindings/typescript/browser.mjs", demo, opt.browser)
     if opt.clients_only:

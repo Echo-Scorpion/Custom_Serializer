@@ -65,7 +65,7 @@ python tools/pilot.py --native --packages target/clients --fast-json --output ta
 python tools/pilot.py --compare target/pilot-a target/pilot-b
 ```
 
-The native writer uses the same Rust template codec as other dynamic adapters. The separate portable route exercises Python alone. Skip the native wheel, fast controls and package directory for a minimal portable run. A short smoke check can use `--runs 1 --samples 3`. The main benchmark compares General, which supports the native writer. All other layouts undergo correctness and size checks in the demo.
+The native writer uses the same Rust template codec as other dynamic adapters. The separate portable route exercises Python alone. Skip the native wheel, fast controls and package directory for a minimal portable run. A short smoke check can use `--runs 1 --samples 3`. The main benchmark compares General. The [forwarding study](#isolate-forwarding-and-reuse) also measures Compact. All four layouts undergo correctness and size checks in the demo.
 
 | Task | Work included |
 | --- | --- |
@@ -85,6 +85,39 @@ The cases use 1, 16 and 200 records. Each selection has its own authorized strea
 - Each total starts just before issuing the request and ends after producing the same HTML string for the final 16 records or fewer. Python preparation and writing are **inside** the Rust relay interval. That interval runs from forwarding the request to reading the full response. The outer Node timer also includes the Node and Rust pipe transfers, client decoding and HTML. Adding every column double-counts work.
 - Each process reports a median and a nearest-rank p95. The tables use the median of each statistic across processes. A gain is the median of the ratios within paired processes. Rounding or dividing displayed times can give a different value. The verifier recomputes the summaries and tests the threshold before rounding.
 - This is a local IPC measurement on synthetic data. It excludes process startup, a database query, business validation outside the serializers, user authentication, Tauri and React, DOM layout and screen painting. The real browser checks test behavior and responsive layout separately.
+
+## Isolate forwarding and reuse
+
+Use the same installed packages in two separate runs. For a quick check from source, omit `--packages`, `--native` and `--fast-json`, and pass `--runs 1 --samples 3`. The full build also runs a short check against the installed clients.
+
+```console
+python tools/pilot.py --native --packages target/clients --fast-json --forward-output target/forward-a
+python tools/pilot.py --native --packages target/clients --fast-json --forward-output target/forward-b
+python tools/pilot.py --verify target/forward-a
+python tools/pilot.py --compare target/forward-a target/forward-b
+```
+
+This study times one operation inside one runtime. It excludes process start, the relay, application authorization, rendering and transport. Each run starts fresh CPython and Node processes and alternates which goes first. Each process shuffles the operations, runs four warmups and measures single calls in nanoseconds. Checks of the returned values run after each timer stops. The sizes are 1, 16, 200, 500 and 2,048 source rows. The Rust example generates both clients for a short SKU and for the 13-field inventory record.
+
+| Task | Timed work | Meaning of `bytes` |
+| --- | --- | --- |
+| `encode` and `decode` | Write a bare frame from trusted rows or decode one into named records | Full frame |
+| `validate` | Check the entire input and return the count | Full frame |
+| `prepare` and `capture` | Prepare named records or retain a checked incoming frame, then build both page orders | Full frame |
+| `window` | Send the central 500 rows or the entire source if smaller | Complete snapshot |
+| `scatter` | Send up to 200 positions with stride 137, starting at the last row and repeating that row at the end | Complete snapshot |
+| `fresh_window` and `fresh_scatter` | Write the same snapshots from lists already selected for the encoder | Complete snapshot |
+| `refresh_one` and `refresh_all` | Prepare a known last-row change or a full replacement, install it on an immutable batch and write the full revision | Complete inventory snapshot |
+
+### Read the comparison
+
+The JSON writers receive identical trusted objects and skip schema checks on writes. Readers check field types, required keys, nulls, absence and byte limits. The optional msgspec reader uses a compiled schema. Its count check can use typed structs. A complete Python decode still returns dictionaries. The JSON control parses a full incoming array before indexing it. For these flat compact records it finds the unescaped first key of each object directly in the UTF-8 input. It retains a contiguous block and four-byte offsets. This shortcut relies on the fixed fixture order. It has no role in reading arbitrary JSON or in the client library.
+
+Each prepared path retains one complete payload. `retained` charges the batch data and offset buffers, including spare capacity reported by the client. It excludes page orders, object and allocator overhead, transient copies and any shared Node buffer pool outside the visible byte range. Zero means that the operation does not create a retained batch for this measurement. `fingerprint` records the first eight bytes of a SHA-256 digest to catch accidental mismatches across writers. Tests also compare every emitted payload in full against its reference. The fingerprint confers no authority.
+
+For each operation, aggregate the within-process median and nearest-rank p95 separately. The report shows the median of those process values and the median of paired ratios. Ratios above one favor the row under study. `vs_best_json` and `p95_vs_best_json` select the fastest enabled JSON control in the same process for that statistic. `vs_general` uses General from the same backend. `vs_portable` compares the extension with portable Python in the same layout. `vs_fresh` compares repeated output with encoding the equivalent selected list again. The paired report tests 10× before rounding and requires both studies to pass.
+
+`payback_reads` divides preparation time by the per-request saving over the same fresh writer and rounds up. It charges setup for both orders even when only one is used. Nonpositive savings count as infinite. The reported upper middle trial requires a majority of processes to recover setup by that read count. This estimate assumes stable selections, a valid grant and no intervening revision. Recheck authorization on every real read.
 
 ## Inspect saved evidence
 
