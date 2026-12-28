@@ -4,7 +4,9 @@ use crate::layout::GENERAL;
 use crate::wire::{estimate, header, len32, take, word};
 use crate::{Error, General, Limits, Record, Result};
 
+mod prepared;
 mod snapshot;
+pub use prepared::PreparedSnapshot;
 pub use snapshot::Refresh;
 
 pub(crate) const PREFIX: usize = 36;

@@ -363,3 +363,44 @@ assert_eq!((current.revision(), proposed_total), (4, 12));
 ```
 
 A rejected update preserves all current rows and clears the staging vector. External callback effects cannot be rolled back. Keep tentative changes private, recheck access before release and start a new authorized stream if membership or order changes.
+
+### Keep a complete message ready after an update
+
+For a receiver that also sends full pages, `Snapshot::prepare_with_limits` retains both typed rows and the General encoding. A delta encodes only the replacements. Equal widths let the batch overwrite those bytes directly. A longer or shorter row may move the rest of the page. A full recovery can arrive in any enabled layout and rebuilds the General bytes.
+
+```rust
+# #[cfg(feature = "delta")]
+# {
+use custom_serializer::{Delta, Error, Layout, Limits, Record, Snapshot};
+
+#[derive(Record)]
+#[record(id = 621, version = 1)]
+struct Line {
+    #[field(id = 1)]
+    key: u32,
+    #[field(id = 2)]
+    quantity: i32,
+}
+
+let rows = vec![Line { key: 3, quantity: 7 }, Line { key: 5, quantity: 2 }];
+let mut ready = Snapshot::new(19, 4, rows).prepare_with_limits(Limits::portable())?;
+let update = Delta::encode_changes(
+    ready.state().checkpoint(), 5, &[(1, Line { key: 5, quantity: 9 })],
+)?;
+let mut scratch = Vec::new();
+ready.refresh_checked(&update, &mut scratch, |pending| {
+    if pending.target().revision != 5 || pending.changes().any(|(_, a, b)| a.key != b.key) {
+        return Err(Error::SnapshotMismatch);
+    }
+    Ok(())
+})?;
+
+let mut reply = Vec::new();
+ready.message()?.write_into(&mut reply)?;
+assert_eq!(reply, ready.state().encode(Layout::General)?);
+assert_eq!(ready.state().revision(), 5);
+# }
+# Ok::<(), custom_serializer::Error>(())
+```
+
+The complete message must fit the original frame budget, even if the incoming delta fits on its own. Wait for success before publishing any host state. An error preserves both representations. Count the stored rows and four offset bytes per row against row storage. Also budget for the frame, child allocations, vector capacity, staged rows and the prepared patch. Sparse updates borrow positions directly from the validated delta. Inspect `ready.batch().allocated_bytes()` for the retained frame and offsets. Keep the records immutable and use deterministic adapters. If the host only needs typed state, plain `Snapshot` avoids this extra memory and preparation.

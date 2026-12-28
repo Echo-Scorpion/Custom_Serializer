@@ -256,7 +256,7 @@ impl PreparedBatch {
     /// This copies the final bytes and offsets, without decoding the cells.
     /// Both inputs are unchanged even when the new frame exceeds its limit.
     pub fn replaced(&self, positions: &[usize], patch: &Self) -> Result<Self> {
-        let plan = self.check_patch(positions, patch)?;
+        let plan = self.check_patch(positions.iter().copied(), patch)?;
         self.copy_with_patch(positions, patch, plan)
     }
 
@@ -269,7 +269,23 @@ impl PreparedBatch {
     /// Only growth beyond the current capacity can allocate. An error leaves
     /// the batch unchanged.
     pub fn replace_in_place(&mut self, positions: &[usize], patch: &Self) -> Result<()> {
-        let plan = self.check_patch(positions, patch)?;
+        self.replace_with_prefix(positions.len(), |i| positions[i], patch, 0)
+    }
+
+    // Both callers borrow an immutable index for this entire operation.
+    // Keep the lookup internal so the positions used for the moves are
+    // guaranteed to be the same ones checked before any write.
+    pub(crate) fn replace_with_prefix(
+        &mut self,
+        count: usize,
+        position: impl Fn(usize) -> usize + Copy,
+        patch: &Self,
+        prefix: usize,
+    ) -> Result<()> {
+        let positions = (0..count).map(position);
+        let plan = self.check_patch(positions.clone(), patch)?;
+        self.limits
+            .frame(plan.total.checked_add(prefix).ok_or(Error::Capacity)?)?;
         // Complete the only fallible allocation before touching any byte.
         if plan.total > self.frame.len() {
             self.frame
@@ -282,12 +298,16 @@ impl PreparedBatch {
         } else if plan.same_widths {
             self.overwrite(positions, patch);
         } else {
-            self.relocate(positions, patch, plan);
+            self.relocate(position, patch, plan);
         }
         Ok(())
     }
 
-    fn check_patch(&self, positions: &[usize], patch: &Self) -> Result<PatchPlan> {
+    fn check_patch(
+        &self,
+        positions: impl ExactSizeIterator<Item = usize>,
+        patch: &Self,
+    ) -> Result<PatchPlan> {
         let base = self.view();
         let changed = patch.view();
         if base.header[4] != changed.header[4] {
@@ -304,7 +324,7 @@ impl PreparedBatch {
             return Err(Error::Invalid("replacement count"));
         }
         if positions.len() == self.len() {
-            if !positions.iter().copied().eq(0..self.len()) {
+            if !positions.eq(0..self.len()) {
                 return Err(Error::Invalid("replacement position"));
             }
             return Ok(PatchPlan {
@@ -317,7 +337,7 @@ impl PreparedBatch {
         let mut first = 0;
         let mut same_widths = true;
         let mut previous = 0;
-        for (&i, &end) in positions.iter().zip(&patch.ends) {
+        for (i, &end) in positions.zip(&patch.ends) {
             if i < first || i >= self.len() {
                 return Err(Error::Invalid("replacement position"));
             }
@@ -342,11 +362,11 @@ impl PreparedBatch {
 
     // Called only after verifying each row width separately. Equal aggregate
     // size alone does not establish the boundaries of the changed records.
-    fn overwrite(&mut self, positions: &[usize], patch: &Self) {
+    fn overwrite(&mut self, positions: impl Iterator<Item = usize>, patch: &Self) {
         let mut offset = 0;
         let input = &patch.frame[patch.start..];
         let output = &mut self.frame[self.start..];
-        for (&i, &end) in positions.iter().zip(&patch.ends) {
+        for (i, &end) in positions.zip(&patch.ends) {
             let end = end as usize;
             let stop = self.ends[i] as usize;
             let start = stop - (end - offset);
@@ -361,16 +381,27 @@ impl PreparedBatch {
     // run. Runs stay ordered, and a run that moves in the opposite direction
     // has its source entirely outside this run's destination. Keep the old
     // offsets until both passes finish, then fill the gaps from the patch.
-    fn relocate(&mut self, positions: &[usize], patch: &Self, plan: PatchPlan) {
+    fn relocate(
+        &mut self,
+        position: impl Fn(usize) -> usize + Copy,
+        patch: &Self,
+        plan: PatchPlan,
+    ) {
         let count = self.len();
-        let next = |j: usize| positions.get(j + 1).copied().unwrap_or(count);
+        let next = |j: usize| {
+            if j + 1 < patch.len() {
+                position(j + 1)
+            } else {
+                count
+            }
+        };
         if plan.total > self.frame.len() {
             self.frame.resize(plan.total, 0);
         }
         let body = &mut self.frame[self.start..];
         let at = |i: usize| if i == 0 { 0 } else { self.ends[i - 1] as usize };
         let run = |j: usize| {
-            let i = positions[j];
+            let i = position(j);
             let start = at(i + 1);
             (start..at(next(j)), start - at(i))
         };
@@ -396,7 +427,7 @@ impl PreparedBatch {
 
         let input = &patch.frame[patch.start..];
         let mut begin = 0;
-        for (j, &i) in positions.iter().enumerate() {
+        for (j, i) in (0..patch.len()).map(position).enumerate() {
             let from = if i == 0 { 0 } else { self.ends[i - 1] as usize };
             let end = patch.ends[j] as usize;
             let stop = from + (end - begin);
@@ -432,7 +463,7 @@ impl PreparedBatch {
             frame.extend_from_slice(&self.frame);
             ends.extend_from_slice(&self.ends);
             let mut copy = Self::new(frame, self.start, ends, self.limits);
-            copy.overwrite(positions, patch);
+            copy.overwrite(positions.iter().copied(), patch);
             return Ok(copy);
         }
         let base = self.view();

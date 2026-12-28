@@ -298,3 +298,230 @@ fn an_empty_update_still_requires_permission_to_advance() {
         assert_eq!(base.rows(), original.rows());
     }
 }
+
+fn verify_prepared(input: &custom_serializer::PreparedSnapshot<Item>, expected: &Snapshot<Item>) {
+    assert_eq!(input.state(), expected);
+    let frame = expected.encode(Layout::General).unwrap();
+    let message = input.message().unwrap();
+    assert_eq!(message.byte_len(), frame.len());
+    let mut out = vec![0; frame.len()];
+    message.write_exact(&mut out).unwrap();
+    assert_eq!(out, frame);
+    assert_eq!(input.batch().as_bytes(), &frame[20..]);
+    let order: Vec<_> = (0..expected.rows().len()).rev().collect();
+    input.batch().copy_selected_into(&order, &mut out).unwrap();
+    let selected: Vec<_> = order.iter().map(|i| expected.rows()[*i].clone()).collect();
+    assert_eq!(out, Layout::General.encode(&selected).unwrap());
+}
+
+#[test]
+fn retained_messages_follow_sparse_changes_and_full_recovery() {
+    use custom_serializer::{Delta, Refresh};
+    let mut current = page(2).prepare().unwrap();
+    verify_prepared(&current, &page(2));
+    for next in [11, 12, 67, 91, 321, 513, 911, 8215] {
+        let update = Delta::encode(current.state(), next, page(next).rows()).unwrap();
+        assert_eq!(current.refresh(&update), Ok(Refresh::Delta(1)));
+        verify_prepared(&current, &page(next));
+    }
+    let zero = Delta::encode(current.state(), 8216, current.state().rows()).unwrap();
+    assert_eq!(current.refresh(&zero), Ok(Refresh::Delta(0)));
+    verify_prepared(&current, &Snapshot::new(12, 8216, page(8215).into_rows()));
+    let mut rev = 9000;
+    for layout in [
+        Layout::General,
+        Layout::Fixed,
+        Layout::Compact,
+        Layout::Columnar,
+    ] {
+        if layout.enabled() {
+            rev += 1;
+            let next = page(rev);
+            let full = next.encode(layout).unwrap();
+            assert_eq!(current.refresh(&full), Ok(Refresh::Full));
+            verify_prepared(&current, &next);
+        }
+    }
+    let mut final_rows = page(rev + 1).into_rows();
+    final_rows[1].code.clear();
+    let update = Delta::encode(current.state(), rev + 1, &final_rows).unwrap();
+    assert_eq!(current.refresh(&update), Ok(Refresh::Delta(2)));
+    let last = Snapshot::new(12, rev + 1, final_rows);
+    verify_prepared(&current, &last);
+    assert_eq!(current.into_snapshot(), last);
+}
+
+#[test]
+fn retained_messages_advance_only_after_validation_and_limits() {
+    use custom_serializer::{Delta, Error, Limits, Refresh};
+    let mut rows = vec![page(1).rows()[0].clone(); 32];
+    let base = Snapshot::new(55, 1, rows.clone());
+    let bytes = base.encode(Layout::General).unwrap();
+    let mut cap = Limits {
+        max_frame_bytes: bytes.len() - 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        base.clone().prepare_with_limits(cap),
+        Err(Error::Limit("frame bytes"))
+    ));
+    cap.max_frame_bytes += 1;
+    let mut current = base.clone().prepare_with_limits(cap).unwrap();
+    let mut spare = page(4).into_rows();
+    rows[13].code.push('!');
+    let bigger = Delta::encode(&base, 2, &rows).unwrap();
+    assert!(bigger.len() < bytes.len());
+    let mut staged = false;
+    assert_eq!(
+        current.refresh_checked(&bigger, &mut spare, |p| {
+            staged = true;
+            assert_eq!(p.target().revision, 2);
+            assert_eq!(p.changes().next().unwrap().0, 13);
+            Ok(())
+        }),
+        Err(Error::Limit("frame bytes"))
+    );
+    assert!(staged && spare.is_empty());
+    verify_prepared(&current, &base);
+    rows[13].code.truncate(1);
+    let valid = Delta::encode(&base, 2, &rows).unwrap();
+    let mut bad = valid.clone();
+    bad.push(0);
+    assert!(current
+        .refresh_checked(&bad, &mut spare, |_| panic!("malformed replacement"))
+        .is_err());
+    for candidate in [
+        &valid,
+        &Snapshot::new(55, 2, rows.clone())
+            .encode(Layout::General)
+            .unwrap(),
+    ] {
+        assert_eq!(
+            current.refresh_checked(candidate, &mut spare, |proposed| {
+                assert!(proposed.changes().any(|(_, old, new)| old.code != new.code));
+                Err(Error::Invalid("key"))
+            }),
+            Err(Error::Invalid("key"))
+        );
+        verify_prepared(&current, &base);
+        assert!(spare.is_empty());
+    }
+    assert_eq!(
+        current.refresh_checked(&valid, &mut spare, |_| Ok(())),
+        Ok(Refresh::Delta(1))
+    );
+    assert_eq!(spare, &base.rows()[13..14]);
+    assert_eq!(
+        current.refresh_checked(&valid, &mut spare, |_| panic!("stale")),
+        Err(Error::SnapshotMismatch)
+    );
+    assert!(spare.is_empty());
+    verify_prepared(&current, &Snapshot::new(55, 2, rows));
+}
+
+#[test]
+fn retained_empty_and_offset_limits_are_explicit() {
+    use custom_serializer::{Delta, Error, Limits, Refresh};
+    let row_bytes = std::mem::size_of::<Item>();
+    let mut bound = Limits {
+        max_row_storage: 2 * (row_bytes + 4) - 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        page(2).prepare_with_limits(bound),
+        Err(Error::Limit("row storage"))
+    ));
+    bound.max_row_storage += 1;
+    verify_prepared(&page(2).prepare_with_limits(bound).unwrap(), &page(2));
+    let base = Snapshot::<Item>::new(28, 0, vec![]);
+    bound.max_row_storage = 0;
+    let mut current = base.clone().prepare_with_limits(bound).unwrap();
+    let advance = Delta::encode(&base, 1, &[]).unwrap();
+    assert_eq!(current.refresh(&advance), Ok(Refresh::Delta(0)));
+    verify_prepared(&current, &Snapshot::new(28, 1, vec![]));
+}
+
+#[test]
+fn retained_dense_update_reads_positions_within_a_small_row_budget() {
+    use custom_serializer::{Delta, Limits, Refresh};
+    #[derive(Record, Debug, PartialEq)]
+    #[record(id = 13, version = 1)]
+    struct Tiny {
+        #[field(id = 1)]
+        flag: bool,
+    }
+    let rows: Vec<_> = (0..16).map(|_| Tiny { flag: false }).collect();
+    let limits = Limits {
+        max_row_storage: 16 * 5,
+        ..Limits::default()
+    };
+    let mut current = Snapshot::new(7, 2, rows)
+        .prepare_with_limits(limits)
+        .unwrap();
+    let changed: Vec<_> = (0..16).map(|i| Tiny { flag: i != 6 }).collect();
+    let delta = Delta::encode(current.state(), 3, &changed).unwrap();
+    assert_eq!(current.refresh(&delta), Ok(Refresh::Delta(15)));
+    assert_eq!(current.state().rows(), changed);
+    assert_eq!(
+        current.batch().as_bytes(),
+        Layout::General.encode(&changed).unwrap()
+    );
+}
+
+#[test]
+fn a_failed_adapter_write_cannot_advance_the_typed_rows() {
+    use custom_serializer::{Adapter, Delta, Error, Kind, Result, Value};
+    struct Outbound;
+    impl<'a> Adapter<'a, i64> for Outbound {
+        const KIND: Kind = Kind::I64;
+        const TAG: u32 = 72;
+        fn as_value(n: &i64) -> Result<Value<'_>> {
+            if *n < 0 {
+                return Err(Error::Invalid("outbound"));
+            }
+            Ok(Value::I64(*n))
+        }
+        fn from_value(v: Value<'a>) -> Result<i64> {
+            if let Value::I64(n) = v {
+                Ok(n)
+            } else {
+                Err(Error::Invalid("source"))
+            }
+        }
+    }
+    #[derive(Record)]
+    #[record(id = 12, version = 1)]
+    struct Quantity {
+        #[field(id=1,with=Outbound)]
+        count: i64,
+    }
+    #[derive(Record)]
+    #[record(id = 12, version = 1)]
+    struct Plain {
+        #[field(id = 1, tag = 72)]
+        count: i64,
+    }
+    let mut ready = Snapshot::new(6, 1, vec![Quantity { count: 9 }, Quantity { count: 4 }])
+        .prepare()
+        .unwrap();
+    let old = ready.batch().as_bytes().to_vec();
+    let delta =
+        Delta::encode_changes(ready.state().checkpoint(), 2, &[(1, Plain { count: -1 })]).unwrap();
+    let full = Snapshot::new(6, 2, vec![Plain { count: 0 }, Plain { count: -1 }])
+        .encode(Layout::General)
+        .unwrap();
+    for msg in [delta, full] {
+        let mut staged = Vec::new();
+        assert_eq!(
+            ready.refresh_checked(&msg, &mut staged, |proposal| {
+                assert_eq!(proposal.changes().last().unwrap().2.count, -1);
+                Ok(())
+            }),
+            Err(Error::Invalid("outbound"))
+        );
+        assert!(staged.is_empty());
+        assert_eq!(ready.state().revision(), 1);
+        assert_eq!(ready.state().rows()[1].count, 4);
+        assert_eq!(ready.batch().as_bytes(), old);
+    }
+}
