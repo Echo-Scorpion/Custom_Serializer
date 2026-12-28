@@ -135,6 +135,11 @@ impl Prepared {
         self.batch.len()
     }
 
+    #[getter]
+    fn allocated_bytes(&self) -> usize {
+        self.batch.allocated_bytes()
+    }
+
     fn changes<'py>(
         &self,
         py: Python<'py>,
@@ -514,6 +519,6 @@ impl Codec {
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 7)?;
+    module.add("BACKEND_API", 8)?;
     module.add_class::<Codec>()
 }

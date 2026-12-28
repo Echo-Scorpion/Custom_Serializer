@@ -588,6 +588,10 @@ class _PortableBatch:
     def __len__(self):
         return len(self.offsets) - 1
 
+    @property
+    def allocated_bytes(self):
+        return len(self.frame) + self.offsets.nbytes
+
     def _copy(self, positions, prefix):
         offsets = self.offsets
         start = offsets[0]
@@ -719,6 +723,11 @@ class PreparedBatch:
 
     def __len__(self) -> int:
         return len(self._batch)
+
+    @property
+    def allocated_bytes(self) -> int:
+        """Retained frame and offset bytes, including native spare capacity."""
+        return self._batch.allocated_bytes
 
     def _positions(self, positions, *, bound=None):
         _require(
@@ -941,7 +950,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 7:
+                if getattr(native, "BACKEND_API", None) != 8:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,

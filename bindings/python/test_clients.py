@@ -32,6 +32,27 @@ ROWS = [
 
 
 class NamedClientTests(unittest.TestCase):
+    def test_prepared_storage_includes_frame_and_offsets_for_each_revision(self):
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            for records in ([], ROWS, ROWS * 100):
+                frame = codec.encode(records)
+                for state in (codec.prepare(records), codec.prepare_frame(frame)):
+                    capacity = state.allocated_bytes
+                    self.assertIs(type(capacity), int)
+                    self.assertGreaterEqual(capacity, len(frame) + 4 * len(records))
+                    if codec.backend == "portable":
+                        self.assertEqual(capacity, len(frame) + 4 * (len(records) + 1))
+                    patch = codec.prepare(ROWS[1:2] if records else [])
+                    revised = state.replaced([0] if records else [], patch)
+                    self.assertEqual(state.allocated_bytes, capacity)
+                    self.assertGreaterEqual(
+                        revised.allocated_bytes,
+                        len(revised.select(range(len(revised)))) + 4 * len(revised),
+                    )
+                    with self.assertRaises((AttributeError, TypeError)):
+                        state.allocated_bytes = 0
+
     def test_prepare_frame_validates_every_record_and_exact_schema(self):
         source = NamedCodec(TEMPLATE, NAMES, backend="portable")
         frame = source.encode(ROWS)
