@@ -96,17 +96,27 @@ impl Bindings {
             };
             writeln!(python, "    {quoted}: {start}{py}{none}{end},").unwrap();
             writeln!(typescript, "  {quoted}{optional}: {ts}{null};").unwrap();
+            // This is only a dispatch hint. The runtime checks the actual
+            // field kind, presence and value before advancing the cursor.
+            let read = match field.kind {
+                Kind::U32 => "next.u32()",
+                Kind::I32 => "next.i32()",
+                Kind::F64 => "next.f64()",
+                Kind::Bool => "next.bool()",
+                Kind::Text => "next.text()",
+                _ => "next()",
+            };
             if literal {
-                writeln!(assignments, "    {quoted}: next() as {ts}{null},").unwrap();
+                writeln!(assignments, "    {quoted}: {read} as {ts}{null},").unwrap();
             } else if field.mode == Mode::Optional {
-                writeln!(assignments, "  {{\n    const value = next();").unwrap();
+                writeln!(assignments, "  {{\n    const value = {read};").unwrap();
                 writeln!(
                     assignments,
                     "    if (value !== undefined) row[{quoted}] = value as {ts} | null;\n  }}"
                 )
                 .unwrap();
             } else {
-                writeln!(assignments, "  row[{quoted}] = next() as {ts}{null};").unwrap();
+                writeln!(assignments, "  row[{quoted}] = {read} as {ts}{null};").unwrap();
             }
         }
         python.push_str("})\n\ncodec: NamedCodec[Row] = NamedCodec(bytes.fromhex(\n");

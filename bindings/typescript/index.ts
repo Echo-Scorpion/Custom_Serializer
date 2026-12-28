@@ -269,6 +269,30 @@ class Reader {
     throw new RangeError("varint");
   }
   ascii(start: number, end: number): boolean {
+    // For small slices the head and tail words cover every byte,
+    // including overlapping positions. Never load outside this string.
+    const d = this.dv,
+      n = end - start;
+    if (n < 4)
+      return (
+        n === 0 ||
+        (this.b[start] | this.b[start + (n >> 1)] | this.b[end - 1]) < 128
+      );
+    if (n <= 8)
+      return (
+        ((d.getUint32(start, true) | d.getUint32(end - 4, true)) &
+          0x80808080) ===
+        0
+      );
+    if (n <= 16)
+      return (
+        ((d.getUint32(start, true) |
+          d.getUint32(start + 4, true) |
+          d.getUint32(end - 8, true) |
+          d.getUint32(end - 4, true)) &
+          0x80808080) ===
+        0
+      );
     let i = start,
       mask = 0;
     for (; i + 4 <= end; i += 4) mask |= this.dv.getUint32(i, true);
@@ -548,7 +572,15 @@ export function decode(s: Schema, input: Uint8Array): Row[] {
   return decodeRows(s, input);
 }
 
-type BuildRow<T> = (next: () => Cell | undefined) => T;
+interface NextCell {
+  (): Cell | undefined;
+  u32(): Cell | undefined;
+  i32(): Cell | undefined;
+  f64(): Cell | undefined;
+  bool(): Cell | undefined;
+  text(): Cell | undefined;
+}
+type BuildRow<T> = (next: NextCell) => T;
 interface NamedPlan {
   template: DataView;
   header: Uint8Array;
@@ -559,36 +591,153 @@ interface NamedPlan {
   build?: BuildRow<object> | undefined;
 }
 
+// Each General read is bounded by the exact frame DataView. Keep the
+// common scalar call sites distinct so the engine can inline their loads.
+// Consume a cell only after all of its checks (including presence) succeed.
+function plannedGeneral(
+  s: Schema,
+  body: Reader,
+  n: number,
+  build: BuildRow<object>,
+) {
+  const fields = s.fields;
+  let index = -1;
+  const next = () => {
+    const i = index;
+    index = -1;
+    check(i >= 0 && i < fields.length, "extra cell");
+    const value = body.general(fields[i]);
+    index = i + 1;
+    return value;
+  };
+  function start(i: number, kind: number) {
+    index = -1;
+    const field = fields[i];
+    check(i >= 0 && i < fields.length && field.kind === kind, "field kind");
+    if (!field.mode) return 2;
+    const tag = body.dv.getUint8(body.at++);
+    present(tag, field.mode);
+    return tag;
+  }
+  next.u32 = () => {
+    const i = index,
+      tag = start(i, Kind.U32);
+    const v =
+      tag === 2
+        ? body.dv.getUint32(body.at, true)
+        : tag === 1
+          ? null
+          : undefined;
+    if (tag === 2) body.at += 4;
+    index = i + 1;
+    return v;
+  };
+  next.i32 = () => {
+    const i = index,
+      tag = start(i, Kind.I32);
+    const v =
+      tag === 2
+        ? body.dv.getInt32(body.at, true)
+        : tag === 1
+          ? null
+          : undefined;
+    if (tag === 2) body.at += 4;
+    index = i + 1;
+    return v;
+  };
+  next.f64 = () => {
+    const i = index,
+      tag = start(i, Kind.F64);
+    let v: number | null | undefined;
+    if (tag === 2) {
+      v = body.dv.getFloat64(body.at, true);
+      check(Number.isFinite(v), "nonfinite");
+      body.at += 8;
+    } else if (tag === 1) v = null;
+    index = i + 1;
+    return v;
+  };
+  next.bool = () => {
+    const i = index,
+      tag = start(i, Kind.Bool);
+    let v: boolean | null | undefined;
+    if (tag === 2) {
+      const b = body.dv.getUint8(body.at++);
+      check(b <= 1, "boolean");
+      v = b === 1;
+    } else if (tag === 1) v = null;
+    index = i + 1;
+    return v;
+  };
+  next.text = () => {
+    const i = index,
+      tag = start(i, Kind.Text);
+    let v: string | null | undefined;
+    if (tag === 2) {
+      const length = body.dv.getUint32(body.at, true);
+      checkSize(fields[i], length);
+      body.at += 4;
+      v = body.text(length);
+    } else if (tag === 1) v = null;
+    index = i + 1;
+    return v;
+  };
+  const rows = new Array<Record<string, Cell>>(n);
+  try {
+    for (let i = 0; i < n; i++) {
+      index = 0;
+      rows[i] = build(next) as Record<string, Cell>;
+      check(index === fields.length, "incomplete row");
+    }
+  } finally {
+    index = -1;
+  }
+  body.end();
+  return rows;
+}
+
 function plannedRows(
   s: Schema,
   body: Reader,
   n: number,
   build: BuildRow<object>,
   layout: number,
-  cols?: Reader[],
+  cols: Reader[],
 ) {
-  const rows: Record<string, Cell>[] = [];
+  const rows = new Array<Record<string, Cell>>(n);
   const fields = s.fields;
   let index = -1;
   const next = () => {
     const i = index;
-    index = -1; // A failed read cannot be caught and skipped by the constructor.
+    index = -1;
     check(i >= 0 && i < fields.length, "extra cell");
-    const value =
-      layout === Layout.General
-        ? body.general(fields[i])
-        : (cols?.[i] ?? body).cell(fields[i], layout);
+    const value = (cols[i] ?? body).cell(fields[i], layout);
     index = i + 1;
     return value;
   };
-  for (let i = 0; i < n; i++) {
-    index = 0;
-    rows.push(build(next) as Record<string, Cell>);
-    check(index === fields.length, "incomplete row");
+  function read(kind: number) {
+    if (fields[index]?.kind !== kind) {
+      index = -1;
+      throw new RangeError("field kind");
+    }
+    return next();
+  }
+  next.u32 = () => read(Kind.U32);
+  next.i32 = () => read(Kind.I32);
+  next.f64 = () => read(Kind.F64);
+  next.bool = () => read(Kind.Bool);
+  next.text = () => read(Kind.Text);
+  try {
+    for (let i = 0; i < n; i++) {
+      index = 0;
+      rows[i] = build(next) as Record<string, Cell>;
+      check(index === fields.length, "incomplete row");
+    }
+  } finally {
     index = -1;
   }
   body.end();
-  if (cols) for (const col of cols) col.end();
+  for (const col of cols) col.end();
   return rows;
 }
 
@@ -651,7 +800,7 @@ function decodeRows(
 ): Record<string, Cell>[] {
   const { body, layout, n } = frameBody(s, input, plan);
   if (plan?.build && layout === Layout.General)
-    return plannedRows(s, body, n, plan.build, layout);
+    return plannedGeneral(s, body, n, plan.build);
   const cols: Reader[] = [];
   if (layout === 3) {
     const offsets = Array.from({ length: s.fields.length + 1 }, () =>

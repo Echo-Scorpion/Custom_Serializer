@@ -38,13 +38,21 @@ fn generated_modules_expose_named_types_for_the_same_portable_template() {
     assert!(files.python.contains("\"available\": bool | None"));
     assert!(files.typescript.contains("\"note\"?: Uint8Array | null"));
     assert!(files.typescript.contains("\"revision\": bigint"));
-    assert!(files.typescript.contains("row[\"partNumber\"] = next()"));
     assert!(files
         .typescript
-        .contains("row[\"available\"] = next() as boolean | null;"));
+        .contains("row[\"partNumber\"] = next.text()"));
+    assert!(files
+        .typescript
+        .contains("row[\"available\"] = next.bool() as boolean | null;"));
     assert!(files
         .typescript
         .contains("if (value !== undefined) row[\"note\"]"));
+    assert!(files
+        .typescript
+        .contains("row[\"revision\"] = next() as bigint;"));
+    assert!(files
+        .typescript
+        .contains("row[\"type\"] = next.i32() as number;"));
     assert!(!files.typescript.contains("sku"));
     assert_eq!(files, Bindings::for_record::<Mapping>().unwrap());
 }
@@ -68,9 +76,9 @@ fn named_typescript_rows_with_every_property_use_a_single_literal_in_id_order() 
     assert_eq!(
         constructor.trim(),
         r#"return {
-    "part.no": next() as string,
-    "cost": next() as number | null,
-    "posted": next() as boolean,
+    "part.no": next.text() as string,
+    "cost": next.f64() as number | null,
+    "posted": next.bool() as boolean,
   };
 });"#
     );

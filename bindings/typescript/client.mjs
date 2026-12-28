@@ -24,6 +24,90 @@ const numeric = [
   { 2: "", 4: 0n, 8: true, 22: new Uint8Array([0, 255]) },
 ];
 const codec = new NamedCodec(template, names);
+// A specialized read still consumes exactly one checked cell. Once any
+// read fails, a constructor cannot catch the error and keep going.
+{
+  const spec = {
+    id: 988,
+    version: 1,
+    fields: [
+      { id: 1, kind: Kind.U32 },
+      { id: 2, kind: Kind.I32, mode: Mode.Nullable },
+      { id: 3, kind: Kind.F64 },
+      { id: 4, kind: Kind.Bool },
+      { id: 5, kind: Kind.Text, mode: Mode.Optional, maxLen: 8 },
+      { id: 6, kind: Kind.U16 },
+    ],
+  };
+  const header = encode(spec, []),
+    labels = ["a", "b", "c", "d", "e", "f"];
+  const input = [
+    { a: 0xffffffff, b: -2147483648, c: -0, d: true, e: "Δ🫐", f: 65535 },
+    { a: 1, b: null, c: Number.MIN_VALUE, d: false, e: null, f: 3 },
+    { a: 2, b: 2147483647, c: 23, d: false, f: 0 },
+  ];
+  let saved;
+  const specialized = new NamedCodec(header, labels, (next) => {
+    saved = next;
+    const row = { a: next.u32(), b: next.i32(), c: next.f64(), d: next.bool() };
+    const text = next.text();
+    if (text !== undefined) row.e = text;
+    row.f = next();
+    return row;
+  });
+  const legacy = new NamedCodec(header, labels, (next) => {
+    const row = {};
+    for (const label of labels) {
+      const v = next();
+      if (v !== undefined) row[label] = v;
+    }
+    return row;
+  });
+  for (const layout of Object.values(Layout)) {
+    const frame = legacy.encode(input, layout);
+    assert.deepEqual(specialized.decode(frame), input);
+    assert.deepEqual(legacy.decode(frame), input);
+    for (const k of ["u32", "i32", "f64", "bool", "text"])
+      assert.throws(() => saved[k](), RangeError);
+    const wrong = new NamedCodec(header, labels, (next) => {
+      try {
+        next.i32();
+      } catch {}
+      return {
+        a: next.u32(),
+        b: next.i32(),
+        c: next.f64(),
+        d: next.bool(),
+        e: next.text(),
+        f: next(),
+      };
+    });
+    assert.throws(() => wrong.decode(frame), RangeError);
+    const interrupted = new NamedCodec(header, labels, (next) => {
+      saved = next;
+      next.u32();
+      throw new Error("abort construction");
+    });
+    assert.throws(() => interrupted.decode(frame), /abort construction/);
+    assert.throws(() => saved.i32(), RangeError);
+  }
+  const valid = legacy.encode(input.slice(0, 1));
+  const origin = header.length;
+  for (const change of [
+    (d) => d.setUint8(origin + 4, 3),
+    (d) => d.setFloat64(origin + 9, Infinity, true),
+    (d) => d.setUint8(origin + 17, 2),
+    (d) => d.setUint8(origin + 18, 9),
+    (d) => d.setUint32(origin + 19, 9, true),
+    (d) => d.setUint8(origin + 23, 255),
+  ]) {
+    const broken = valid.slice();
+    change(new DataView(broken.buffer));
+    assert.throws(() => specialized.decode(broken));
+    assert.throws(() => legacy.decode(broken));
+  }
+}
+
 {
   // Preserve the input order and count even when a value getter resizes
   // the array. Each entry must be read only once, under the original cap.
