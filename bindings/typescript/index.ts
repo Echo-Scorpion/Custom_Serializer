@@ -29,6 +29,15 @@ export interface Field {
   maxLen?: number;
   tag?: number;
 }
+/** Dense present values in little-endian byte order. Supply byte offsets
+ * for text and bytes. Tags 0, 1 and 2 mean absent, null and value. */
+export interface ColumnInput {
+  readonly fieldId: number;
+  readonly kind: number;
+  readonly values: Uint8Array;
+  readonly offsets?: Uint8Array;
+  readonly tags?: Uint8Array;
+}
 export interface Schema {
   id: number;
   version: number;
@@ -1342,8 +1351,8 @@ function rowLayout(layout: number) {
 
 function frameInput(frame: Uint8Array, retain: boolean, limit = maxBytes) {
   check(
-    frame instanceof Uint8Array &&
-      ArrayBuffer.isView(frame) &&
+    // A prototype walk could invoke a getter between column checks.
+    ArrayBuffer.isView(frame) &&
       Reflect.get(typedArray, Symbol.toStringTag, frame) === "Uint8Array",
     "expected byte array",
   );
@@ -1363,6 +1372,196 @@ function frameInput(frame: Uint8Array, retain: boolean, limit = maxBytes) {
     return new Uint8Array(bytes);
   }
   return bytes;
+}
+
+// Read each caller property once. Accessors on later columns can change
+// earlier buffers, so finish all user callbacks before checking their bytes.
+function columnSources(s: Schema, columns: readonly ColumnInput[]) {
+  check(
+    Array.isArray(columns) && columns.length === s.fields.length,
+    "column count",
+  );
+  const sources = [];
+  for (let i = 0; i < s.fields.length; i++) {
+    const column = columns[i],
+      f = s.fields[i];
+    check(
+      column !== null && typeof column === "object" && !Array.isArray(column),
+      "column",
+    );
+    for (const k of Reflect.ownKeys(column))
+      check(
+        k === "fieldId" ||
+          k === "kind" ||
+          k === "values" ||
+          k === "offsets" ||
+          k === "tags",
+        "column property",
+      );
+    check(
+      Object.hasOwn(column, "fieldId") &&
+        Object.hasOwn(column, "kind") &&
+        Object.hasOwn(column, "values") &&
+        column.fieldId === f.id &&
+        column.kind === f.kind,
+      "column schema",
+    );
+    const hasOffsets = Object.hasOwn(column, "offsets"),
+      hasTags = Object.hasOwn(column, "tags"),
+      values = column.values,
+      offsets = hasOffsets ? column.offsets : undefined,
+      tags = hasTags ? column.tags : undefined;
+    check(!hasOffsets || offsets !== undefined, "column offsets");
+    check(!hasTags || tags !== undefined, "column tags");
+    sources.push({ values, offsets, tags });
+  }
+  return sources;
+}
+
+function checkScalars(kind: number, data: Uint8Array) {
+  if (kind === Kind.Bool) {
+    for (let p = 0; p < data.length; p++) check(data[p] <= 1, "boolean");
+  } else if (kind === Kind.F64) {
+    const dv = view(data);
+    for (let p = 0; p < data.length; p += 8)
+      check(Number.isFinite(dv.getFloat64(p, true)), "nonfinite");
+  } else if (kind === Kind.F32) {
+    const dv = view(data);
+    for (let p = 0; p < data.length; p += 4)
+      check(Number.isFinite(dv.getFloat32(p, true)), "nonfinite");
+  }
+}
+
+function columnEnds(
+  f: Field,
+  values: Uint8Array,
+  offsets: Uint8Array | undefined,
+  n: number,
+) {
+  check(offsets !== undefined, "column offsets");
+  const words = frameInput(offsets, false, 4 * (n + 1));
+  check(words.length === 4 * (n + 1), "column offsets");
+  const ends = view(words);
+  check(
+    ends.getUint32(0, true) === 0 &&
+      ends.getUint32(4 * n, true) === values.length,
+    "column ends",
+  );
+  // A valid concatenation can only be split at code point boundaries.
+  // Browsers use the existing bounded per-value check instead.
+  const text = f.kind === Kind.Text;
+  const scan =
+    text && typeof validUtf8 !== "function" ? new Reader(values) : undefined;
+  if (text && typeof validUtf8 === "function")
+    check(validUtf8(values), "invalid UTF-8");
+  for (let i = 1, start = 0; i <= n; i++) {
+    const end = ends.getUint32(i * 4, true);
+    check(start <= end && end <= values.length, "column offset");
+    if (scan) scan.checkContent(f, start, end - start);
+    else {
+      checkSize(f, end - start);
+      if (text && end < values.length)
+        check((values[end] & 0xc0) !== 0x80, "text boundary");
+    }
+    start = end;
+  }
+  return ends;
+}
+
+function encodeColumns(
+  s: Schema,
+  header: Uint8Array,
+  n: number,
+  source: readonly ColumnInput[],
+): Uint8Array {
+  counts(s, n);
+  const inputs = columnSources(s, source);
+  const table = header.length,
+    base = table + 4 * (s.fields.length + 1);
+  let length = base;
+  const checked = [];
+  for (let i = 0; i < inputs.length; i++) {
+    const f = s.fields[i],
+      input = inputs[i];
+    const tags =
+      input.tags === undefined ? undefined : frameInput(input.tags, false, n);
+    let count = n;
+    if (tags) {
+      check(tags.length === n, "tag count");
+      count = 0;
+      for (let j = 0; j < n; j++) {
+        const tag = tags[j];
+        if (tag === 2) count++;
+        else
+          check(
+            (tag === 1 && f.mode) || (tag === 0 && f.mode === Mode.Optional),
+            "presence",
+          );
+      }
+    }
+    if (f.mode) length += n;
+    const variable = f.kind >= Kind.Text;
+    if (variable) length += 4 * count;
+    const width = sizes[f.kind] ?? 0;
+    const capacity = variable
+      ? Math.min(
+          maxBytes - length,
+          count * Math.min(f.maxLen || maxValue, maxValue),
+        )
+      : width * count;
+    check(capacity >= 0 && length + capacity <= maxBytes, "byte limit");
+    const values = frameInput(input.values, false, capacity);
+    let ends;
+    if (variable) ends = columnEnds(f, values, input.offsets, count);
+    else {
+      check(
+        input.offsets === undefined && values.length === capacity,
+        "scalar count",
+      );
+      checkScalars(f.kind, values);
+    }
+    length += values.length;
+    checked.push({ values, ends, tags, width, tagged: !!f.mode });
+  }
+  const out = new Uint8Array(length),
+    dv = view(out);
+  out.set(header);
+  out[4] = Layout.Columnar;
+  dv.setUint32(16, n, true);
+  dv.setUint32(20, length - table, true);
+  let pos = base;
+  for (let i = 0; i < checked.length; i++) {
+    const { values, ends, tags, width, tagged } = checked[i];
+    if (!ends && !tagged) {
+      out.set(values, pos);
+      pos += values.length;
+    } else {
+      let offset = 0,
+        next = 4;
+      for (let row = 0; row < n; row++) {
+        if (tagged) {
+          const tag = tags ? tags[row] : 2;
+          out[pos++] = tag;
+          if (tag !== 2) continue;
+        }
+        let size = width;
+        if (ends) {
+          size = ends.getUint32(next, true) - offset;
+          next += 4;
+          dv.setUint32(pos, size, true);
+          pos += 4;
+        }
+        if (size <= 16) {
+          for (let j = 0; j < size; j++) out[pos + j] = values[offset + j];
+        } else out.set(values.subarray(offset, offset + size), pos);
+        offset += size;
+        pos += size;
+      }
+    }
+    dv.setUint32(table + 4 * (i + 1), pos - base, true);
+  }
+  check(pos === length, "column byte count");
+  return out;
 }
 
 const snapshotPrefix = 20;
@@ -1765,6 +1964,12 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       undefined,
       this.#plan,
     );
+  }
+
+  /** Encode already ordered, packed columns. The caller owns row identity
+   * and revision consistency. No input buffer is retained. */
+  encodeColumns(count: number, columns: readonly ColumnInput[]): Uint8Array {
+    return encodeColumns(this.#schema, this.#plan.header, count, columns);
   }
 
   #rowFrame(bytes: Uint8Array, expected: number) {

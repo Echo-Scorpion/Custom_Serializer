@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { Kind } from "custom-serializer-reference";
 import { codec } from "./entry.ts";
 import { codec as line } from "./line.ts";
 
@@ -33,6 +34,86 @@ const original = codec.decode(frames.General);
 const columns = new Uint8Array(readFileSync("columns.bin"));
 assert.deepEqual(columns, frames.Columnar);
 assert.deepEqual(codec.decode(columns), original);
+// Construct the same columns from literal application values. This does
+// not depend on any of the row codecs or on the host byte order.
+function packed(width, method, ...cells) {
+  const bytes = new Uint8Array(width * cells.length);
+  const view = new DataView(bytes.buffer);
+  cells.forEach((value, i) => view[method](i * width, value, true));
+  return bytes;
+}
+const ends = (...words) => packed(4, "setUint32", ...words);
+const encoder = new TextEncoder();
+const inputs = [
+  {
+    fieldId: 1,
+    kind: Kind.Text,
+    values: encoder.encode("0001-Ø\ufeff中\0💡"),
+    offsets: ends(0, 7, 18, 18),
+  },
+  {
+    fieldId: 2,
+    kind: Kind.I64,
+    values: packed(8, "setBigInt64", -(2n ** 63n), 2n ** 63n - 1n, -1n),
+  },
+  {
+    fieldId: 3,
+    kind: Kind.U64,
+    values: packed(8, "setBigUint64", 2n ** 64n - 1n, 0n, 128n),
+  },
+  {
+    fieldId: 4,
+    kind: Kind.F64,
+    values: packed(8, "setFloat64", -0, 0.125, 123.5),
+  },
+  {
+    fieldId: 6,
+    kind: Kind.Text,
+    values: encoder.encode("01.2300"),
+    offsets: ends(0, 7),
+    tags: Uint8Array.of(0, 1, 2),
+  },
+  {
+    fieldId: 7,
+    kind: Kind.Bool,
+    values: Uint8Array.of(0, 1),
+    tags: Uint8Array.of(2, 1, 2),
+  },
+  {
+    fieldId: 8,
+    kind: Kind.Bytes,
+    values: Uint8Array.of(0, 255, 3, 1, 2, 3, 4, 5),
+    offsets: ends(0, 3, 3, 8),
+  },
+  {
+    fieldId: 9,
+    kind: Kind.F32,
+    values: packed(4, "setFloat32", -1.25, 0, 3.25),
+  },
+  { fieldId: 10, kind: Kind.U8, values: Uint8Array.of(255, 0, 1) },
+  {
+    fieldId: 11,
+    kind: Kind.U16,
+    values: packed(2, "setUint16", 65535, 256, 42),
+  },
+  {
+    fieldId: 12,
+    kind: Kind.U32,
+    values: packed(4, "setUint32", 2 ** 32 - 1, 127, 128),
+  },
+  { fieldId: 13, kind: Kind.I8, values: packed(1, "setInt8", -128, 127, 0) },
+  {
+    fieldId: 14,
+    kind: Kind.I16,
+    values: packed(2, "setInt16", -32768, 324, 0),
+  },
+  {
+    fieldId: 15,
+    kind: Kind.I32,
+    values: packed(4, "setInt32", -(2 ** 31), -8910, 0),
+  },
+];
+assert.deepEqual(codec.encodeColumns(3, inputs), columns);
 assert.equal(codec.validateFrame(frames.General), original.length);
 assert.equal(original[0].code, "0001-Ø");
 assert.equal(original[0].price, 2n ** 64n - 1n);

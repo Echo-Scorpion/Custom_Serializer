@@ -24,6 +24,231 @@ const numeric = [
   { 2: "", 4: 0n, 8: true, 22: new Uint8Array([0, 255]) },
 ];
 const codec = new NamedCodec(template, names);
+// Packed inputs have a common row order. The three tag states consume
+// distinct amounts of source data. Offsets count UTF-8 bytes.
+{
+  const bytes = Uint8Array.of.bind(Uint8Array);
+  function offsets(...words) {
+    const b = new Uint8Array(4 * words.length);
+    const v = new DataView(b.buffer);
+    words.forEach((x, i) => v.setUint32(i * 4, x, true));
+    return b;
+  }
+  const stock = new Uint8Array(24);
+  records.forEach((r, i) =>
+    new DataView(stock.buffer).setBigInt64(i * 8, r.stock, true),
+  );
+  const columns = [
+    {
+      fieldId: 2,
+      kind: Kind.Text,
+      values: new TextEncoder().encode("000-Ø二"),
+      offsets: offsets(0, 6, 9, 9),
+    },
+    { fieldId: 4, kind: Kind.I64, values: stock, tags: bytes(2, 2, 2) },
+    { fieldId: 8, kind: Kind.Bool, values: bytes(0, 1), tags: bytes(1, 2, 2) },
+    {
+      fieldId: 22,
+      kind: Kind.Bytes,
+      values: bytes(0, 255),
+      offsets: offsets(0, 2),
+      tags: bytes(0, 1, 2),
+    },
+  ];
+  const expected = codec.encode(records, Layout.Columnar);
+  const pack = (input = columns) => codec.encodeColumns(3, input);
+  assert.deepEqual(pack(), expected);
+  assert.deepEqual(codec.decode(pack()), records);
+  const empty = columns.map(({ kind, fieldId }) => ({
+    kind,
+    fieldId,
+    values: bytes(),
+    ...(kind >= Kind.Text ? { offsets: offsets(0) } : {}),
+  }));
+  assert.deepEqual(
+    codec.encodeColumns(0, empty),
+    codec.encode([], Layout.Columnar),
+  );
+  const plain = columns.map(
+    ({ fieldId, kind, values, offsets: ends, tags }) => ({
+      fieldId,
+      kind,
+      values: values.slice(),
+      ...(ends ? { offsets: ends.slice() } : {}),
+      ...(tags ? { tags: tags.slice() } : {}),
+    }),
+  );
+  const kept = pack(plain);
+  for (const column of plain) {
+    column.values.fill(42);
+    column.tags?.fill(255);
+    column.offsets?.fill(0);
+  }
+  assert.deepEqual(kept, expected);
+  const withField = (i, patch) => columns.with(i, { ...columns[i], ...patch });
+  for (const count of [-1, NaN, 0.5, 100001, 2 ** 32, "3"])
+    assert.throws(() => codec.encodeColumns(count, columns));
+  for (const bad of [
+    null,
+    [],
+    columns.slice(1),
+    [...columns, columns[1]],
+    columns.toReversed(),
+    columns.with(1, columns[0]),
+    columns.with(2, null),
+    withField(0, { fieldId: 1 }),
+    withField(0, { id: 2 }),
+    withField(3, { kind: Kind.Text }),
+    withField(1, { values: stock.subarray(0, 23) }),
+    withField(1, { values: new Uint8Array(25) }),
+    withField(1, { values: new Uint16Array(12) }),
+    withField(1, { offsets: bytes() }),
+    withField(0, { offsets: offsets(0, 5, 9, 9) }), // between the two bytes of Ø
+    withField(0, { offsets: offsets(1, 6, 9, 9) }),
+    withField(0, { offsets: offsets(0, 9, 9, 9) }),
+    withField(0, { offsets: offsets(0, 6, 4, 9) }),
+    withField(0, { offsets: offsets(0, 6, 10, 9) }),
+    withField(0, { offsets: offsets(0, 6, 6, 6) }),
+    withField(0, { offsets: offsets(0, 6, 9) }),
+    withField(0, { offsets: offsets(0, 6, 9, 9, 9) }),
+    withField(0, { offsets: undefined }),
+    withField(0, { offsets: offsets(0, 6, 9, 0xffffffff) }),
+    withField(0, { values: columns[0].values.with(8, 255) }),
+    withField(1, { tags: bytes(2, 2, 1) }),
+    withField(2, { tags: bytes(0, 2, 2) }),
+    withField(2, { tags: bytes(2, 2) }),
+    withField(2, { values: bytes(0, 2) }),
+    withField(2, { tags: bytes(2, 2, 2) }),
+    withField(2, { tags: bytes(2, 2, 3) }),
+    withField(2, { tags: null }),
+    withField(3, { tags: bytes(0, 1, 1) }),
+    withField(3, { values: new Uint8Array(5), offsets: offsets(0, 5) }),
+    withField(3, { offsets: offsets(0, 2, 2) }),
+    withField(3, { [Symbol("extra")]: true }),
+  ]) {
+    assert.throws(() => pack(bad));
+  }
+  const fields = Array.from({ length: 11 }, (_, i) => ({
+    id: i + 1,
+    kind: Kind.Bytes,
+  }));
+  const wide = new NamedCodec(
+    encode({ id: 89, version: 1, fields }, []),
+    fields.map((f) => "c" + f.id),
+  );
+  assert.throws(() => wide.encodeColumns(100000, []), /cell limit/);
+  const chunk = new Uint8Array(8 * 1024 * 1024);
+  // Alias one buffer so testing the total-size bound costs only one value.
+  const large = fields.map(({ id, kind }) => ({
+    fieldId: id,
+    kind,
+    values: chunk,
+    offsets: offsets(0, chunk.length),
+  }));
+  assert.throws(() => wide.encodeColumns(1, large), /byte limit/);
+  const bound = new NamedCodec(
+    encode({ id: 90, version: 1, fields: [{ ...fields[0], maxLen: 16 }] }, []),
+    ["name"],
+  );
+  assert.throws(() => bound.encodeColumns(1, [large[0]]), /byte limit/);
+  assert.throws(() =>
+    bound.encodeColumns(1, [
+      { ...large[0], values: bytes(), offsets: offsets(0, 0), tags: undefined },
+    ]),
+  );
+  assert.throws(() => pack(withField(1, { offsets: undefined })));
+  // The packed floats have to pass the same finite check as ordinary rows.
+  for (const [kind, width, set] of [
+    [Kind.F32, 4, "setFloat32"],
+    [Kind.F64, 8, "setFloat64"],
+  ]) {
+    const values = new Uint8Array(2 * width),
+      v = new DataView(values.buffer);
+    const scalar = new NamedCodec(
+      encode(
+        { id: 45, version: 1, fields: [{ id: 1, kind, mode: Mode.Optional }] },
+        [],
+      ),
+      ["n"],
+    );
+    const columns = [{ fieldId: 1, kind, values }];
+    v[set](0, -0, true);
+    for (const n of [NaN, Infinity, -Infinity]) {
+      v[set](width, n, true);
+      assert.throws(() => scalar.encodeColumns(2, columns));
+    }
+    v[set](width, -2.5, true);
+    assert.deepEqual(
+      scalar.encodeColumns(2, columns),
+      scalar.encode([{ n: -0 }, { n: -2.5 }], Layout.Columnar),
+    );
+  }
+  // Callers cannot inject an iterator or subclass to forge scalar readings.
+  class Trap extends Uint8Array {
+    get length() {
+      return 0;
+    }
+    subarray() {
+      throw Error("unexpected subclass");
+    }
+    get buffer() {
+      throw Error("unexpected buffer");
+    }
+  }
+  const padded = new Trap(26);
+  padded.set(stock, 1);
+  const unaligned = new Trap(
+    Reflect.get(Object.getPrototypeOf(Uint8Array.prototype), "buffer", padded),
+    1,
+    24,
+  );
+  assert.deepEqual(pack(withField(1, { values: unaligned })), expected);
+  if (typeof SharedArrayBuffer !== "undefined") {
+    const shared = new Uint8Array(new SharedArrayBuffer(24));
+    shared.set(stock);
+    const frame = pack(withField(1, { values: shared }));
+    shared.fill(7);
+    assert.deepEqual(frame, expected);
+  }
+  const detached = stock.slice();
+  structuredClone(detached, { transfer: [detached.buffer] });
+  assert.throws(() => pack(withField(1, { values: detached })));
+  const bool = columns[2].values.slice();
+  const changed = withField(2, { values: bool }).with(3, {
+    ...columns[3],
+    get tags() {
+      bool[1] = 7;
+      return columns[3].tags;
+    },
+  });
+  assert.throws(() => pack(changed));
+  // Authentic typed arrays can still have a prototype with user code.
+  // Reading the brand of a later input must leave earlier checks valid.
+  bool[1] = 1;
+  const guarded = columns[3].values.slice();
+  Object.setPrototypeOf(
+    guarded,
+    new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          bool[1] = 6;
+          return Uint8Array.prototype;
+        },
+      },
+    ),
+  );
+  assert.deepEqual(
+    pack(
+      withField(2, { values: bool }).with(3, {
+        ...columns[3],
+        values: guarded,
+      }),
+    ),
+    expected,
+  );
+  assert.deepEqual(pack(), expected);
+}
 // A specialized read still consumes exactly one checked cell. Once any
 // read fails, a constructor cannot catch the error and keep going.
 {

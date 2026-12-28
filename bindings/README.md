@@ -231,6 +231,36 @@ const frame = encode(parts, [{ 1: "0003-Ø", 2: 12 }], Layout.General)
 const rows = decode(parts, frame)
 ```
 
+### Write packed TypeScript columns
+
+For the same `parts` schema, a generated or handwritten named codec can consume little-endian `Uint8Array` views directly.
+
+```ts
+import { NamedCodec, type ColumnInput } from "./index.ts"
+
+const codec = new NamedCodec(encode(parts, []), ["code", "quantity"])
+const quantities = new Uint8Array(8)
+const view = new DataView(quantities.buffer)
+view.setInt32(0, 12, true)
+view.setInt32(4, -1, true)
+const columns: ColumnInput[] = [
+  {
+    fieldId: 1,
+    kind: Kind.Text,
+    values: new TextEncoder().encode("0003-ØA"),
+    offsets: Uint8Array.of(0,0,0,0, 7,0,0,0, 8,0,0,0),
+  },
+  { fieldId: 2, kind: Kind.I32, values: quantities },
+]
+const packed = codec.encodeColumns(2, columns)
+```
+
+Pass an array with one entry per schema field in order. Each entry has its own `fieldId`, `kind` and `values`. Omit unused properties. Supply `offsets` for text and bytes only, with an initial zero and one little-endian u32 end per **present** value. Count encoded bytes. Empty values repeat the previous end. A boundary inside a UTF-8 sequence is invalid. Scalars are tightly packed with finite floats and one byte per boolean (0 or 1).
+
+Omit `tags` if every row has a value. Otherwise supply a byte per row. A 0 means absent (optional fields only), 1 means null (nullable or optional fields), and 2 consumes the next value. For example, `tags: Uint8Array.of(0, 1, 2)` consumes only one value. The schema supplies application tags. Convert to the declared units before writing.
+
+The call borrows ordinary buffers synchronously and returns an independent Columnar frame. Detached buffers fail. Each shared view is copied before its bytes are checked. Hold a stable, authorized revision in the same order across all columns for the whole call. Copies of different views cannot guarantee this. Include conversion and synchronization costs when comparing against row writers.
+
 ## Compatibility
 
 Both clients support all four binary layouts and can apply Rust-produced deltas to a known snapshot. They read strictly and leave schema migration and semantic adapter logic to the application. The portable limits are 64 MiB per frame, 8 MiB per value, 1,024 fields, 100,000 rows and 1,000,000 cells. The Rust application can use matching limits.

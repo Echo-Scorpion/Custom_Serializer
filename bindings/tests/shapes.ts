@@ -1,10 +1,25 @@
 // Compile against the declarations produced from the actual Rust record.
+import type { ColumnInput } from "custom-serializer-reference";
 import { codec, type Row } from "./entry.ts";
 import { codec as line } from "./line.ts";
 
 declare const data: Uint8Array;
 const rows: Row[] = codec.decode(data);
 const count: number = codec.validateFrame(data);
+const columns: readonly ColumnInput[] = [
+  { fieldId: 1, kind: 12, values: data, offsets: data },
+];
+const fromColumns: Uint8Array = codec.encodeColumns(count, columns);
+// @ts-expect-error Packed columns have no row field names.
+codec.encodeColumns(count, rows);
+const badColumn = {
+  fieldId: 1,
+  kind: 12,
+  values: data,
+  offsets: new Uint32Array(4),
+};
+// @ts-expect-error Offsets are little-endian bytes.
+codec.encodeColumns(count, [badColumn]);
 const compact = codec.prepare(rows, 4);
 const relayed = codec.prepareFrame(data, 4);
 const compactCount: number = codec.validateFrame(data, 4);

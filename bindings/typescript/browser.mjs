@@ -97,6 +97,35 @@ try {
       encode({ id: 9, version: 1, fields: [{ id: 1, kind: Kind.Text }] }, []),
       ["label"],
     );
+    const ends = Uint8Array.of(0, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0);
+    const columns = [
+      {
+        fieldId: 1,
+        kind: Kind.Text,
+        values: new TextEncoder().encode("A💡零"),
+        offsets: ends,
+      },
+    ];
+    const packed = text.encodeColumns(2, columns);
+    if (
+      !bytesEqual(
+        packed,
+        text.encode([{ label: "A" }, { label: "💡零" }], Layout.Columnar),
+      )
+    )
+      throw Error("packed text");
+    ends[4] = 2;
+    let split = false;
+    try {
+      text.encodeColumns(2, columns);
+    } catch (err) {
+      if (!(err instanceof RangeError || err instanceof TypeError)) throw err;
+      split = true;
+    }
+    if (!split) throw Error("split text accepted");
+    ends[4] = 1;
+    if (!bytesEqual(packed, text.encodeColumns(2, columns)))
+      throw Error("packed text recovery");
     for (const layout of [Layout.General, Layout.Compact]) {
       const utf = text.encode([{ label: "A" }, { label: "💡零" }], layout);
       if (

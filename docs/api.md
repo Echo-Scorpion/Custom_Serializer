@@ -106,6 +106,8 @@ Use `ColumnData::LittleEndian` for a packed slice. Fixed-width scalars have no o
 
 With `bindings`, `template.encode_columns_into(count, &columns, &mut buf, limits)` uses the same checks with a trusted runtime schema. The borrowed inputs are needed only for the call. Keep all columns in the same row order, authorized scope and source revision. The frame contains no proof that two same-length inputs describe the same records. Measure any sorting, column construction and conversion along with the write when starting from rows.
 
+The [Python](../bindings/README.md#write-packed-python-columns) and [TypeScript](../bindings/README.md#write-packed-typescript-columns) clients accept the same packed wire types and produce the same frame.
+
 ## Declarations
 
 A record must use nonzero identifiers, named fields and no more than one borrow lifetime.
