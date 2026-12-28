@@ -67,9 +67,9 @@ Pass a list, tuple or range of positions. Descending positions and repeats are v
 
 Preparation visits all records even for a one-record request. Keep the ordinary encoder for one-off requests. The capture retains the encoded bytes and one four-byte offset per record, plus an initial offset in portable Python. In Python, use `batch.allocated_bytes` to charge both buffers, including native spare capacity. Count each retained batch in full. The count excludes the Python objects, allocator overhead and any separate page orders.
 
-Use `codec.validate_frame(data)` in Python or `codec.validateFrame(data)` in TypeScript to check a complete General frame and get its row count without retaining records or offsets. Python requires immutable `bytes`. TypeScript checks the supplied byte range synchronously and copies shared input for a stable read. The result describes only the bytes checked during the call. Mutating or reusing the input invalidates it. A schema of required integers needs only exact header and length checks. All other schemas still require value or presence checks. These methods do not verify application labels, stream identity or access rights.
+Use `codec.validate_frame(data)` in Python or `codec.validateFrame(data)` in TypeScript to check a complete General frame and get its row count without retaining records or offsets. Python requires immutable `bytes`. TypeScript checks the supplied byte range synchronously and copies shared input for a stable read. The result describes only the bytes checked during the call. Mutating or reusing the input invalidates it. A General schema of required integers needs only exact header and length checks. All other schemas still require value or presence checks. These methods do not verify application labels, stream identity or access rights.
 
-For a relay, pass a complete General frame to `codec.prepare_frame(data)` in Python or `codec.prepareFrame(data)` in TypeScript. This checks the trusted schema and every field, including rows outside the next page, before returning a prepared batch. Python requires immutable `bytes`. The portable backend retains those bytes and the extension copies them. TypeScript copies the supplied `Uint8Array`, including a Node Buffer, so later mutations cannot change the result. The relay accepts only bare General frames. Use the snapshot reader for complete snapshots and deltas to enforce stream and revision checks. Authorization still belongs to the application.
+For a relay, pass a complete General frame to `codec.prepare_frame(data)` in Python or `codec.prepareFrame(data)` in TypeScript. This checks the trusted schema and every field, including rows outside the next page, before returning a prepared batch. Python requires immutable `bytes`. The portable backend retains those bytes and the extension copies them. TypeScript copies the supplied `Uint8Array`, including a Node Buffer, so later mutations cannot change the result. These calls accept bare General frames by default. In TypeScript, you can also request Compact explicitly. Use the snapshot reader for complete snapshots and deltas to enforce stream and revision checks. Authorization still belongs to the application.
 
 Use `batch.pages(range(start, stop))` to retain a consecutive order in constant space. For a one-off range, `batch.select(range(start, stop))` and `batch.snapshot(stream, revision, range(start, stop))` also avoid expanding positions. Checking two endpoints is constant time. Copying a page still costs time proportional to its byte length. Other reusable orders hold one machine word per position in the extension or a tuple of Python integer references in the portable client. Both paths enforce the portable frame limits and produce ordinary frames and snapshots readable by the existing TypeScript consumer.
 
@@ -82,7 +82,7 @@ const next = current.refresh(update);
 console.log(next.rows[0].quantity);
 ```
 
-The TypeScript producer also prepares General rows. Use `pages()` to keep the source order without allocating an index per position. To reuse any other order, pass an array to `pages(positions)`. The client captures that array as four bytes per position. The batch holds its own encoded bytes and four bytes per boundary. Each result has independent storage.
+The TypeScript producer can prepare General or Compact rows. Use `pages()` to keep the source order without allocating an index per position. To reuse any other order, pass an array to `pages(positions)`. The client captures that array as four bytes per position. The batch holds its own encoded bytes and four bytes per boundary. Each result has independent storage.
 
 ```ts
 const batch = codec.prepare(current.rows);
@@ -96,6 +96,19 @@ console.assert(current.refresh(delta).rows[0].quantity === 9);
 ```
 
 Here the last two arrays give the destination positions and the corresponding source positions. For a complete, identically ordered next revision, `updated.changes(current.checkpoint, 8n, [0])` produces the same bytes. `replaced` checks the wire schema and shares storage when replacing none or all of the rows. Use `select(positions)` or `snapshot(stream, revision, positions)` when a new selection is needed only once.
+
+To use Compact, pass `Layout.Compact` to each operation. Each call expects General when the layout is omitted. The reader compares the actual layout with your choice before recording offsets. Compact forwarding checks every variable-length integer for range and shortest encoding, including the last row. A replacement batch must match the original layout. Use a separate General batch for a delta that updates a Compact snapshot.
+
+```ts
+import { Layout } from "custom-serializer-reference";
+
+const compact = codec.prepare(current.rows, Layout.Compact);
+const frame = compact.select([0, 0]);
+console.assert(codec.validateFrame(frame, Layout.Compact) === 2);
+const relay = codec.prepareFrame(frame, Layout.Compact);
+const packetCopy = relay.snapshot(886n, 1n, [1]);
+console.assert(codec.open(886n, packetCopy).rows.length === 1);
+```
 
 Small TypeScript replacements can share the original dense frame and offsets. The batch keeps independent changed rows in a single table. Replacing the same row discards its earlier edit. The table holds at most 64 rows, at most one row in 32 and at most 64 KiB of row data. Larger edits or an accumulation of small edits rebuild the dense storage. These cutoffs are implementation details. Reading scattered positions after small edits can take more time. Old pages still return their original values.
 

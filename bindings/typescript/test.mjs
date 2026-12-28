@@ -4,6 +4,8 @@ import {
   encode,
   decode,
   applyDelta,
+  Layout,
+  Kind,
   schemaFromTemplate,
   NamedCodec,
 } from "./index.ts";
@@ -93,28 +95,37 @@ const frames = Object.fromEntries(
 const template = encode(schema, [], 1);
 assert.deepEqual(template, frames.Template);
 const imported = schemaFromTemplate(template);
-// Compare relay validation against the ordinary reader for every wire kind.
+// Compare relay validation with ordinary decoding, including the Rust
+// fixtures at the integer limits and every single-bit mutation.
 {
   const relay = new NamedCodec(
     template,
     schema.fields.map((f) => "field" + f.id),
   );
-  for (let bit = 0; bit < 8 * frames.General.length; bit++) {
-    const edited = frames.General.slice();
-    edited[bit >> 3] ^= 1 << (bit & 7);
-    let rows;
-    try {
-      rows = decode(schema, edited);
-    } catch (err) {
-      if (!(err instanceof RangeError || err instanceof TypeError)) throw err;
-      assert.throws(() => relay.prepareFrame(edited));
-      assert.throws(() => relay.validateFrame(edited));
-      continue;
+  for (const layout of [Layout.General, Layout.Compact]) {
+    const frame = layout === Layout.General ? frames.General : frames.Compact;
+    assert.equal(relay.validateFrame(frame, layout), rows.length);
+    const stable = relay.prepareFrame(frame, layout);
+    assert.deepEqual(stable.pages().frame(0, rows.length), frame);
+    for (let bit = 0; bit < 8 * frame.length; bit++) {
+      const edited = frame.slice();
+      edited[bit >> 3] ^= 1 << (bit & 7);
+      let decoded;
+      try {
+        decoded = decode(schema, edited);
+      } catch (err) {
+        if (!(err instanceof RangeError || err instanceof TypeError)) throw err;
+      }
+      if (decoded === undefined || edited[4] !== layout) {
+        assert.throws(() => relay.prepareFrame(edited, layout));
+        assert.throws(() => relay.validateFrame(edited, layout));
+        continue;
+      }
+      assert.equal(relay.validateFrame(edited, layout), decoded.length);
+      const batch = relay.prepareFrame(edited, layout);
+      assert.equal(batch.length, decoded.length);
+      assert.deepEqual(batch.pages().frame(0, decoded.length), edited);
     }
-    assert.equal(relay.validateFrame(edited), rows.length);
-    const batch = relay.prepareFrame(edited);
-    assert.equal(batch.length, rows.length);
-    assert.deepEqual(batch.pages().frame(0, rows.length), edited);
   }
 }
 const badKind = template.slice();
@@ -243,6 +254,33 @@ for (const invalid of [
 ]) {
   assert.throws(() => encode(narrow, [invalid], 4), RangeError);
 }
+// A valid first row never allows a relay to skip the last value. Both
+// small and wide Compact integers require the shortest canonical form.
+for (const [kind, bad] of [
+  [Kind.U8, [128, 2]],
+  [Kind.I16, [128, 128, 4]],
+  [Kind.U32, [128, 0]],
+  [Kind.I32, [255, 255, 255, 255, 16]],
+  [Kind.U64, [255, 0]],
+  [Kind.I64, [...Array(9).fill(255), 2]],
+  [Kind.U64, [...Array(10).fill(128), 1]],
+  [Kind.Bool, [2]],
+  [Kind.Text, [2, 0xc0, 0x80]],
+  [Kind.Text, [128, 0]],
+  [Kind.Bytes, [4, 1, 2, 3]],
+]) {
+  const schema = { id: 9, version: 1, fields: [{ id: 1, kind }] };
+  const template = encode(schema, []);
+  const relay = new NamedCodec(template, ["value"]);
+  const data = Uint8Array.of(...template, 0, ...bad);
+  const view = new DataView(data.buffer);
+  data[4] = Layout.Compact;
+  view.setUint32(16, 2, true);
+  view.setUint32(20, bad.length + 1, true);
+  assert.throws(() => decode(schema, data));
+  assert.throws(() => relay.validateFrame(data, Layout.Compact));
+  assert.throws(() => relay.prepareFrame(data, Layout.Compact));
+}
 const snapshot = { stream: 915n, revision: 17n, rows };
 const next = applyDelta(schema, snapshot, delta);
 assert.deepEqual(next, {
@@ -256,6 +294,10 @@ for (let n = 0; n < delta.length; n++)
   assert.throws(() => applyDelta(schema, snapshot, delta.subarray(0, n)));
 if (process.argv.includes("--corpus")) {
   const wire = readFileSync(0);
+  const relay = new NamedCodec(
+    template,
+    schema.fields.map((f) => "field" + f.id),
+  );
   let verdicts = "";
   for (let pos = 0; pos < wire.byteLength; ) {
     const n = wire.readUInt32LE(pos);
@@ -277,10 +319,19 @@ if (process.argv.includes("--corpus")) {
         )
       )
         throw error;
+      if (data[4] === Layout.General || data[4] === Layout.Compact) {
+        assert.throws(() => relay.validateFrame(data, data[4]));
+        assert.throws(() => relay.prepareFrame(data, data[4]));
+      }
       verdicts += "0";
       continue;
     }
     assert.deepEqual(encode(schema, result, data[4]), data);
+    if (data[4] === Layout.General || data[4] === Layout.Compact) {
+      assert.equal(relay.validateFrame(data, data[4]), result.length);
+      const batch = relay.prepareFrame(data, data[4]);
+      assert.deepEqual(batch.pages().frame(0, result.length), data);
+    }
     verdicts += "1";
   }
   console.log(verdicts);

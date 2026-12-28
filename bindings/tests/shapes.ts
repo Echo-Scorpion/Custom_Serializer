@@ -5,6 +5,13 @@ import { codec as line } from "./line.ts";
 declare const data: Uint8Array;
 const rows: Row[] = codec.decode(data);
 const count: number = codec.validateFrame(data);
+const compact = codec.prepare(rows, 4);
+const relayed = codec.prepareFrame(data, 4);
+const compactCount: number = codec.validateFrame(data, 4);
+compact.pages().frame(0, compactCount);
+relayed.select([0]);
+// @ts-expect-error The layout must be a numeric identifier.
+codec.prepare(rows, "Compact");
 // @ts-expect-error A complete frame must use a byte view.
 codec.validateFrame(rows);
 const retained = codec.receiver(1n).accept(data);

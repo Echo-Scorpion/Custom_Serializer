@@ -251,14 +251,16 @@ class Reader {
     }
     throw new RangeError("varint");
   }
-  variable() {
+  // Forwarding needs the very same width and canonicality checks, but
+  // no BigInt arithmetic. Its caller ignores the value.
+  variable(materialize = true) {
     const first = this.byte();
-    if (first < 128) return BigInt(first);
-    let n = BigInt(first & 127);
+    if (first < 128) return materialize ? BigInt(first) : 0n;
+    let n = materialize ? BigInt(first & 127) : 0n;
     for (let i = 1; i < 10; i++) {
       const b = this.byte();
       check(i !== 9 || b <= 1, "varint overflow");
-      n |= BigInt(b & 127) << BigInt(7 * i);
+      if (materialize) n |= BigInt(b & 127) << BigInt(7 * i);
       if (b < 128) {
         check(b !== 0, "overlong varint");
         return n;
@@ -344,14 +346,53 @@ class Reader {
     return f.kind === Kind.Text ? this.text(n) : Uint8Array.from(this.take(n));
   }
 
+  // For forwarding, verify text in place when possible and skip the
+  // materialization of byte arrays. Both layouts honor the same bounds.
+  checkContent(f: Field, at: number, size: number) {
+    const end = at + size;
+    checkSize(f, size);
+    check(end <= this.limit, "truncated input");
+    if (f.kind === Kind.Text && (size > 48 || !this.ascii(at, end))) {
+      const value = this.b.subarray(at, end);
+      if (typeof validUtf8 === "function")
+        check(validUtf8(value), "invalid UTF-8");
+      else utf8.decode(value);
+    }
+    return end;
+  }
+  smallInteger(k: number) {
+    const n = this.small();
+    check(n < integerLimit[k > 4 ? k - 4 : k], "integer range");
+    return n;
+  }
+  checkCompact(fields: readonly Field[], n: number, offsets?: Uint32Array) {
+    if (offsets) offsets[0] = this.at;
+    for (let i = 0; i < n; i++) {
+      for (const f of fields) {
+        if (f.mode && !present(this.byte(), f.mode)) continue;
+        const k = f.kind;
+        if (k >= Kind.Text) {
+          const size = this.small();
+          this.at = this.checkContent(f, this.at, size);
+        } else if (k <= Kind.I64) {
+          if (sizes[k] < 8) this.smallInteger(k);
+          else this.variable(false);
+        } else this.scalar(k, this.skip(sizes[k]));
+      }
+      if (offsets) offsets[i + 1] = this.at;
+    }
+    this.end();
+  }
   // Check the complete General payload in place. Every integer bit pattern
   // is valid. DataView bounds all loads and each row end is checked as well.
-  checkGeneral(
+  checkRows(
     fields: readonly Field[],
     n: number,
     plan: NamedPlan,
+    layout: number,
     offsets?: Uint32Array,
   ) {
+    if (layout === Layout.Compact) return this.checkCompact(fields, n, offsets);
     if (plan.integers) {
       // The minimum is exact for required integers, and every bit pattern is valid.
       check(
@@ -374,17 +415,7 @@ class Reader {
         const k = f.kind;
         if (k >= Kind.Text) {
           const size = dv.getUint32(at, true);
-          at += 4;
-          const end = at + size;
-          checkSize(f, size);
-          check(end <= this.limit, "truncated input");
-          if (k === Kind.Text && (size > 48 || !this.ascii(at, end))) {
-            const value = this.b.subarray(at, end);
-            if (typeof validUtf8 === "function")
-              check(validUtf8(value), "invalid UTF-8");
-            else utf8.decode(value);
-          }
-          at = end;
+          at = this.checkContent(f, at + 4, size);
         } else {
           if (k > Kind.I64) this.scalar(k, at);
           at += sizes[k];
@@ -404,8 +435,7 @@ class Reader {
     }
     if (k <= 8 && layout === 4) {
       if (sizes[k] < 8) {
-        const n = this.small();
-        check(n < integerLimit[k > 4 ? k - 4 : k], "integer range");
+        const n = this.smallInteger(k);
         return k <= 4 ? n : (n >>> 1) ^ -(n & 1);
       }
       const encoded = this.variable();
@@ -985,7 +1015,7 @@ export interface PreparedPages {
   ): Uint8Array;
 }
 
-/** Immutable General records. Assign a new stream if membership, order or authority changes. */
+/** Immutable General or Compact records. Assign a new stream if membership, order or authority changes. */
 export interface PreparedBatch {
   readonly length: number;
   /** Data and offset capacities, including shared allocations, excluding JS object overhead. */
@@ -998,6 +1028,7 @@ export interface PreparedBatch {
   ): Uint8Array;
   pages(positions?: readonly number[]): PreparedPages;
   replaced(positions: readonly number[], patch: PreparedBatch): PreparedBatch;
+  /** Only a General batch can supply a delta's replacement rows. */
   changes(
     base: Checkpoint,
     revision: bigint,
@@ -1057,6 +1088,10 @@ function outputPrefix(target: Uint8Array, length: number): Uint8Array {
 // A validation-only call can borrow an ordinary buffer synchronously.
 // Build a plain view so subclasses cannot change bounds or methods. A
 // shared input needs its own copy to keep one stable view during the check.
+function rowLayout(layout: number) {
+  check(layout === Layout.General || layout === Layout.Compact, "row layout");
+}
+
 function frameInput(frame: Uint8Array, retain: boolean) {
   check(
     frame instanceof Uint8Array &&
@@ -1300,6 +1335,7 @@ class PreparedRecords implements PreparedBatch {
     positions: readonly number[],
     sourcePositions?: readonly number[],
   ) {
+    check(this.#bytes[4] === Layout.General, "deltas require General rows");
     const { stream, revision: prior, count } = base;
     u64(stream);
     u64(prior);
@@ -1470,27 +1506,36 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     );
   }
 
-  /** Check the entire General frame and return the count without retaining data. */
-  validateFrame(frame: Uint8Array): number {
-    const bytes = frameInput(frame, false);
-    const { body, layout, n } = frameBody(this.#schema, bytes, this.#plan);
-    check(layout === Layout.General, "expected General frame");
-    body.checkGeneral(this.#schema.fields, n, this.#plan);
+  #rowFrame(bytes: Uint8Array, expected: number) {
+    const frame = frameBody(this.#schema, bytes, this.#plan);
+    check(frame.layout === expected, "unexpected row layout");
+    return frame;
+  }
+
+  /** Check a complete General or explicit Compact frame without retaining data. */
+  validateFrame(frame: Uint8Array, layout: number = Layout.General): number {
+    rowLayout(layout);
+    const { body, n } = this.#rowFrame(frameInput(frame, false), layout);
+    body.checkRows(this.#schema.fields, n, this.#plan, layout);
     return n;
   }
 
-  /** Own and check a whole General frame. Callers authorize each selection. */
-  prepareFrame(frame: Uint8Array): PreparedBatch {
+  /** Own and check a whole frame. Callers authorize each selection. */
+  prepareFrame(
+    frame: Uint8Array,
+    layout: number = Layout.General,
+  ): PreparedBatch {
+    rowLayout(layout);
     const bytes = frameInput(frame, true);
-    const { body, layout, n } = frameBody(this.#schema, bytes, this.#plan);
-    check(layout === Layout.General, "expected General frame");
+    const { body, n } = this.#rowFrame(bytes, layout);
     const offsets = new Uint32Array(n + 1);
-    body.checkGeneral(this.#schema.fields, n, this.#plan, offsets);
+    body.checkRows(this.#schema.fields, n, this.#plan, layout, offsets);
     return new PreparedRecords(captureKey, this.#schema, bytes, offsets);
   }
 
-  /** Capture the entire input as General rows with bounded offsets. */
-  prepare(rows: readonly T[]): PreparedBatch {
+  /** Capture the entire input as General or explicit Compact rows. */
+  prepare(rows: readonly T[], layout: number = Layout.General): PreparedBatch {
+    rowLayout(layout);
     check(Array.isArray(rows), "row array required");
     const n = rows.length;
     counts(this.#schema, n);
@@ -1502,7 +1547,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     const packet = encodeRows(
       this.#schema,
       stable,
-      Layout.General,
+      layout,
       this.#names,
       undefined,
       this.#plan,

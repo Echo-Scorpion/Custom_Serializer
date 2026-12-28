@@ -65,6 +65,15 @@ assert.deepEqual(
   codec.snapshot(916n, selected.revision, selected.rows, 4),
 );
 assert.deepEqual(codec.open(916n, compact).rows, selected.rows);
+assert.equal(codec.validateFrame(frames.Compact, 4), original.length);
+for (const batch of [
+  codec.prepare(original, 4),
+  codec.prepareFrame(frames.Compact, 4),
+]) {
+  assert.deepEqual(batch.snapshot(916n, selected.revision, [2, 0, 2]), compact);
+  assert.deepEqual(batch.pages().frame(0, original.length), frames.Compact);
+  assert.throws(() => batch.changes(first.checkpoint, 18n, [1]));
+}
 const replacement = { ...original[1], note: "Revised" };
 const prepared = codec.prepare(original);
 assert.deepEqual(

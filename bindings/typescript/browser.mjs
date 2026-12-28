@@ -61,6 +61,20 @@ try {
     const picked = [source.rows[7], source.rows[3], source.rows[7]];
     if (codec.validateFrame(codec.encode(source.rows)) !== source.rows.length)
       throw Error("row count");
+    const small = codec.encode(source.rows, Layout.Compact);
+    const compact = codec.prepareFrame(small, Layout.Compact);
+    if (
+      codec.validateFrame(small, Layout.Compact) !== source.rows.length ||
+      !bytesEqual(
+        compact.select([7, 3, 7]),
+        codec.encode(picked, Layout.Compact),
+      ) ||
+      !bytesEqual(
+        codec.prepare(picked, Layout.Compact).pages().snapshot(745n, 17n, 0, 3),
+        codec.snapshot(745n, 17n, picked, Layout.Compact),
+      )
+    )
+      throw Error("compact relay");
     const forwarded = codec.prepareFrame(codec.encode(source.rows));
     if (!bytesEqual(forwarded.select([7, 3, 7]), codec.encode(picked)))
       throw Error("relayed page");
@@ -83,26 +97,31 @@ try {
       encode({ id: 9, version: 1, fields: [{ id: 1, kind: Kind.Text }] }, []),
       ["label"],
     );
-    const utf = text.encode([{ label: "A" }, { label: "💡零" }]);
-    if (text.validateFrame(utf) !== 2 || text.prepareFrame(utf).length !== 2)
-      throw Error("unicode relay");
-    utf[utf.length - 1] = 255;
-    let rejected = false;
-    try {
-      text.prepareFrame(utf);
-    } catch (err) {
-      if (!(err instanceof TypeError || err instanceof RangeError)) throw err;
-      rejected = true;
+    for (const layout of [Layout.General, Layout.Compact]) {
+      const utf = text.encode([{ label: "A" }, { label: "💡零" }], layout);
+      if (
+        text.validateFrame(utf, layout) !== 2 ||
+        text.prepareFrame(utf, layout).length !== 2
+      )
+        throw Error("unicode relay");
+      utf[utf.length - 1] = 255;
+      let rejected = false;
+      try {
+        text.prepareFrame(utf, layout);
+      } catch (err) {
+        if (!(err instanceof TypeError || err instanceof RangeError)) throw err;
+        rejected = true;
+      }
+      if (!rejected) throw Error("invalid text accepted");
+      rejected = false;
+      try {
+        text.validateFrame(utf, layout);
+      } catch (err) {
+        if (!(err instanceof TypeError || err instanceof RangeError)) throw err;
+        rejected = true;
+      }
+      if (!rejected) throw Error("invalid text accepted during validation");
     }
-    if (!rejected) throw Error("invalid text accepted");
-    rejected = false;
-    try {
-      text.validateFrame(utf);
-    } catch (err) {
-      if (!(err instanceof TypeError || err instanceof RangeError)) throw err;
-      rejected = true;
-    }
-    if (!rejected) throw Error("invalid text accepted during validation");
     const patch = codec.prepare([source.rows[3]]);
     const delta = patch.changes(source.checkpoint, 18n, [7], [0]);
     if (

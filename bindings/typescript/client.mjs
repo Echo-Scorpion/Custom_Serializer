@@ -31,6 +31,91 @@ for (const layout of Object.values(Layout)) {
 }
 console.log("Named records match ID records in every layout");
 
+// Compact is an explicit preparation choice. A selection preserves the
+// requested order, including repeated positions and all three presence states.
+{
+  const compact = codec.prepare(records, Layout.Compact);
+  const order = [2, 1, 0, 2];
+  const selected = order.map((i) => records[i]);
+  const expected = codec.encode(selected, Layout.Compact);
+  assert.deepEqual(compact.select(order), expected);
+  assert.deepEqual(
+    compact.pages(order).snapshot(8n, 90n, 0, order.length),
+    codec.snapshot(8n, 90n, selected, Layout.Compact),
+  );
+  for (const unsupported of [0, Layout.Fixed, Layout.Columnar, 5, null, NaN])
+    assert.throws(() => codec.prepare(records, unsupported));
+}
+
+// Sparse edits preserve the original Compact rows. CSD1 replacement
+// payloads always use General, even for the empty heartbeat.
+{
+  const rows = Array.from({ length: 128 }, (_, i) => records[i % 3]);
+  const before = codec.prepare(rows, Layout.Compact);
+  const patch = codec.prepare([records[2]], Layout.Compact);
+  const edited = before.replaced([1], patch);
+  const expected = codec.encode(rows.with(1, records[2]), Layout.Compact);
+  assert.deepEqual(edited.pages().frame(0, rows.length), expected);
+  assert.deepEqual(
+    before.pages().frame(0, rows.length),
+    codec.encode(rows, Layout.Compact),
+  );
+  const general = codec.prepare([records[2]]);
+  assert.throws(() => before.replaced([1], general));
+  assert.throws(() => general.replaced([0], patch));
+  const base = { stream: 8n, revision: 1n, count: rows.length };
+  for (const indices of [[], [1]])
+    assert.throws(() => edited.changes(base, 2n, indices), /General/);
+  const open = codec.open(base.stream, edited.snapshot(8n, 1n, [0, 1]));
+  const update = general.changes(open.checkpoint, 2n, [0], [0]);
+  assert.deepEqual(open.refresh(update).rows, [records[2], records[2]]);
+}
+
+// Capture the exact input slice, then forget the source. A caller's
+// destination has sentinels on both sides of the written prefix.
+{
+  const layout = Layout.Compact;
+  const compact = codec.encode(records, layout);
+  const source = new Uint8Array(compact.length + 5).fill(0xee);
+  source.set(compact, 3);
+  const input = source.subarray(3, 3 + compact.length);
+  assert.equal(codec.validateFrame(input, layout), records.length);
+  const archived = codec.prepareFrame(input, layout);
+  source.fill(0);
+  assert.equal(
+    archived.allocatedBytes,
+    compact.length + 4 * (records.length + 1),
+  );
+  const pages = archived.pages();
+  assert.deepEqual(pages.frame(0, records.length), compact);
+  const dst = new Uint8Array(pages.frameByteLength(1, 3) + 4).fill(0xcc);
+  const out = pages.frameInto(dst.subarray(2), 1, 3);
+  assert.deepEqual(out, codec.encode(records.slice(1), layout));
+  assert.equal(dst[1], 0xcc);
+  assert.equal(dst.at(-2), 0xcc);
+  assert.deepEqual(pages.frame(2, 2), codec.encode([], layout));
+  for (const other of [Layout.General, Layout.Fixed, Layout.Columnar]) {
+    const data = codec.encode(records, other);
+    assert.throws(() => codec.validateFrame(data, layout));
+    assert.throws(() => codec.prepareFrame(data, layout));
+    assert.throws(() => codec.validateFrame(compact, other));
+    assert.throws(() => codec.prepareFrame(compact, other));
+    if (other !== Layout.General) {
+      assert.throws(() => codec.validateFrame(data, other));
+      assert.throws(() => codec.prepareFrame(data, other));
+    }
+  }
+  assert.throws(() => codec.validateFrame(compact));
+  assert.throws(() => codec.prepareFrame(compact));
+  for (let i = 0; i < compact.length; i++) {
+    const cut = compact.slice(0, i);
+    if (i >= template.length)
+      new DataView(cut.buffer).setUint32(20, i - template.length, true);
+    assert.throws(() => codec.validateFrame(cut, layout));
+    assert.throws(() => codec.prepareFrame(cut, layout));
+  }
+}
+
 {
   const frame = codec.encode(records);
   const padded = new Uint8Array(frame.length + 17);
