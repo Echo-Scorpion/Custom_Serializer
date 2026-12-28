@@ -206,6 +206,9 @@ impl Template {
 
     /// Read a General frame matching the trusted template. The callback sees
     /// one reusable row of values whose text and bytes borrow the input.
+    /// Up to 16 cells use inline storage. Wider nonempty frames allocate
+    /// one temporary row. Both paths charge the active width in `Value`s
+    /// against [`Limits::max_row_storage`]. Empty frames need no row.
     /// Stage any effects until this returns success, as later rows can fail.
     pub fn try_decode<'a, E: From<Error>>(
         &self,
@@ -214,19 +217,28 @@ impl Template {
         mut visit: impl FnMut(&[Value<'a>]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let (count, mut data) = self.body(data, limits)?;
-        let mut values = Vec::new();
+        let width = self.fields.len();
         if count > 0 {
-            limits.storage::<Value>(self.fields.len())?;
-            values
-                .try_reserve_exact(self.fields.len())
-                .map_err(Error::from)?;
-            values.resize(self.fields.len(), Value::Missing);
+            limits.storage::<Value>(width)?;
         }
+        // Small records need no allocator call. A wide template still uses
+        // just one fallibly allocated scratch row, regardless of frame size.
+        let mut inline = [Value::Missing; 16];
+        let mut heap = Vec::new();
+        let values = if count == 0 {
+            &mut inline[..0]
+        } else if width <= inline.len() {
+            &mut inline[..width]
+        } else {
+            heap.try_reserve_exact(width).map_err(Error::from)?;
+            heap.resize(width, Value::Missing);
+            heap.as_mut_slice()
+        };
         for _ in 0..count {
             for (slot, &field) in values.iter_mut().zip(&self.fields) {
                 *slot = crate::wire::get::<GENERAL>(&mut data, field, limits)?;
             }
-            visit(&values)?;
+            visit(values)?;
         }
         if !data.is_empty() {
             return Err(Error::Invalid("trailing bytes").into());

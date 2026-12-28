@@ -458,3 +458,35 @@ fn an_integer_prefix_is_skipped_once_per_row_even_at_the_field_limit() {
         }
     }
 }
+
+#[test]
+fn callback_rows_charge_the_exact_storage_limit_across_inline_and_wide_widths() {
+    use custom_serializer::Value;
+    for width in [1, 8, 15, 16, 17, 256, 1024] {
+        let fields = vec![(Kind::U8, Mode::Required); width];
+        let empty = frame(&fields, 0, &[]);
+        let template = Template::from_bytes(&empty).unwrap();
+        let packet = frame(&fields, 2, &vec![11; width * 2]);
+        let mut limits = Limits::portable();
+        limits.max_row_storage = width * std::mem::size_of::<Value>() - 1;
+        assert_eq!(
+            template.try_decode::<Error>(&packet, limits, |_| panic!("over budget")),
+            Err(Error::Limit("row storage"))
+        );
+        limits.max_row_storage += 1;
+        let mut calls = 0;
+        template
+            .try_decode::<Error>(&packet, limits, |row| {
+                assert_eq!(row.len(), width);
+                assert!(row.iter().all(|cell| matches!(cell, Value::U8(11))));
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(calls, 2);
+        limits.max_row_storage = 0;
+        template
+            .try_decode::<Error>(&empty, limits, |_| panic!("no row"))
+            .unwrap();
+    }
+}
