@@ -272,7 +272,8 @@ def load_samples(path):
     return data, sizes
 
 
-def summarize(path, *, seen=None):
+def process_times(path, *, seen=None):
+    """Check raw samples and retain each process's integer batch timings."""
     data, sizes = load_samples(path)
     trials = set(next(iter(data.values())))
     if trials != set(range(1, len(trials) + 1)):
@@ -282,7 +283,6 @@ def summarize(path, *, seen=None):
     # p95 are measured integer durations. Keep the common batch factor out
     # of ratios and round only for display. Cache the JSON and Postcard
     # statistics so each control is sorted only once.
-    median = statistics.median
     medians = {}
     highs = {}
     for key, series in data.items():
@@ -299,7 +299,17 @@ def summarize(path, *, seen=None):
         for trial in trials:
             record_run(seen, ((key, series[trial]) for key, series in data.items()))
 
-    for key in data:
+    return sizes, medians, highs
+
+
+def summarize(path, *, seen=None):
+    yield from summarize_times(*process_times(path, seen=seen))
+
+
+def summarize_times(sizes, medians, highs):
+    median = statistics.median
+    trials = set(next(iter(medians.values())))
+    for key in medians:
         batch = calls(key)
         control = (*key[:3], "json")
         gains = [Fraction(medians[control][t], medians[key][t]) for t in trials]
@@ -421,13 +431,18 @@ def csv_text(rows):
     return out.getvalue()
 
 
-def verified(folder, *, seen=None):
-    rows = list(
-        summarize(folder / "samples.csv.gz", seen=set() if seen is None else seen)
+def verified_study(folder, *, seen=None):
+    times = process_times(
+        folder / "samples.csv.gz", seen=set() if seen is None else seen
     )
+    rows = list(summarize_times(*times))
     if csv_text(rows) != (folder / "summary.csv").read_text(encoding="ascii"):
         raise ValueError("summary disagrees with samples")
-    return rows
+    return rows, times
+
+
+def verified(folder, *, seen=None):
+    return verified_study(folder, seen=seen)[0]
 
 
 def compare(first, second):

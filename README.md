@@ -92,6 +92,8 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Compare fresh writes, prepared pages and replacement | `python tools/bench.py --pages` |
 | Compare change packets with matching prepared controls | `python tools/bench.py --revisions` |
 | Compare exclusive and immutable batch updates | `python tools/bench.py --exclusive` |
+| Compare complete frame validation paths | `python tools/bench.py --validation` |
+| [Inspect matched Rust timings offline](docs/performance.md#inspect-two-studies-together) | `python tools/report.py --pair docs/measurements/pages-primary docs/measurements/pages-repeat --output target/pages.html` |
 | Check a saved application study | `python tools/pilot.py --verify docs/measurements/pilot-primary` |
 | Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
 | Create the Rust archives and source ZIP | `python tools/package.py` |

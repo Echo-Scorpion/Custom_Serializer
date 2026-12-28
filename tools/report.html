@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Performance by workload · Custom Serializer</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #f8f8f5; --ink: #1c282f; --soft: #526370; --card: #fff;
+  --rule: #d9e0e0; --mark: #255d9a; --gain: #006552; --loss: #ac422c;
+
+  font: 15px/1.5 "Segoe UI",system-ui,sans-serif; color: var(--ink); background: var(--paper);
+}
+@media(prefers-color-scheme:dark){
+  :root {
+    --paper: #141a1d; --ink: #ebf1f3; --soft: #b1c3cb; --card: #1b2327;
+    --rule: #36454c; --mark: #97c6ff; --gain: #74dfc1; --loss: #ffac91;
+
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0 auto; max-width: 1140px; padding: 2rem clamp(12px, 4vw, 42px) 4rem }
+h1, h2, p, figure { margin: 0 }
+header { border-top: 3px solid var(--ink); padding-top: 16px }
+.kicker { font-size: .78rem; letter-spacing: .14em; font-weight: 650; color: var(--gain); text-transform: uppercase }
+h1 { margin: .28rem 0 .8rem; font-size: clamp(24px, 4vw, 34px); line-height: 1.2; letter-spacing: -.035em }
+h2 { font-size: 1.35rem; line-height: 1.25; font-weight: 600; letter-spacing: -.02em }
+.unit, .note, label, footer, figcaption { color: var(--soft); font-size: .87rem }
+.note { max-width: 85ch; margin-top: .72rem }
+form { display: grid; grid-template-columns: 1.2fr 1.2fr 1fr .6fr; margin: 1.2rem 0 1.6rem; gap: 12px }
+select {
+  display: block; margin-top: 4px; width: 100%; padding: 7px 9px; color: var(--ink);
+  background-color: var(--card); border: 1px solid var(--rule); border-radius: 6px;
+  font: inherit; font-size: .98rem; min-height: 40px;
+}
+form > *, .band > *, .bench > * { min-width: 0; overflow-wrap: anywhere }
+figure { font-variant-numeric: tabular-nums }
+figcaption, footer { display: flex; align-items: center; justify-content: space-between; gap: .45rem 1.1rem; flex-wrap: wrap }
+figcaption { margin: .5rem 0 1.35rem }
+footer { margin-top: 1.3rem; align-items: baseline }
+a { color: var(--mark); text-underline-offset: 3px }
+.count { color: var(--gain) }
+.legend { display: flex; gap: .8rem; align-items: baseline; flex-wrap: wrap }
+.dot, .diamond { display: inline-block; width: 9px; height: 9px; background: currentColor; border-radius: 50% }
+.diamond { transform: rotate(45deg); border-radius: 0; background: var(--paper); border: 2px solid currentColor }
+.band { display: grid; grid-template-columns: minmax(154px, 1fr) 1.25fr 82px 82px; gap: 16px; align-items: center }
+.band > :nth-child(n+3) { text-align: right }
+.head { padding: .3rem 0 .7rem; font-size: .8rem; color: var(--soft) }
+details { border-top: 1px solid var(--rule) }
+details:last-child { border-bottom: 1px solid var(--rule) }
+summary { cursor: pointer; list-style: none; padding: .78rem 0 }
+summary::-webkit-details-marker { display: none }
+.case { position: relative; padding-left: 1.42rem; line-height: 1.28; font-weight: 550 }
+.case:before { content: "+"; position: absolute; left: .16rem; top: 0; color: var(--mark); font: 18px/1 monospace }
+details[open] .case:before { content: "−" }
+.case small { display: block; margin-top: .22rem; font-weight: 400; color: var(--soft) }
+summary:hover .case, summary:focus-visible .case { color: var(--mark) }
+.axis, .track { position: relative; margin-inline: 16px }
+.axis { height: 1.2rem }
+.tick { position: absolute; transform: translateX(-50%); white-space: nowrap }
+.track { height: 2px; background: var(--rule) }
+.track .rule { position: absolute; top: -11px; height: 24px; border-left: 1px solid var(--soft) }
+.track .goal { border-left: 1px dashed var(--gain) }
+.track .dot, .track .diamond { position: absolute; top: -8px; margin-left: -4px }
+.track .diamond { top: 3px }
+.tick.goal, .pass { color: var(--gain); font-weight: 650 }
+.loss { color: var(--loss) }
+.bench { background: var(--card); padding: 12px 16px; border-radius: 8px; margin: 0 0 14px 1.42rem; font-size: .86rem }
+.bench h3 { font-size: 1em; color: var(--mark); margin: 0 0 5px }
+.samples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 12px }
+.samples table { width: 100%; border-collapse: collapse }
+th, td { text-align: right; padding: 3px 4px; font-weight: 400 }
+th:first-child { text-align: left; padding-left: 0 }
+thead { color: var(--soft); border-bottom: 1px solid var(--rule) }
+.samples p { margin-top: .45rem; color: var(--soft) }
+@media(max-width: 760px) {
+  form { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .band { grid-template-columns: minmax(0, 1fr) 5rem 5rem; gap: 6px }
+  .axis, .track { grid-column: 1/-1; grid-row: 2; margin: .6rem 18px }
+  .axis { margin-bottom: 0 }
+  .bench { margin-left: 0; padding: 10px }
+}
+@media(max-width: 440px) {
+  body { padding-top: 14px }
+  .band { grid-template-columns: minmax(0,1fr) 4.35rem 4.35rem; font-size: .9rem }
+  .case { padding-left: 1.16rem }
+  form { grid-template-columns: 1fr }
+  .bench { font-size: .8rem }
+}
+@media(pointer:coarse) { select { min-height: 44px; font-size: 16px } }
+@media print { body { padding: 0 } details { break-inside: avoid } }
+</style>
+<header>
+  <p class="kicker">Custom Serializer · Paired studies</p>
+  <h1>Performance by workload</h1>
+  <p class="unit">Each result uses the lower gain across studies A and B. Expand a row for elapsed time, bytes and process counts.</p>
+</header>
+<form>
+  <label>Workload<select id="scope"></select></label>
+  <label>Control<select id="control"></select></label>
+  <label>Candidate<select id="variant"></select></label>
+  <label id="size">Rows<select id="count"></select></label>
+</form>
+<figure>
+  <h2 aria-live="polite" id="headline"></h2>
+  <figcaption>
+    <span id="subtitle"></span>
+    <span class="legend">
+      <span><i class="dot"></i> Median</span>
+      <span><i class="diamond"></i> p95</span>
+      <span>Log scale · higher is faster</span>
+    </span>
+  </figcaption>
+  <div class="band head" aria-hidden="true">
+    <span>Smallest gain first</span><span class="axis" id="axis"></span>
+    <span>Median</span><span>p95</span>
+  </div>
+  <div id="cases"></div>
+</figure>
+<p class="note" id="basis"></p>
+<p class="note">Gains compare process medians or 95th percentiles within each run before taking the median of ratios. Times are medians across processes. A p95 for a batched test is a batch time divided by calls per batch.</p>
+<footer><span id="design"></span><span class="legend" id="sources"></span></footer>
+<noscript>Enable JavaScript to inspect the embedded results. The raw samples and summaries remain available in the study folders.</noscript>
+<script type="application/json" id="results"><!--PAIRED_RESULTS--></script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const panels = JSON.parse(byId("results").textContent);
+const scope = byId("scope"), control = byId("control"), variant = byId("variant"), count = byId("count");
+const selected = () => panels[scope.selectedIndex];
+const label = text => text.replaceAll("_", " ");
+const num = n => n.toLocaleString("en-US", { maximumSignificantDigits: 4 });
+const duration = ns => ns == null ? "—" : ns >= 1e6 ? num(ns / 1e6) + " ms"
+  : ns >= 1e3 ? num(ns / 1e3) + " µs" : num(ns) + " ns";
+const octets = b => b == null ? "—" : b.toLocaleString("en-US");
+function node(tag, text, css) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (css) el.className = css;
+  return el;
+}
+function options(menu, values, all = false) {
+  menu.replaceChildren();
+  if (all) menu.add(new Option("All", ""));
+  for (const value of new Set(values)) menu.add(new Option(label(String(value)), value));
+}
+function factor(x, pass) {
+  const n = num(x);
+  if (n === "10" && !pass) return "<10×";
+  if (n === "1" && x < 1) return "<1×";
+  return n + "×";
+}
+function color(x, pass) { return pass ? "pass" : x < 1 ? "loss" : ""; }
+function number(x, pass) { return node("span", factor(x, pass), color(x, pass)); }
+function summary(row) {
+  const refs = row.controls[control.value];
+  const gain = [0, 1].map(i => Math.min(...refs.map(d => d.gain[i])));
+  const met = [0, 1].map(i => refs.every(d => d.pass[i]));
+  return { row, refs, gain, met, floor: Math.min(...gain) };
+}
+function inspector(values, ref, index, runs) {
+  const part = node("div");
+  part.append(node("h3", index === 0 ? "Study A" : "Study B"));
+  const table = node("table");
+  const header = table.createTHead().insertRow();
+  for (const t of ["Path", "Median", "p95", "Bytes"]) header.append(node("th", t));
+  const body = table.createTBody();
+  function data(name, vals) {
+    const tr = body.insertRow();
+    tr.append(node("th", name));
+    tr.append(node("td", duration(vals[0])), node("td", duration(vals[1])), node("td", octets(vals[2])));
+  }
+  data("Control", ref.values);
+  data("Candidate", values);
+  const row = body.insertRow();
+  row.append(node("th", "Gain"));
+  for (const i of [0, 1]) row.insertCell().append(number(ref.gain[i], ref.pass[i]));
+  row.insertCell();
+  part.append(table);
+  if (ref.runs) part.append(node("p", "Runs at 10× · median " + ref.runs[0] + "/" + runs + " · p95 " + ref.runs[1] + "/" + runs));
+  return part;
+}
+function draw() {
+  const panel = selected();
+  const list = panel.rows.filter(r => r.controls[control.value] &&
+    (!variant.value || variant.value === r.variant) && (!count.value || count.value === String(r.n)))
+    .map(summary).sort((a, b) => a.floor - b.floor);
+  const total = list.length;
+  const passing = list.filter(x => x.met.every(Boolean)).length;
+  byId("headline").replaceChildren(node("span", passing + " of " + total, "count"),
+    " at or above 10× on both median and p95");
+  byId("subtitle").textContent = "Median ≥ 10× in " + list.filter(x => x.met[0]).length +
+    " · p95 ≥ 10× in " + list.filter(x => x.met[1]).length;
+  const xs = list.flatMap(x => x.gain);
+  const lo = Math.min(-.35, Math.floor(Math.min(...xs.map(x => Math.log10(x)))));
+  const hi = Math.max(1.3, Math.ceil(Math.max(...xs.map(x => Math.log10(x)))));
+  const axis = byId("axis");
+  const place = (parent, x, css, text) => {
+    const mark = node("span", text, css);
+    mark.style.left = (Math.log10(x) - lo) / (hi - lo) * 100 + "%";
+    parent.append(mark);
+  };
+  axis.replaceChildren();
+  const ticks = [1, 10];
+  if (lo <= -2) ticks.unshift(10 ** lo);
+  if (hi >= 3) ticks.push(10 ** hi);
+  for (const x of ticks) {
+    const value = x <= .001 || x >= 10000 ? x.toExponential(0).replace("+", "") : num(x);
+    place(axis, x, x === 10 ? "tick goal" : "tick", value + "×");
+  }
+  const fragment = document.createDocumentFragment();
+  for (const {row, refs, gain, met} of list) {
+    const group = node("details"), head = node("summary", null, "band");
+    const task = label(row.task).replace(/^(direct|vector) (\d+)$/, "$1 read · sample $2");
+    const title = node("span", task.charAt(0).toUpperCase() + task.slice(1), "case");
+    const unit = row.n === 1 ? (panel.singular || "row") : (panel.unit || "rows");
+    title.append(node("small", label(row.variant) + " · " + num(row.n) + " " + unit));
+    const plot = node("span", null, "track");
+    plot.setAttribute("aria-hidden", "true");
+    place(plot, 1, "rule");
+    place(plot, 10, "rule goal");
+    place(plot, gain[0], "dot " + color(gain[0], met[0]));
+    place(plot, gain[1], "diamond " + color(gain[1], met[1]));
+    head.append(title, plot, ...gain.map((x, i) => number(x, met[i])));
+    group.append(head);
+    group.addEventListener("toggle", () => {
+      if (group.open && group.children.length === 1) {
+        const detail = node("div", null, "bench samples");
+        row.values.forEach((values, i) => detail.append(inspector(values, refs[i], i, panel.runs)));
+        group.append(detail);
+      }
+    });
+    fragment.append(group);
+  }
+  byId("cases").replaceChildren(fragment);
+  byId("basis").textContent = panel.note;
+  byId("design").textContent = "2 studies · " + panel.runs + " processes per study";
+  const links = byId("sources");
+  links.replaceChildren();
+  for (const [name, url] of Object.entries(panel.sources || {})) {
+    if (!/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*\.csv$/.test(url)) continue;
+    const link = node("a", name);
+    link.href = url;
+    links.append(link);
+  }
+}
+function resizeRows() {
+  const rows = selected().rows.filter(r => r.controls[control.value] && (!variant.value || variant.value === r.variant));
+  const old = count.value;
+  options(count, rows.map(r => r.n).sort((a,b) => a-b), true);
+  if ([...count.options].some(o => o.value === old)) count.value = old;
+  draw();
+}
+function chooseRef() {
+  const old = variant.value;
+  options(variant, selected().rows.filter(r => r.controls[control.value]).map(r => r.variant), true);
+  if ([...variant.options].some(o => o.value === old)) variant.value = old;
+  resizeRows();
+}
+function choosePanel() {
+  const old = control.value;
+  options(control, selected().rows.flatMap(r => Object.keys(r.controls)));
+  if ([...control.options].some(o => o.value === old)) control.value = old;
+  count.value = "";
+  variant.value = "";
+  byId("size").firstChild.textContent = selected().unit || "Rows";
+  chooseRef();
+}
+options(scope, panels.map(p => p.title));
+scope.onchange = choosePanel;
+control.onchange = chooseRef;
+variant.onchange = resizeRows;
+count.onchange = draw;
+choosePanel();
+</script>

@@ -2,6 +2,20 @@
 
 The target is at least 10× for each operation against a named baseline. Track each size and ownership model separately. Faster serialization alone cannot establish the time to query, transfer and display a page.
 
+## Inspect two studies together
+
+Use a new output file for each report. The following example reads the original Rust study and the independent one-record study included in the source distribution.
+
+```sh
+python tools/report.py --pair docs/measurements/primary docs/measurements/repeat --pair docs/measurements/single-primary docs/measurements/single-repeat --output target/compare.html
+```
+
+Open the result locally. It works offline. Change the control to Postcard to see where an optimized binary format closes the gap. For validation, compare with the typed General reader. For prepared pages, first compare the same preparation in both formats. Then use **Fresh · same codec** to isolate the gain from preparing in advance. For exclusive edits, use **Immutable · same codec** to see what changing ownership contributed. A control that covers only part of a study narrows the displayed cases to those with a matching baseline. The count describes the visible cases.
+
+A row clears the target when **both** studies reach 10× for the median and p95 ratios. The two dots show the lower result for each measure separately. A lower result below 1× means the control was faster in at least one study. Expand a row to inspect both measurements, byte counts and how often the gain reached 10× in individual processes. The targets use exact ratios of raw batch durations, with calls per batch accounted for before comparisons. The times shown separately can have different middle processes, so dividing the displayed times can give a different result. The p95 describes the distribution of timed batches within each process.
+
+Use another `--pair` for each nonoverlapping Rust study. Timings from different releases remain historical evidence. Run both sides on the same machine, compiler and revision to measure a new release. The report rejects mismatched trial counts, different payload sizes, edited summaries, repeated samples and overlapping workload groups. It cannot verify which compiler, machine or binary produced a CSV. The pilot uses a different measurement format and has [its own verifier](pilot.md).
+
 ## Checking a complete frame
 
 Run `python tools/bench.py --validation --runs 10 --output target/validation-a` twice with distinct output directories. Compare them with `python tools/bench.py --compare target/validation-a target/validation-b`. This measures a count after consuming an entire valid message, including its length checks. It excludes network transport, identity verification, record retention and authorization. The mixed case uses the standard 15 fields. The other three cases isolate required integers, finite doubles and boolean flags.

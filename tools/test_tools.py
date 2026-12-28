@@ -636,6 +636,75 @@ class Evidence(unittest.TestCase):
             self.assertEqual(row["runs_ge10"], int(expected == 10))
             self.assertEqual(row["p95_ge10"], int(expected == 10))
 
+    def test_offline_report_keeps_exact_gates_and_checks_both_raw_studies(self):
+        from tools import report
+
+        def write(folder, json_ns, postcard_tail):
+            folder.mkdir()
+            records = list(self.samples())
+            for row in records:
+                row[-1] = {"json": json_ns, "postcard": 1000000}.get(row[4], 100000)
+                if row[4] == "postcard" and row[-2] == 10:
+                    row[-1] = postcard_tail
+                if row[4] == "general" and row[-2] == 10:
+                    row[-1] = 200000
+            with gzip.open(folder / "samples.csv.gz", "wt", newline="") as out:
+                w = csv.writer(out)
+                w.writerow(
+                    "trial ownership rows operation codec bytes batch iteration ns".split()
+                )
+                w.writerows(records)
+            (folder / "summary.csv").write_text(
+                bench.csv_text(self.report(records)), encoding="ascii"
+            )
+            return folder
+
+        with tempfile.TemporaryDirectory() as root:
+            a = write(Path(root) / "a", 1000000, 2000000)
+            b = write(Path(root) / "b", 999999, 1999999)
+            panels = report.pairs([(a, b)])
+            rows = [row for p in panels for row in p["rows"]]
+            self.assertEqual(len(rows), 74)
+            self.assertFalse(
+                any(r["variant"] in ("copy_frame", "clone_rows") for r in rows)
+            )
+            record = next(
+                r for r in rows if r["variant"] == "general" and r["task"] == "write"
+            )
+            self.assertEqual(record["values"], [[100000, 200000, 1000]] * 2)
+            reference = record["controls"]
+            self.assertEqual(reference["JSON"][0]["pass"], [True, False])
+            self.assertEqual(reference["JSON"][1]["pass"], [False, False])
+            self.assertEqual(reference["Postcard"][0]["pass"], [True, True])
+            self.assertEqual(reference["Postcard"][1]["pass"], [True, False])
+            self.assertEqual(reference["Postcard"][1]["gain"], [10, 9.999995])
+            scan = next(r for r in rows if r["task"] == "quantity")
+            self.assertNotIn("Postcard", scan["controls"])
+            with self.assertRaisesRegex(ValueError, "same samples"):
+                report.pairs([(a, a)])
+            (b / "summary.csv").write_text("changed", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "summary disagrees"):
+                report.pairs([(a, b)])
+
+    def test_offline_report_is_self_contained_and_does_not_replace_another_file(self):
+        from tools import report
+
+        panels = [{"title": "</script><em>one", "rows": []}]
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "summary.html"
+            report.write(file, panels)
+            first = file.read_text(encoding="utf8")
+            self.assertNotIn("<em>one", first)
+            self.assertNotIn("<script src=", first)
+            raw = first.split('<script type="application/json" id="results">')[1].split(
+                "</script>"
+            )[0]
+            self.assertEqual(json.loads(raw), panels)
+            with self.assertRaises(FileExistsError):
+                report.write(file, [])
+            self.assertEqual(first, file.read_text(encoding="utf8"))
+        self.assertIn("tools/report.html", package.FILES)
+
     def test_repacked_rust_study_cannot_count_twice(self):
         records = list(self.samples())
         header = "trial ownership rows operation codec bytes batch iteration ns".split()

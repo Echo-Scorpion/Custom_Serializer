@@ -2,6 +2,10 @@
 
 The [first](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1), [second](https://github.com/Echo-Scorpion/Custom_Serializer/issues/2) and [third](https://github.com/Echo-Scorpion/Custom_Serializer/issues/5) previews use the public interfaces below. Each test exercises an observable result using synthetic data.
 
+## Paired timing evidence
+
+Run `python -B -m unittest tools.test_tools` to check the benchmark and distribution tools. A synthetic comparison includes a ratio just below 10× that rounds to 10 at ordinary display precision. The [offline report](performance.md#inspect-two-studies-together) must retain the miss, check the summary against the raw samples, reject repeated processes and distinguish JSON from Postcard at both percentiles. CI also renders a checked study from the source tree.
+
 ## Prepared pages
 
 Run `python tools/bench.py --pages --runs 1 --output target/pages-smoke` and `python tools/bench.py --verify target/pages-smoke` for the same check as CI. Use an unused destination. The executable compares each output with its ordinary encoder before timing. It checks sorted, shuffled and repeated positions and verifies the original and updated bytes after a replacement. Timings on shared runners have no speed threshold.

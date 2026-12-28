@@ -54,6 +54,7 @@ FILES = (
         ".github/workflows/release.yml",
         "ruff.toml",
         "tools/build-requirements.txt",
+        "tools/report.html",
         "Cargo.lock",
         "Cargo.toml",
         "README.md",
@@ -344,6 +345,7 @@ def build(temp, offline, dirty, native_clients=None):
         "interop",
         "package",
         "pilot",
+        "report",
     ):
         subprocess.run(
             [sys.executable, "-B", f"tools/{command}.py", "--help"],

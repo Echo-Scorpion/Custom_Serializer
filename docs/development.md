@@ -18,6 +18,8 @@ python tools/bench.py --index --runs 10
 python tools/bench.py --pages --runs 10
 python tools/bench.py --revisions --runs 10
 python tools/bench.py --exclusive --runs 10
+python tools/bench.py --validation --runs 10
+python tools/report.py --pair docs/measurements/pages-primary docs/measurements/pages-repeat --output target/pages.html
 python tools/pilot.py --debug --demo target/inventory.html
 python tools/pilot.py --batch-output target/grouped-reads
 ```
