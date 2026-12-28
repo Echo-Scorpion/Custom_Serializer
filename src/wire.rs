@@ -50,12 +50,35 @@ pub(crate) fn header<'a, R: Record<'a>, const L: u8>(
     Ok(())
 }
 
-// Share the starting size for row batches and the General frame inside a
-// delta. A short estimate grows on demand and a long one is truncated.
+// For required General scalars this is exact. Allow one presence byte
+// for a tagged field and a small payload for text and byte strings. Never
+// reserve an entire declared string maximum just because it is permitted.
+pub(crate) const fn general_width(fields: &[Field]) -> usize {
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        let bytes = match field.kind.width() {
+            Some(width) => width,
+            None => {
+                4 + match field.max_len {
+                    1..=12 => field.max_len as usize,
+                    _ => 12,
+                }
+            }
+        };
+        let tag = !matches!(field.mode, Mode::Required) as usize;
+        total = total.saturating_add(bytes + tag);
+        i += 1;
+    }
+    total
+}
+
+// A short estimate grows on demand and a long one is truncated.
 #[inline]
-pub(crate) fn estimate(start: usize, count: usize, fields: usize, limits: Limits) -> usize {
+pub(crate) fn estimate(start: usize, count: usize, width: usize, limits: Limits) -> usize {
     start
-        .saturating_add(count.saturating_mul(fields).saturating_mul(8))
+        .saturating_add(count.saturating_mul(width))
         .min(limits.max_frame_bytes)
 }
 
@@ -78,7 +101,12 @@ fn begin<'a, 'out, R: Record<'a>, const L: u8, const N: usize>(
         limits.frame(total)?;
         total
     } else {
-        estimate(start, count, fields.len(), limits)
+        let width = if L == crate::layout::GENERAL {
+            const { general_width(R::SCHEMA.fields) }
+        } else {
+            fields.len().saturating_mul(8)
+        };
+        estimate(start, count, width, limits)
     };
     out.try_reserve(capacity)?;
     out.extend_from_slice(prefix);

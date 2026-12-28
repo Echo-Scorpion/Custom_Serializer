@@ -11,6 +11,7 @@ pub struct Template {
     bytes: Vec<u8>,
     fields: Vec<Field>,
     minimum_row: usize,
+    estimated_row: usize,
     scan: Scan,
 }
 
@@ -90,6 +91,7 @@ impl Template {
         Ok(Self {
             bytes: bytes.to_vec(),
             minimum_row: fields.iter().copied().map(minimum_cell::<GENERAL>).sum(),
+            estimated_row: crate::wire::general_width(&fields),
             scan: Scan::compile(&fields),
             fields,
         })
@@ -359,7 +361,7 @@ impl Template {
                 .ok_or(Error::Capacity)?;
             limits.frame(payload)?;
             let n = len32(count)?;
-            let capacity = estimate(payload, count, self.fields.len(), limits);
+            let capacity = estimate(payload, count, self.estimated_row, limits);
             out.try_reserve(capacity - offset).map_err(Error::from)?;
             out.extend_from_slice(&self.bytes);
             out[offset + 16..offset + 20].copy_from_slice(&n);

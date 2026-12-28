@@ -435,7 +435,8 @@ impl Delta {
             .checked_add(crate::wire::HEADER + fields.len() * 12)
             .ok_or(Error::Capacity)?;
         limits.frame(start)?;
-        let capacity = estimate(start, changes.len(), fields.len(), limits);
+        let width = const { crate::wire::general_width(R::SCHEMA.fields) };
+        let capacity = estimate(start, changes.len(), width, limits);
         out.try_reserve(capacity)?;
         out.extend_from_slice(&base.delta_header(revision, changes.len())?);
         for (index, _) in changes.clone() {

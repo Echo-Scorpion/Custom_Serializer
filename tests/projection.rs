@@ -62,6 +62,68 @@ fn streaming_a_projection_matches_the_same_batch_and_error_contract() {
 }
 
 #[test]
+fn narrow_scalar_batches_keep_a_small_footprint_when_prepared() {
+    #[derive(Record, Debug, PartialEq, Clone)]
+    #[record(id = 790, version = 3)]
+    struct State {
+        #[field(id = 1)]
+        checked: bool,
+        #[field(id = 2)]
+        zone: u8,
+        #[field(id = 3)]
+        held: i16,
+    }
+    let rows = vec![
+        State {
+            checked: true,
+            zone: 171,
+            held: -35
+        };
+        4096
+    ];
+    let packet = General::encode(&rows).unwrap();
+    let base = packet.len() + 4 * rows.len();
+    let test = |batch: custom_serializer::PreparedBatch| {
+        assert_eq!(batch.as_bytes(), packet);
+        // Allow spare capacity without retaining a full machine word for
+        // every one-byte flag and zone.
+        assert!(
+            batch.allocated_bytes() <= base + base / 4,
+            "retained {} bytes for {base} bytes of frame and index",
+            batch.allocated_bytes()
+        );
+    };
+    test(General::prepare(&rows).unwrap());
+    test(General::prepare_iter(rows.iter().cloned()).unwrap());
+    #[cfg(feature = "bindings")]
+    {
+        use custom_serializer::{Template, Value};
+        let schema = Template::from_bytes(&General::encode::<State>(&[]).unwrap()).unwrap();
+        let dynamic = schema
+            .try_prepare::<Error>(rows.len(), Limits::portable(), |i, fields| {
+                fields.push(Value::Bool(rows[i].checked))?;
+                fields.push(Value::U8(rows[i].zone))?;
+                fields.push(Value::I16(rows[i].held))
+            })
+            .unwrap();
+        test(dynamic);
+    }
+    #[cfg(feature = "delta")]
+    {
+        use custom_serializer::{Checkpoint, Delta};
+        let changes = rows.into_iter().enumerate().collect::<Vec<_>>();
+        let base = Checkpoint {
+            stream: 9,
+            revision: 44,
+            count: changes.len(),
+        };
+        let mut message = Vec::new();
+        Delta::encode_changes_into(base, 45, &changes, &mut message, Limits::portable()).unwrap();
+        assert!(message.capacity() <= message.len() + message.len() / 4);
+    }
+}
+
+#[test]
 fn a_bad_size_hint_never_returns_a_partial_frame() {
     struct Miscount {
         actual: usize,
