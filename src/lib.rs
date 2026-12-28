@@ -12,6 +12,8 @@ pub use bounded::BoundedText;
 mod delta;
 #[cfg(feature = "delta")]
 pub use delta::{Checkpoint, Delta, PendingRefresh, PreparedSnapshot, Refresh, Snapshot};
+#[cfg(all(feature = "bindings", feature = "delta"))]
+pub use delta::{FrameSnapshot, PendingFrame};
 mod layout;
 pub use layout::{
     decode, decode_compatible, decode_compatible_with_limits, decode_into, decode_into_with_limits,

@@ -1,4 +1,4 @@
-use super::{take, wide, Delta, PendingRefresh, Snapshot};
+use super::{take, wide, Checkpoint, Delta, PendingRefresh, Snapshot};
 use crate::{decode_into_with_limits, decode_with_limits, Error, Layout, Limits, Record, Result};
 
 /// Which kind of update the receiver has committed.
@@ -10,7 +10,7 @@ pub enum Refresh {
     Delta(usize),
 }
 
-fn envelope(stream: u64, mut bytes: &[u8], limits: Limits) -> Result<(u64, &[u8])> {
+pub(super) fn envelope(stream: u64, mut bytes: &[u8], limits: Limits) -> Result<(u64, &[u8])> {
     limits.frame(bytes.len())?;
     if take(&mut bytes, 4)? != b"CSS1" {
         return Err(Error::Magic);
@@ -20,6 +20,17 @@ fn envelope(stream: u64, mut bytes: &[u8], limits: Limits) -> Result<(u64, &[u8]
     }
     let revision = wide(&mut bytes)?;
     Ok((revision, bytes))
+}
+
+pub(super) fn recovery(current: Checkpoint, bytes: &[u8], limits: Limits) -> Result<(u64, &[u8])> {
+    let (revision, frame) = envelope(current.stream, bytes, limits)?;
+    let count = frame.get(16..20).ok_or(Error::Truncated)?;
+    if revision <= current.revision
+        || u32::from_le_bytes(count.try_into().unwrap()) as usize != current.count
+    {
+        return Err(Error::SnapshotMismatch);
+    }
+    Ok((revision, frame))
 }
 
 impl<R> Snapshot<R> {
@@ -88,13 +99,7 @@ impl<R> Snapshot<R> {
     where
         R: Record<'a>,
     {
-        let (revision, frame) = envelope(self.stream, bytes, limits)?;
-        let count = frame.get(16..20).ok_or(Error::Truncated)?;
-        if revision <= self.revision
-            || u32::from_le_bytes(count.try_into().unwrap()) as usize != self.rows.len()
-        {
-            return Err(Error::SnapshotMismatch);
-        }
+        let (revision, frame) = recovery(self.checkpoint(), bytes, limits)?;
         decode_into_with_limits(frame, spare, limits)?;
         validate(PendingRefresh {
             before: self,

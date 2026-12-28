@@ -4,6 +4,10 @@ use crate::layout::GENERAL;
 use crate::wire::{estimate, header, len32, take, word};
 use crate::{Error, General, Limits, Record, Result};
 
+#[cfg(feature = "bindings")]
+mod frame;
+#[cfg(feature = "bindings")]
+pub use frame::{FrameSnapshot, PendingFrame};
 mod prepared;
 mod snapshot;
 pub use prepared::PreparedSnapshot;
@@ -193,29 +197,13 @@ impl<R> Snapshot<R> {
     where
         R: Record<'a>,
     {
-        limits.frame(bytes.len())?;
-        if take(&mut bytes, 4)? != b"CSD1" {
-            return Err(Error::Magic);
-        }
-        let stream = wide(&mut bytes)?;
-        let base = wide(&mut bytes)?;
-        let revision = wide(&mut bytes)?;
-        let count = word(&mut bytes)? as usize;
-        if self.stream != stream
-            || self.revision != base
-            || revision <= base
-            || self.rows.len() != count
-        {
-            return Err(Error::SnapshotMismatch);
-        }
-        limits.check(count, R::SCHEMA.fields.len())?;
-        let n = word(&mut bytes)? as usize;
-        if n > count {
-            return Err(Error::Invalid("delta count"));
-        }
-        let index = take(&mut bytes, n.checked_mul(4).ok_or(Error::Capacity)?)?;
-        let positions = || (0..n).map(|slot| position_at(index, slot));
-        check_indices(positions(), count)?;
+        let (revision, index) = delta_envelope(
+            self.checkpoint(),
+            R::SCHEMA.fields.len(),
+            &mut bytes,
+            limits,
+        )?;
+        let n = index.len() / 4;
         // Bound decoded storage by the declared change count even for malicious headers.
         let inner = Limits {
             max_rows: n,
@@ -232,12 +220,46 @@ impl<R> Snapshot<R> {
             staged: spare,
         })?;
         // All validation and fallible conversions finish before the first swap.
-        for (i, row) in positions().zip(spare) {
+        for (slot, row) in spare.iter_mut().enumerate() {
+            let i = position_at(index, slot);
             std::mem::swap(&mut self.rows[i], row);
         }
         self.revision = revision;
         Ok(n)
     }
+}
+
+// Both receivers use the same revision, count and index checks before
+// decoding the enclosed General frame.
+fn delta_envelope<'a>(
+    current: Checkpoint,
+    fields: usize,
+    bytes: &mut &'a [u8],
+    limits: Limits,
+) -> Result<(u64, &'a [u8])> {
+    limits.frame(bytes.len())?;
+    if take(bytes, 4)? != b"CSD1" {
+        return Err(Error::Magic);
+    }
+    let stream = wide(bytes)?;
+    let base = wide(bytes)?;
+    let revision = wide(bytes)?;
+    let count = word(bytes)? as usize;
+    if current.stream != stream
+        || current.revision != base
+        || revision <= base
+        || current.count != count
+    {
+        return Err(Error::SnapshotMismatch);
+    }
+    limits.check(count, fields)?;
+    let n = word(bytes)? as usize;
+    if n > count {
+        return Err(Error::Invalid("delta count"));
+    }
+    let index = take(bytes, n.checked_mul(4).ok_or(Error::Capacity)?)?;
+    check_indices((0..n).map(|slot| position_at(index, slot)), count)?;
+    Ok((revision, index))
 }
 
 fn wide(data: &mut &[u8]) -> Result<u64> {

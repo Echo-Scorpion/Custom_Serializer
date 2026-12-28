@@ -221,6 +221,8 @@ assert_eq!(General::decode::<Entry>(&frame)?[0].code, "A9");
 # Ok::<(), custom_serializer::Error>(())
 ```
 
+Use `batch.records::<Item<'_>>()?` with a matching record type to read General or Compact data directly. The iterator borrows the batch and uses the offsets to skip rows in either direction. Its items are fallible, so handle each conversion error. A nonempty batch needs room for one temporary record alongside its row ends. This check also applies to frames prepared through a template.
+
 Both [`PreparedBatch`] and [`RowIndex`] can copy a range or selected positions. A selection uses zero-based positions in caller order. Repeats count toward every output limit. The reader sees ordinary version 1 bytes, with no offsets on the wire. With the `delta` feature, `copy_snapshot_into(stream, revision, positions, &mut page)` includes the 20-byte envelope in the byte limit. Rejected requests clear the destination and leave the batch usable. Check authorization on each request and change streams whenever order, membership or authority changes.
 
 When a destination needs an exact allocation, use `select(positions)` to check the order and calculate the result size. This borrows the source and positions without allocating. With the `delta` feature, call `selected.snapshot(stream, revision)?` before asking for `byte_len()` to include the envelope. `write_exact` fills a slice of exactly that length. A size error leaves that slice untouched.
@@ -404,3 +406,59 @@ assert_eq!(ready.state().revision(), 5);
 ```
 
 The complete message must fit the original frame budget, even if the incoming delta fits on its own. Wait for success before publishing any host state. An error preserves both representations. Count the stored rows and four offset bytes per row against row storage. Also budget for the frame, child allocations, vector capacity, staged rows and the prepared patch. Sparse updates borrow positions directly from the validated delta. Inspect `ready.batch().allocated_bytes()` for the retained frame and offsets. Keep the records immutable and use deterministic adapters. If the host only needs typed state, plain `Snapshot` avoids this extra memory and preparation.
+
+### Retain the incoming General bytes
+
+When a receiver mostly forwards pages and inspects individual rows, enable `bindings` and `delta`. Open the authorized snapshot with a trusted template. The resulting `FrameSnapshot` owns a copy of the General frame and its offsets. It borrows the template. Opening checks the full message, including the last field of the last record. Reading through `batch().records` then applies typed conversions only where requested.
+
+```rust
+# #[cfg(all(feature = "bindings", feature = "delta"))]
+# {
+use custom_serializer::{Delta, Error, General, Layout, Limits, Record, Snapshot, Template};
+
+#[derive(Record)]
+#[record(id = 622, version = 1)]
+struct Stock<'a> {
+    #[field(id = 1, max_len = 40)]
+    code: &'a str,
+    #[field(id = 2)]
+    units: i64,
+}
+
+let template = Template::from_bytes(&General::encode::<Stock<'_>>(&[])?)?;
+let initial = Snapshot::new(3, 9, vec![
+    Stock { code: "A", units: 5 }, Stock { code: "B", units: 6 },
+]).encode(Layout::General)?;
+let mut live = template.open_snapshot(3, &initial, Limits::portable())?;
+let delta = Delta::encode_changes(
+    live.checkpoint(), 12, &[(1, Stock { code: "B", units: 9 })],
+)?;
+let mut total = 11_i128;
+live.refresh_checked(&delta, |proposed| {
+    if proposed.target().revision != 12 {
+        return Err(Error::SnapshotMismatch);
+    }
+    for change in proposed.changes::<Stock<'_>>()? {
+        let (_, old, new) = change?;
+        if old.code != new.code {
+            return Err(Error::Invalid("key"));
+        }
+        total += i128::from(new.units) - i128::from(old.units);
+    }
+    if total != 14 {
+        return Err(Error::Invalid("total"));
+    }
+    Ok(())
+})?;
+let last = live.batch().records::<Stock<'_>>()?.next_back().unwrap()?;
+assert_eq!((last.code, last.units), ("B", 9));
+let mut output = Vec::new();
+live.message()?.write_into(&mut output)?;
+assert_eq!(Snapshot::<Stock<'_>>::decode(3, &output)?.revision(), 12);
+# }
+# Ok::<(), custom_serializer::Error>(())
+```
+
+A delta must name the exact base. A complete recovery must use General, match the schema, stream and count, and carry a newer revision. The callback sees every supplied replacement on demand, including equal rows in a full recovery. It runs once for a valid empty delta. Verify all required application rules, adapters and authority before accepting any message. Keep tentative state private until success. A final size or allocation check can still reject the update. Rejecting an update preserves the prior bytes and checkpoint.
+
+This path preserves the wire representation even if an adapter normalizes an input when converting it to a Rust record. Use the typed `PreparedSnapshot` when the outgoing bytes must reflect those conversions or recovery can use a different layout. For a relay, budget the retained bytes plus a temporary checked patch. A typed read charges its frame's offsets and one temporary record to the row storage limit. Reading old and new values at once can hold one such record for each frame. Budget child allocations, retained results and external storage separately.
