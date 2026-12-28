@@ -25,6 +25,132 @@ GOOD = {
 
 
 class NativeCodecTests(unittest.TestCase):
+    def test_compact_relay_checks_bytes_and_keeps_native_storage(self):
+        from unittest.mock import patch
+
+        import _custom_serializer_native as ext
+
+        native = NamedCodec(TEMPLATE, NAMES, backend="native")
+        portable = native.with_backend("portable")
+        values = [GOOD, {**GOOD, "count": 42, "bytes": b"x", "active": False}]
+        compact = portable.encode(values, Layout.COMPACT)
+        with patch(
+            "custom_serializer._frame_body", side_effect=AssertionError("fallback")
+        ):
+            self.assertEqual(native.validate_frame(compact, layout=4), 2)
+            retained = native.prepare_frame(compact, layout=Layout.COMPACT)
+            self.assertEqual(retained.select(range(2)), compact)
+            self.assertEqual(retained.layout, Layout.COMPACT)
+            self.assertEqual(
+                retained.select([1, 0, 1]),
+                portable.encode([values[1], GOOD, values[1]], 4),
+            )
+            for bad in (
+                compact[:-1],
+                compact + b"!",
+                portable.encode(values),
+                compact[:16] + b"\xff" * 4 + compact[20:],
+            ):
+                for visit in (native.prepare_frame, native.validate_frame):
+                    with self.assertRaises(ValueError):
+                        visit(bad, layout=Layout.COMPACT)
+        self.assertEqual(ext.BACKEND_API, 11)
+
+    def test_native_compact_records_and_snapshots_do_not_fall_back_on_conversion_failure(
+        self,
+    ):
+        from unittest.mock import patch
+
+        native = NamedCodec(TEMPLATE, NAMES, backend="native")
+        portable = native.with_backend("portable")
+        sample = [
+            GOOD,
+            {**GOOD, "count": 127, "bytes": None},
+            {**GOOD, "active": False, "count": 2**63 - 1, "bytes": b"\x00\xff"},
+        ]
+        expected = portable.encode(sample, 4)
+        full = portable.snapshot(2**64 - 1, 2**62 + 7, sample, 4)
+        with patch(
+            "custom_serializer._encode", side_effect=AssertionError("second encoder")
+        ):
+            for rows in (sample, tuple(sample)):
+                self.assertEqual(native.encode(rows, Layout.COMPACT), expected)
+                self.assertEqual(
+                    native.snapshot(2**64 - 1, 2**62 + 7, rows, Layout.COMPACT), full
+                )
+            for change in (
+                {"count": True},
+                {"version": -1},
+                {"count": 2**63},
+                {"active": 0},
+                {"bytes": bytearray(1)},
+                {"label": "\ud800"},
+                {"rating": 1e200},
+                {"rating": float("nan")},
+                {"version": 2**64},
+                {"unknown": 17},
+            ):
+                invalid = [GOOD, {**GOOD, **change}]
+                with self.subTest(change=change):
+                    with self.assertRaises(ValueError):
+                        native.encode(invalid, 4)
+                    with self.assertRaises(ValueError):
+                        native.snapshot(1, 2, invalid, 4)
+            self.assertEqual(native.encode(sample, 4), expected)
+            self.assertEqual(native.snapshot(2**64 - 1, 2**62 + 7, sample, 4), full)
+
+    def test_compact_decode_never_retries_portable_and_agrees_on_every_bit(self):
+        from unittest.mock import patch
+
+        native = NamedCodec(TEMPLATE, NAMES, backend="native")
+        portable = native.with_backend("portable")
+        sample = [
+            GOOD,
+            {**GOOD, "count": 0, "bytes": b"", "label": "Q", "active": False},
+            {**GOOD, "count": 7, "version": 0, "bytes": None},
+        ]
+        frame = portable.encode(sample, 4)
+        whole = portable.snapshot(99, 14, sample, 4)
+        with patch("custom_serializer._decode", side_effect=AssertionError("fallback")):
+            self.assertEqual(native.decode(frame), sample)
+            snap = native.open(99, whole)
+            self.assertEqual(snap.rows, tuple(sample))
+            delta = native.changes(snap.checkpoint, 15, [(2, GOOD)])
+            self.assertEqual(snap.refresh(delta).rows, (*sample[:2], GOOD))
+            for bad in (whole[:-1], whole + b"!", whole[:28] + b"\0" * 12 + whole[40:]):
+                with self.assertRaises(ValueError):
+                    native.open(99, bad)
+            with self.assertRaises(ValueError):
+                native.decode(frame[:-1])
+        for bit in range(8 * len(frame)):
+            edited = bytearray(frame)
+            edited[bit // 8] ^= 1 << (bit % 8)
+            edited = bytes(edited)
+            try:
+                rows = portable.decode(edited)
+            except ValueError:
+                with self.assertRaises(ValueError):
+                    native.decode(edited)
+                for codec in (native, portable):
+                    for visit in (codec.validate_frame, codec.prepare_frame):
+                        with self.assertRaises(ValueError):
+                            visit(edited, layout=4)
+            else:
+                self.assertEqual(native.decode(edited), rows)
+                self.assertEqual(native.encode(rows, edited[4]), edited)
+                if edited[4] == 4:
+                    for codec in (native, portable):
+                        self.assertEqual(
+                            codec.validate_frame(edited, layout=4), len(rows)
+                        )
+                        self.assertEqual(
+                            codec.prepare_frame(edited, layout=4).select(
+                                range(len(rows))
+                            ),
+                            edited,
+                        )
+        self.assertEqual(native.decode(frame), sample)
+
     def test_compact_preparation_matches_portable_on_variable_integers(self):
         native = NamedCodec(TEMPLATE, NAMES, backend="native")
         portable = native.with_backend("portable")

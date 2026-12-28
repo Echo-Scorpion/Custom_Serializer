@@ -1,8 +1,13 @@
 //! Checked row codecs for adapters whose schema arrives at runtime.
 use super::scan::Scan;
 use crate::layout::GENERAL;
+use std::borrow::Cow;
+#[cfg(feature = "compact")]
+mod compact;
 use crate::wire::{len32, take, word, RowSize};
 use crate::{Error, Field, Kind, Limits, Mode, Result, RowWriter, Schema, Value};
+#[cfg(feature = "compact")]
+pub use compact::CompactTemplate;
 
 /// A trusted, empty General frame compiled for repeated dynamic writes.
 /// Supply a reviewed build artifact, never a peer-selected description.
@@ -11,6 +16,8 @@ pub struct Template {
     bytes: Vec<u8>,
     fields: Vec<Field>,
     size: RowSize,
+    #[cfg(feature = "compact")]
+    compact_minimum: usize,
     scan: Scan,
 }
 
@@ -95,6 +102,12 @@ impl Template {
         Ok(Self {
             bytes: bytes.to_vec(),
             size: RowSize::general(&fields),
+            #[cfg(feature = "compact")]
+            compact_minimum: fields
+                .iter()
+                .copied()
+                .map(crate::wire::minimum_cell::<{ crate::layout::COMPACT }>)
+                .sum(),
             scan: Scan::compile(&fields),
             fields,
         })
@@ -105,10 +118,19 @@ impl Template {
         &self.fields
     }
 
-    fn body<'a>(&self, mut data: &'a [u8], limits: Limits) -> Result<(usize, &'a [u8])> {
+    fn body<'a, const L: u8>(
+        &self,
+        mut data: &'a [u8],
+        limits: Limits,
+    ) -> Result<(usize, &'a [u8])> {
         limits.frame(data.len())?;
         let header = take(&mut data, self.bytes.len())?;
-        if header[..16] != self.bytes[..16] || header[24..] != self.bytes[24..] {
+        let matched = if L == GENERAL {
+            header[..16] == self.bytes[..16]
+        } else {
+            header[..4] == self.bytes[..4] && header[4] == L && header[5..16] == self.bytes[5..16]
+        };
+        if !matched || header[24..] != self.bytes[24..] {
             return Err(Error::SchemaMismatch);
         }
         let mut dimensions = &header[16..24];
@@ -117,13 +139,14 @@ impl Template {
         if word(&mut dimensions)? as usize != data.len() {
             return Err(Error::Invalid("payload length"));
         }
-        if data.len()
-            < self
-                .size
-                .minimum
-                .checked_mul(count)
-                .ok_or(Error::Capacity)?
-        {
+        let minimum = self.size.minimum;
+        #[cfg(feature = "compact")]
+        let minimum = if L == GENERAL {
+            minimum
+        } else {
+            self.compact_minimum
+        };
+        if data.len() < minimum.checked_mul(count).ok_or(Error::Capacity)? {
             return Err(Error::Truncated);
         }
         Ok((count, data))
@@ -133,17 +156,7 @@ impl Template {
     /// The index costs four bytes of row storage per row. Applications remain
     /// responsible for authorizing the source and each outgoing selection.
     pub fn prepare_frame(&self, frame: &[u8], limits: Limits) -> Result<crate::PreparedBatch> {
-        let mut ends = Vec::new();
-        self.check(frame, limits, Some(&mut ends))?;
-        let mut owned = Vec::new();
-        owned.try_reserve_exact(frame.len())?;
-        owned.extend_from_slice(frame);
-        Ok(crate::PreparedBatch::new(
-            owned,
-            self.bytes.len(),
-            ends,
-            limits,
-        ))
+        self.retain::<GENERAL>(Cow::Borrowed(frame), limits)
     }
 
     /// Validate and retain the supplied General frame without copying it.
@@ -155,10 +168,27 @@ impl Template {
         frame: Vec<u8>,
         limits: Limits,
     ) -> Result<crate::PreparedBatch> {
+        self.retain::<GENERAL>(Cow::Owned(frame), limits)
+    }
+
+    fn retain<const L: u8>(
+        &self,
+        frame: Cow<'_, [u8]>,
+        limits: Limits,
+    ) -> Result<crate::PreparedBatch> {
         let mut ends = Vec::new();
-        self.check(&frame, limits, Some(&mut ends))?;
+        self.check::<L>(&frame, limits, Some(&mut ends))?;
+        let owned = match frame {
+            Cow::Owned(bytes) => bytes,
+            Cow::Borrowed(bytes) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len())?;
+                copy.extend_from_slice(bytes);
+                copy
+            }
+        };
         Ok(crate::PreparedBatch::new(
-            frame,
+            owned,
             self.bytes.len(),
             ends,
             limits,
@@ -178,8 +208,17 @@ impl Template {
         offsets: &'a mut Vec<u32>,
         limits: &'a Limits,
     ) -> Result<crate::FrameRows<'a>> {
+        self.index::<GENERAL>(frame, offsets, limits)
+    }
+
+    fn index<'a, const L: u8>(
+        &self,
+        frame: &'a [u8],
+        offsets: &'a mut Vec<u32>,
+        limits: &'a Limits,
+    ) -> Result<crate::FrameRows<'a>> {
         offsets.clear();
-        if let Err(error) = self.check(frame, *limits, Some(offsets)) {
+        if let Err(error) = self.check::<L>(frame, *limits, Some(offsets)) {
             offsets.clear();
             return Err(error);
         }
@@ -195,11 +234,21 @@ impl Template {
     /// allocating decoded rows or offsets. This checks the wire schema and
     /// values. Adapter conversions and application rules require a typed read.
     pub fn validate_frame(&self, frame: &[u8], limits: Limits) -> Result<usize> {
-        self.check(frame, limits, None)
+        self.check::<GENERAL>(frame, limits, None)
     }
 
-    fn check(&self, frame: &[u8], limits: Limits, ends: Option<&mut Vec<u32>>) -> Result<usize> {
-        let (count, data) = self.body(frame, limits)?;
+    fn check<const L: u8>(
+        &self,
+        frame: &[u8],
+        limits: Limits,
+        ends: Option<&mut Vec<u32>>,
+    ) -> Result<usize> {
+        let (count, data) = self.body::<L>(frame, limits)?;
+        #[cfg(feature = "compact")]
+        if L == crate::layout::COMPACT {
+            self.compact().validate(data, count, limits, ends)?;
+            return Ok(count);
+        }
         self.scan.validate(data, count, limits, ends)?;
         Ok(count)
     }
@@ -214,9 +263,18 @@ impl Template {
         &self,
         data: &'a [u8],
         limits: Limits,
+        visit: impl FnMut(&[Value<'a>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        self.decode::<GENERAL, E>(data, limits, visit)
+    }
+
+    fn decode<'a, const L: u8, E: From<Error>>(
+        &self,
+        data: &'a [u8],
+        limits: Limits,
         mut visit: impl FnMut(&[Value<'a>]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let (count, mut data) = self.body(data, limits)?;
+        let (count, mut data) = self.body::<L>(data, limits)?;
         let width = self.fields.len();
         if count > 0 {
             limits.storage::<Value>(width)?;
@@ -236,7 +294,7 @@ impl Template {
         };
         for _ in 0..count {
             for (slot, &field) in values.iter_mut().zip(&self.fields) {
-                *slot = crate::wire::get::<GENERAL>(&mut data, field, limits)?;
+                *slot = crate::wire::get::<L>(&mut data, field, limits)?;
             }
             visit(values)?;
         }

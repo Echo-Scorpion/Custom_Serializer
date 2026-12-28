@@ -36,6 +36,9 @@ def main():
     Path("prepared.bin").write_bytes(batch.snapshot(916, 2**64 - 1, (2, 0, 2)))
     compact = codec.prepare(original, layout=4)
     assert compact.select(range(3)) == frames["Compact"]
+    assert codec.validate_frame(frames["Compact"], layout=4) == len(original)
+    checked = codec.prepare_frame(frames["Compact"], layout=4)
+    assert checked.select([2, 0, 2]) == compact.select([2, 0, 2])
     Path("prepared-compact.bin").write_bytes(
         compact.pages([2, 0, 2]).snapshot(916, 2**64 - 1, 0, 3)
     )

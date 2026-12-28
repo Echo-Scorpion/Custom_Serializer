@@ -4,7 +4,7 @@ import math
 import sys
 from pathlib import Path
 
-from custom_serializer import Field, Schema, apply_delta, decode, encode
+from custom_serializer import Field, NamedCodec, Schema, apply_delta, decode, encode
 
 SCHEMA = Schema(
     413,
@@ -77,9 +77,9 @@ ROWS = [
 ]
 
 
-def reject(f, *args):
+def reject(f, *args, **kwargs):
     try:
-        f(*args)
+        f(*args, **kwargs)
     except ValueError:
         return
     raise AssertionError("invalid frame accepted")
@@ -140,6 +140,7 @@ def main():
 
 
 def check_corpus():
+    relay = NamedCodec(encode(SCHEMA, []), [f"field{f.id}" for f in SCHEMA.fields])
     stream = sys.stdin.buffer
     verdicts = []
     while prefix := stream.read(4):
@@ -150,9 +151,18 @@ def check_corpus():
         try:
             result = decode(SCHEMA, data)
         except ValueError:
+            if len(data) > 4 and data[4] in (1, 4):
+                reject(relay.decode, data)
+                reject(relay.validate_frame, data, layout=data[4])
+                reject(relay.prepare_frame, data, layout=data[4])
             verdicts.append("0")
         else:
             assert encode(SCHEMA, result, data[4]) == data
+            if data[4] in (1, 4):
+                assert relay.validate_frame(data, layout=data[4]) == len(result)
+                batch = relay.prepare_frame(data, layout=data[4])
+                assert batch.select(range(len(result))) == data
+                assert relay.encode(relay.decode(data), data[4]) == data
             verdicts.append("1")
     print("".join(verdicts))
 

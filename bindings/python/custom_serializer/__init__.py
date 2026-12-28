@@ -176,19 +176,19 @@ class _Reader:
                 return value
         raise ValueError("bad varint")
 
-    def cell(self, f, layout):
+    def cell(self, f, layout, materialize=True):
         tag = self.take(1)[0] if f.mode else 2
         _require(tag in (1, 2) or (tag == 0 and f.mode == 2), "presence")
         body = _Reader(self.take(f.size)) if layout == 2 else self
         if tag == 2:
-            value = body.value(f, layout)
+            value = body.value(f, layout, materialize)
         else:
             value = None if tag else _MISSING
         if layout == 2:
             _require(not any(body.buf[body.pos :]), "slot padding")
         return value
 
-    def value(self, f, layout):
+    def value(self, f, layout, materialize):
         k = f.kind
         if k >= 12:
             n = self.var() if layout == 4 else self.word()
@@ -196,7 +196,7 @@ class _Reader:
             data = self.take(n)
             if k == 12:
                 return str(data, "utf-8")
-            return bytes(data)
+            return bytes(data) if materialize else None
         fmt = _SCALAR[k]
         if layout == 4 and k <= 8:
             n = self.var()
@@ -214,6 +214,16 @@ class _Reader:
 def decode(schema: Schema, data: bytes) -> list[dict]:
     """Read a complete, strictly typed frame and construct independent Python values."""
     return _decode(schema, data, tuple(f.id for f in schema.fields))
+
+
+def _row_layout(layout):
+    if layout is Layout.GENERAL or layout is Layout.COMPACT:
+        return layout
+    _require(
+        type(layout) is int and layout in (Layout.GENERAL, Layout.COMPACT),
+        "preparation requires General or Compact",
+    )
+    return Layout(layout)
 
 
 def _frame_body(schema, data, plan=None):
@@ -979,7 +989,7 @@ class NamedCodec(Generic[_Row]):
                 if exc.name != "_custom_serializer_native" or backend == "native":
                     raise
             else:
-                if getattr(native, "BACKEND_API", None) != 10:
+                if getattr(native, "BACKEND_API", None) != 11:
                     raise ImportError("incompatible custom-serializer-native backend")
                 self._native = native.Codec(
                     template,
@@ -1009,13 +1019,20 @@ class NamedCodec(Generic[_Row]):
             self._template, self._names, backend=self.backend, integer_inputs=names
         )
 
-    def _check_frame(self, data, *, index):
+    def _check_frame(self, data, expected, *, index):
         plan = self._plan
         layout, n, body = _frame_body(self._schema, data, plan)
-        _require(layout == Layout.GENERAL, "expected General frame")
+        _require(layout == expected, "unexpected row layout")
         start = len(data) - len(body.buf)
         offsets = array("I", [start]) if index else None
-        if plan.integers:
+        if layout == Layout.COMPACT:
+            for _ in range(n):
+                for field in self._schema.fields:
+                    body.cell(field, layout, materialize=False)
+                if offsets is not None:
+                    offsets.append(start + body.pos)
+            body.end()
+        elif plan.integers:
             # Every complete integer slot is valid. No tags can intervene.
             _require(n * plan.minimum == len(body.buf), "integer payload length")
             if offsets is not None:
@@ -1024,19 +1041,29 @@ class NamedCodec(Generic[_Row]):
             _general_rows(body, n, plan.fields, emit=False, offsets=offsets)
         return n, offsets
 
-    def validate_frame(self, data: bytes) -> int:
-        """Check a complete General frame and return its count without retaining it."""
+    def validate_frame(self, data: bytes, *, layout: Layout = Layout.GENERAL) -> int:
+        """Check an entire General or explicit Compact frame and return the row count."""
         _require(type(data) is bytes, "expected immutable bytes")
+        layout = _row_layout(layout)
         if self._native is not None:
+            if layout is Layout.COMPACT:
+                return self._native.validate_compact_frame(data)
             return self._native.validate_frame(data)
-        return self._check_frame(data, index=False)[0]
+        return self._check_frame(data, layout, index=False)[0]
 
-    def prepare_frame(self, data: bytes) -> PreparedBatch:
-        """Validate a complete General frame and retain it for selected writes."""
+    def prepare_frame(
+        self, data: bytes, *, layout: Layout = Layout.GENERAL
+    ) -> PreparedBatch:
+        """Check a General or explicit Compact frame and keep indexed, immutable bytes."""
         _require(type(data) is bytes, "expected immutable bytes")
+        layout = _row_layout(layout)
         if self._native is not None:
+            if layout is Layout.COMPACT:
+                return PreparedBatch(
+                    self._schema, self._native.prepare_compact_frame(data)
+                )
             return PreparedBatch(self._schema, self._native.prepare_frame(data))
-        _, offsets = self._check_frame(data, index=True)
+        _, offsets = self._check_frame(data, layout, index=True)
         batch = _PortableBatch(data, memoryview(offsets.tobytes()).cast("I"))
         return PreparedBatch(self._schema, batch)
 
@@ -1045,13 +1072,7 @@ class NamedCodec(Generic[_Row]):
     ) -> PreparedBatch:
         """Capture every record once in General or Compact for repeated reads."""
         _require(type(rows) in (list, tuple), "expected list or tuple")
-        if layout is not Layout.GENERAL:
-            _require(
-                type(layout) in (Layout, int)
-                and layout in (Layout.GENERAL, Layout.COMPACT),
-                "preparation requires General or Compact",
-            )
-            layout = Layout(layout)
+        layout = _row_layout(layout)
         if self._native is not None:
             try:
                 if layout == Layout.COMPACT:
@@ -1078,9 +1099,12 @@ class NamedCodec(Generic[_Row]):
         """Write named records in the requested layout."""
         _require(type(rows) in (list, tuple), "expected list or tuple")
         _integer(layout, 1, 4)
-        if self._native is not None and layout == Layout.GENERAL:
+        if self._native is not None:
             try:
-                return self._native.encode(rows)
+                if layout == Layout.GENERAL:
+                    return self._native.encode(rows)
+                if layout == Layout.COMPACT:
+                    return self._native.encode_compact(rows)
             except (TypeError, OverflowError) as exc:
                 raise ValueError("invalid field type or range") from exc
         return _encode(
@@ -1097,13 +1121,11 @@ class NamedCodec(Generic[_Row]):
         return self._read(data, 0)
 
     def _read(self, data, offset):
-        if (
-            self._native is not None
-            and type(data) is bytes
-            and len(data) > offset + 4
-            and data[offset + 4] == Layout.GENERAL
-        ):
-            return self._native.decode(data, offset)
+        if self._native is not None and type(data) is bytes and len(data) > offset + 4:
+            if data[offset + 4] == Layout.GENERAL:
+                return self._native.decode(data, offset)
+            if data[offset + 4] == Layout.COMPACT:
+                return self._native.decode_compact(data, offset)
         return _decode(self._schema, memoryview(data)[offset:], self._names, self._plan)
 
     def snapshot(
@@ -1116,13 +1138,15 @@ class NamedCodec(Generic[_Row]):
         """Write a complete snapshot of an authorized selection."""
         if (
             self._native is not None
-            and type(layout) in (Layout, int)
-            and layout == Layout.GENERAL
+            and (type(layout) is Layout or type(layout) is int)
             and type(stream) is int
             and type(revision) is int
         ):
             try:
-                return self._native.snapshot(stream, revision, rows)
+                if layout == Layout.GENERAL:
+                    return self._native.snapshot(stream, revision, rows)
+                if layout == Layout.COMPACT:
+                    return self._native.snapshot_compact(stream, revision, rows)
             except (TypeError, OverflowError) as exc:
                 raise ValueError("invalid snapshot type or range") from exc
         Checkpoint(stream, revision, len(rows))

@@ -153,6 +153,69 @@ class NamedClientTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         visit(bytes(edited))
 
+    def test_explicit_compact_relay_owns_checked_offsets_and_rejects_any_other_layout(
+        self,
+    ):
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            compact = codec.encode(ROWS, Layout.COMPACT)
+            self.assertEqual(
+                codec.validate_frame(compact, layout=Layout.COMPACT), len(ROWS)
+            )
+            batch = codec.prepare_frame(compact, layout=Layout.COMPACT)
+            self.assertEqual(batch.layout, Layout.COMPACT)
+            self.assertEqual(
+                batch.select([2, 0, 2]),
+                codec.encode([ROWS[2], ROWS[0], ROWS[2]], Layout.COMPACT),
+            )
+            self.assertEqual(
+                batch.snapshot(23, 8, range(3)),
+                codec.snapshot(23, 8, ROWS, Layout.COMPACT),
+            )
+            patch = codec.prepare_frame(
+                codec.encode([ROWS[0]], Layout.COMPACT), layout=4
+            )
+            revised = batch.replaced([2], patch)
+            self.assertEqual(
+                revised.select(range(3)),
+                codec.encode([ROWS[0], ROWS[1], ROWS[0]], Layout.COMPACT),
+            )
+            self.assertEqual(batch.select(range(3)), compact)
+            with self.assertRaises(ValueError):
+                batch.replaced([2], codec.prepare([ROWS[0]]))
+            for method in (codec.validate_frame, codec.prepare_frame):
+                for layout in (
+                    False,
+                    True,
+                    1.0,
+                    4.0,
+                    None,
+                    0,
+                    Layout.FIXED,
+                    Layout.COLUMNAR,
+                    5,
+                ):
+                    with self.assertRaises(ValueError):
+                        method(compact, layout=layout)
+                for other in (Layout.GENERAL, Layout.FIXED, Layout.COLUMNAR):
+                    with self.assertRaises(ValueError):
+                        method(codec.encode(ROWS, other), layout=Layout.COMPACT)
+                with self.assertRaises(ValueError):
+                    method(compact)
+                for invalid in (
+                    bytearray(compact),
+                    memoryview(compact),
+                    compact + b"!",
+                    codec.snapshot(1, 2, ROWS, Layout.COMPACT),
+                ):
+                    with self.assertRaises(ValueError):
+                        method(invalid, layout=Layout.COMPACT)
+                for i in range(len(compact)):
+                    with self.assertRaises(ValueError):
+                        method(compact[:i], layout=Layout.COMPACT)
+            empty = codec.prepare_frame(codec.encode([], 4), layout=4)
+            self.assertEqual(empty.pages(range(0)).frame(0, 0), codec.encode([], 4))
+
     def test_prepare_frame_validates_every_record_and_exact_schema(self):
         source = NamedCodec(TEMPLATE, NAMES, backend="portable")
         frame = source.encode(ROWS)

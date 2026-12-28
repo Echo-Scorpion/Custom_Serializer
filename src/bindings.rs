@@ -5,9 +5,9 @@ use std::fmt::Write;
 
 mod scan;
 mod template;
-#[cfg(feature = "compact")]
-pub use template::CompactCells;
 pub use template::{Cells, Template};
+#[cfg(feature = "compact")]
+pub use template::{CompactCells, CompactTemplate};
 
 /// Deterministic, reviewable client sources for one Rust record.
 #[derive(Debug, Eq, PartialEq)]

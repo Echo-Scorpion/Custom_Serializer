@@ -5,13 +5,13 @@
 This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scorpion/Custom_Serializer/issues/5) for the read pipeline study.
 
 - Prepare General and Compact batches once in Rust, Python and TypeScript. Copy a bounded page or snapshot in caller-specified order, including repeated positions. A checked row index also supports forwarding a selection.
-- Prepare Compact rows through a Rust schema template or with Python's `codec.prepare(rows, layout=Layout.COMPACT)`. Install matching Python and optional native packages together. Native interface version 10 adds Compact preparation.
+- Use `template.compact()` in Rust to read, validate, index or write Compact using an existing schema. In Python, pass `layout=Layout.COMPACT` to `prepare`, `validate_frame` or `prepare_frame`. Install matching Python and optional native packages together. Native interface version 11 adds Compact reads, writes, snapshots and forwarding.
 - Pass `Layout.Compact` to TypeScript `prepare`, `validateFrame` or `prepareFrame` to use Compact explicitly. Forward selected rows from a checked frame without building JavaScript row objects.
 - Replace changed records in an immutable prepared batch. Determine the exact size of a selected frame or snapshot before writing it into a caller-owned slice.
 - Borrow checked header fragments and row runs for vectored output. Select consecutive rows in constant time in Rust and retain a unit-step Python range without expanding its positions.
 - Allow selected Python F64 fields to accept exactly representable integers in the interoperable range. The default remains strict. Use matching 0.3 packages for the optional native backend.
 - Generate a single TypeScript object literal when every property is required or nullable. Regenerate the TypeScript module to use it. Records with optional fields still omit absent keys.
-- Decode dynamic General records of up to 16 fields with inline scratch storage in Rust. The row storage limit still applies to every nonempty frame.
+- Decode dynamic General and Compact records of up to 16 fields with inline scratch storage in Rust. The row storage limit still applies to every nonempty frame.
 - Reduce conversion and allocation on checked TypeScript reads and writes. Generated row constructors now consume checked fields in every layout. Existing generated clients can still use the same schema templates.
 - Opt into a one-stream TypeScript receiver that recognizes an identical complete reply and protects retained rows and byte fields. Delta replay remains invalid.
 - Use a Python receiver to accept exact repeats and copy independent row dictionaries for all or part of a verified snapshot.

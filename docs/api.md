@@ -200,7 +200,7 @@ assert_eq!(General::decode::<Line>(&packet)?, [Line { key: 20 }, Line { key: 7 }
 
 `General::prepare` and `Compact::prepare` encode every input once. The returned [`PreparedBatch`] owns the entire frame plus four bytes per row for offsets. Use `batch.allocated_bytes()` to include spare capacity in both buffers. Budget separately for the batch value, allocator overhead and any external selections. The frame must fit the byte and dimension limits. Offsets count against the row storage limit. Preparation costs at least one full encode and makes sense when multiple requests reuse the same source. Use `Template::try_prepare` with the `bindings` feature for dynamic General inputs. Enable `compact` too for `Template::try_prepare_compact`.
 
-For an incoming General frame and a trusted dynamic template, `template.prepare_frame(bytes, limits)` checks the descriptors, dimensions, payload length and every cell before returning a [`PreparedBatch`]. It copies the frame once and retains four bytes per row. This avoids building application records for a relay. For borrowed typed inputs use `General::index`. Check the surrounding stream and authorization separately. The frame method only accepts a bare General frame.
+For an incoming frame and a trusted dynamic template, `template.prepare_frame(bytes, limits)` (General) or `template.compact().prepare_frame(bytes, limits)` (Compact) checks the descriptors, dimensions, payload length and every cell before returning a [`PreparedBatch`]. It copies the frame once and retains four bytes per row. This avoids building application records for a relay. To transfer ownership of an existing vector, use `prepare_owned_frame` and charge any spare capacity. For borrowed typed inputs use `General::index` or `Compact::index`. Check the surrounding stream and authorization separately. These methods require a bare frame in the specified layout.
 
 To capture a projection in one pass, feed `General::prepare_iter` or `Compact::prepare_iter` an exact-size iterator. This keeps one projected record live at a time. `try_prepare_iter` propagates the first projection error and discards the unfinished batch. Both variants have a `_with_limits` form and reject an iterator that ends early or yields extra records. The offset budget covers the index. Budget the source and any application-owned allocations in the iterator separately.
 
@@ -291,7 +291,9 @@ assert_eq!(response, General::encode(&[Product { id: 20 }])?);
 
 `RowIndex::view` and `PreparedBatch::view` supply the same `FrameRows` interface. A view borrows the complete source. Forward only the authorized selection. If the frame must outlive a temporary buffer, use `prepare_frame` to retain a checked copy. When the caller already owns a vector it can give up, `prepare_owned_frame` keeps that allocation. Charge its entire capacity against the retention budget. Decoding limits apply to the length of the supplied frame.
 
-With both `compact` and `bindings`, `Template::try_prepare_compact` writes the same Compact bytes as the typed encoder. The trusted schema template stays General. Supply one value for every field in ID order and use `Value::Missing` for an omitted optional field. Reordered pages and snapshots keep the Compact layout. Use General records for delta payloads.
+With both `compact` and `bindings`, use `template.compact()` to borrow the same trusted schema for Compact. The original template stays General. The Compact reader checks canonical integers, lengths, presence, UTF-8 and the exact payload boundary. Use `validate_frame` for a count, `index_frame_into` for a borrowed view or `try_decode` for field visits. Publish results only after the final visit succeeds.
+
+Use `try_encode_into` for a single message or `try_prepare` for repeated selections. The latter is equivalent to `Template::try_prepare_compact`. With `delta` enabled, `try_encode_snapshot_into` also writes the checkpoint header in one pass. Supply one value for every field in ID order and use `Value::Missing` for an omitted optional field. Reordered pages and snapshots keep the Compact layout. Use General records for delta payloads.
 
 ```rust
 # #[cfg(all(feature = "bindings", feature = "compact"))]
@@ -307,12 +309,17 @@ struct Key<'a> {
 
 let template = Template::from_bytes(&General::encode::<Key>(&[])?)?;
 let names = ["A3", "A5", "C9"];
-let batch = template.try_prepare_compact(names.len(), Limits::portable(), |i, cells| {
+let compact = template.compact();
+let batch = compact.try_prepare(names.len(), Limits::portable(), |i, cells| {
     cells.push(Value::Text(names[i]))
 })?;
 let mut out = Vec::new();
 batch.copy_selected_into(&[2, 0], &mut out)?;
 assert_eq!(out, Compact::encode(&[Key { code: "C9" }, Key { code: "A3" }])?);
+assert_eq!(compact.validate_frame(&out, Limits::portable())?, 2);
+assert!(template.validate_frame(&out, Limits::portable()).is_err());
+let retained = compact.prepare_owned_frame(out, Limits::portable())?;
+assert_eq!(retained.len(), 2);
 # }
 # Ok::<(), custom_serializer::Error>(())
 ```

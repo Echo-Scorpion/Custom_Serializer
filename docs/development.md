@@ -52,7 +52,7 @@ On a memory-constrained computer, start with the development tests. A short time
 custom-serializer = { path = "../Custom_Serializer", default-features = false, features = ["derive", "columnar"] }
 ```
 
-General, primitive field types, bounds, limits, explicit selection and compatibility reads are always available. `derive` adds the procedural macro. `fixed`, `compact`, `columnar` and `delta` enable independent capabilities. The delta implementation requires only General. Use `bindings` for typed Python and TypeScript source generation and the checked runtime `Template`. Enable `compact` alongside it for dynamic Compact preparation and `delta` for dynamic snapshot and replacement writers. The derive macro expects the crate name `custom_serializer`. A consumer that renames the dependency can provide that name with a crate alias.
+General, primitive field types, bounds, limits, explicit selection and compatibility reads are always available. `derive` adds the procedural macro. `fixed`, `compact`, `columnar` and `delta` enable independent capabilities. The delta implementation requires only General. Use `bindings` for typed Python and TypeScript source generation and the checked runtime `Template`. Enable `compact` alongside it for dynamic Compact reading, indexing, preparation and writing. Add `delta` for dynamic snapshot and replacement writers. Delta replacements always use General. The derive macro expects the crate name `custom_serializer`. A consumer that renames the dependency can provide that name with a crate alias.
 
 The Rust library never launches an interpreter or accesses a service. To build only the library with its core implementation, use `cargo build --locked -p custom-serializer --no-default-features`.
 

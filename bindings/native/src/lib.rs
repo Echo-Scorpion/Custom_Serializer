@@ -345,6 +345,53 @@ impl Codec {
         result
     }
 
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        packet: &[u8],
+        offset: usize,
+        compact: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let frame = packet
+            .get(offset..)
+            .ok_or_else(|| PyValueError::new_err("short frame"))?;
+        let rows = PyList::empty(py);
+        let visit = |values: &[Value<'_>]| -> Result<(), Failure> {
+            let row = PyDict::new(py);
+            for (key, &value) in self.names.iter().zip(values) {
+                let key = key.bind(py);
+                match value {
+                    Value::Missing => continue,
+                    Value::Null => row.set_item(key, py.None()),
+                    Value::U8(n) => row.set_item(key, n),
+                    Value::U16(n) => row.set_item(key, n),
+                    Value::U32(n) => row.set_item(key, n),
+                    Value::U64(n) => row.set_item(key, n),
+                    Value::I8(n) => row.set_item(key, n),
+                    Value::I16(n) => row.set_item(key, n),
+                    Value::I32(n) => row.set_item(key, n),
+                    Value::I64(n) => row.set_item(key, n),
+                    Value::F32(n) => row.set_item(key, n),
+                    Value::F64(n) => row.set_item(key, n),
+                    Value::Bool(b) => row.set_item(key, b),
+                    Value::Text(s) => row.set_item(key, s),
+                    Value::Bytes(b) => row.set_item(key, PyBytes::new(py, b)),
+                }?;
+            }
+            rows.append(row)?;
+            Ok(())
+        };
+        if compact {
+            self.template
+                .compact()
+                .try_decode(frame, Limits::portable(), visit)
+        } else {
+            self.template.try_decode(frame, Limits::portable(), visit)
+        }
+        .map_err(|failure| failure.0)?;
+        Ok(rows)
+    }
+
     fn replacement(&self, pair: &Bound<'_, PyAny>, cells: &mut Cells<'_, '_>) -> PyResult<usize> {
         // Common case without a Python iterator or a second list of records.
         if let Ok(pair) = pair.cast_exact::<PyTuple>() {
@@ -412,6 +459,22 @@ impl Codec {
     fn prepare_frame(&self, frame: &[u8]) -> PyResult<Prepared> {
         let batch = self
             .template
+            .prepare_frame(frame, Limits::portable())
+            .map_err(invalid)?;
+        Ok(Prepared { batch })
+    }
+
+    fn validate_compact_frame(&self, frame: &[u8]) -> PyResult<usize> {
+        self.template
+            .compact()
+            .validate_frame(frame, Limits::portable())
+            .map_err(invalid)
+    }
+
+    fn prepare_compact_frame(&self, frame: &[u8]) -> PyResult<Prepared> {
+        let batch = self
+            .template
+            .compact()
             .prepare_frame(frame, Limits::portable())
             .map_err(invalid)?;
         Ok(Prepared { batch })
@@ -486,6 +549,51 @@ impl Codec {
         })
     }
 
+    fn encode_compact<'py>(
+        &self,
+        py: Python<'py>,
+        rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let rows = Batch::new(rows)?;
+        self.write(py, |out| {
+            self.template.compact().try_encode_into(
+                rows.len(),
+                out,
+                Limits::portable(),
+                |i, cells| {
+                    self.row(&rows.get(i)?, cells)?;
+                    Ok(())
+                },
+            )
+        })
+    }
+
+    fn snapshot_compact<'py>(
+        &self,
+        py: Python<'py>,
+        stream: u64,
+        revision: u64,
+        rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let rows = Batch::new(rows)?;
+        let page = Checkpoint {
+            stream,
+            revision,
+            count: rows.len(),
+        };
+        self.write(py, |out| {
+            self.template.compact().try_encode_snapshot_into(
+                page,
+                out,
+                Limits::portable(),
+                |i, cells| {
+                    self.row(&rows.get(i)?, cells)?;
+                    Ok(())
+                },
+            )
+        })
+    }
+
     fn changes<'py>(
         &self,
         py: Python<'py>,
@@ -519,43 +627,21 @@ impl Codec {
         packet: &[u8],
         offset: usize,
     ) -> PyResult<Bound<'py, PyList>> {
-        let frame = packet
-            .get(offset..)
-            .ok_or_else(|| PyValueError::new_err("short frame"))?;
-        let rows = PyList::empty(py);
-        self.template
-            .try_decode(frame, Limits::portable(), |values| -> Result<(), Failure> {
-                let row = PyDict::new(py);
-                for (key, &value) in self.names.iter().zip(values) {
-                    let key = key.bind(py);
-                    match value {
-                        Value::Missing => continue,
-                        Value::Null => row.set_item(key, py.None()),
-                        Value::U8(n) => row.set_item(key, n),
-                        Value::U16(n) => row.set_item(key, n),
-                        Value::U32(n) => row.set_item(key, n),
-                        Value::U64(n) => row.set_item(key, n),
-                        Value::I8(n) => row.set_item(key, n),
-                        Value::I16(n) => row.set_item(key, n),
-                        Value::I32(n) => row.set_item(key, n),
-                        Value::I64(n) => row.set_item(key, n),
-                        Value::F32(n) => row.set_item(key, n),
-                        Value::F64(n) => row.set_item(key, n),
-                        Value::Bool(b) => row.set_item(key, b),
-                        Value::Text(s) => row.set_item(key, s),
-                        Value::Bytes(b) => row.set_item(key, PyBytes::new(py, b)),
-                    }?;
-                }
-                rows.append(row)?;
-                Ok(())
-            })
-            .map_err(|failure| failure.0)?;
-        Ok(rows)
+        self.read(py, packet, offset, false)
+    }
+
+    fn decode_compact<'py>(
+        &self,
+        py: Python<'py>,
+        packet: &[u8],
+        offset: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        self.read(py, packet, offset, true)
     }
 }
 
 #[pymodule]
 fn _custom_serializer_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("BACKEND_API", 10)?;
+    module.add("BACKEND_API", 11)?;
     module.add_class::<Codec>()
 }
