@@ -12,6 +12,9 @@ struct Step {
     mode: Mode,
     // Byte count for a scalar run, declared byte limit for text/bytes.
     size: u32,
+    // Required integers immediately before this check are unconstrained.
+    // A single read covers the prefix and the checked cell.
+    prefix: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +60,20 @@ impl Scan {
                 }
                 None => field.max_len,
             };
+            let prefix = if matches!(rule, Rule::Scalar(_))
+                && field.mode == Mode::Required
+                && steps.last().is_some_and(|s| {
+                    s.rule == Rule::Scalar(Scalar::Integer) && s.mode == Mode::Required
+                }) {
+                steps.pop().unwrap().size as u16
+            } else {
+                0
+            };
             steps.push(Step {
                 rule,
                 mode: field.mode,
                 size,
+                prefix,
             });
         }
         Self(steps)
@@ -84,6 +97,7 @@ impl Scan {
             rule: Rule::Scalar(rule),
             mode: Mode::Required,
             size: width,
+            prefix: 0,
         }] = self.0.as_slice()
         {
             let width = *width as usize;
@@ -101,13 +115,15 @@ impl Scan {
                         Rule::Text | Rule::Bytes => {
                             let bytes = variable(&mut data, step.size, limits)?;
                             if step.rule == Rule::Text
-                                && !bytes.is_ascii()
+                                && !ascii(bytes)
                                 && core::str::from_utf8(bytes).is_err()
                             {
                                 return Err(Error::Invalid("UTF-8"));
                             }
                         }
-                        Rule::Scalar(rule) => rule.run(&mut data, step.size as usize)?,
+                        Rule::Scalar(rule) => {
+                            rule.check(&mut data, step.size as usize, step.prefix as usize)?
+                        }
                     }
                 }
                 if let Some(offsets) = &mut ends {
@@ -124,6 +140,36 @@ impl Scan {
 
 impl Scalar {
     #[inline]
+    fn check(self, data: &mut &[u8], width: usize, prefix: usize) -> Result<()> {
+        let bad = match (self, width) {
+            (Self::Integer, _) => {
+                take(data, width)?;
+                false
+            }
+            (Self::Flag, 1) => {
+                if take(data, prefix + 1)?[prefix] > 1 {
+                    return Err(Error::Invalid("boolean"));
+                }
+                false
+            }
+            (Self::Single, 4) => {
+                !f32::from_le_bytes(*take(data, prefix + 4)?.last_chunk().unwrap()).is_finite()
+            }
+            (Self::Double, 8) => !double(data, prefix)?.is_finite(),
+            (Self::Double, 16) => {
+                !double(data, prefix)?.is_finite() || !double(data, 0)?.is_finite()
+            }
+            _ => {
+                take(data, prefix)?;
+                return self.run(data, width);
+            }
+        };
+        if bad {
+            return Err(Error::Invalid("non-finite number"));
+        }
+        Ok(())
+    }
+
     fn run(self, data: &mut &[u8], width: usize) -> Result<()> {
         // When a variable field consumed too much space, complete scalar
         // cells still take precedence over the subsequent truncation.
@@ -149,4 +195,32 @@ impl Scalar {
         take(data, width)?;
         Ok(())
     }
+}
+
+#[inline]
+fn ascii(bytes: &[u8]) -> bool {
+    // For short labels, overlapping first and last words cover all
+    // bytes. If a high bit is present use the standard UTF-8 check.
+    let n = bytes.len();
+    match n {
+        0 => true,
+        1..=3 => (bytes[0] | bytes[n / 2] | bytes[n - 1]) < 128,
+        4..=7 => {
+            let a = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            let b = u32::from_ne_bytes(bytes[n - 4..].try_into().unwrap());
+            (a | b) & 0x8080_8080 == 0
+        }
+        8..=16 => {
+            let a = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            let b = u64::from_ne_bytes(bytes[n - 8..].try_into().unwrap());
+            (a | b) & 0x8080_8080_8080_8080 == 0
+        }
+        _ => bytes.is_ascii(),
+    }
+}
+#[inline]
+fn double(data: &mut &[u8], prefix: usize) -> Result<f64> {
+    Ok(f64::from_le_bytes(
+        *take(data, prefix + 8)?.last_chunk().unwrap(),
+    ))
 }

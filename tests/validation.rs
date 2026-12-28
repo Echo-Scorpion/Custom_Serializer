@@ -356,3 +356,105 @@ fn wide_checks_cover_partial_words_and_individual_cells() {
         }
     }
 }
+
+// Exercise ASCII and UTF-8 checks at both ends of each short text field.
+// A non-ASCII byte in any position must reach the same UTF-8 check as a
+// decoded string, even when a following field is invalid too.
+#[test]
+fn short_text_and_scalar_boundaries_report_the_first_bad_field() {
+    use Kind::*;
+    use Mode::*;
+    let schema = [
+        (Text, Required),
+        (I16, Required),
+        (F64, Required),
+        (F32, Nullable),
+        (Bool, Required),
+        (I64, Required),
+        (F64, Required),
+        (F64, Required),
+        (Text, Optional),
+    ];
+    let mut empty = frame(&schema, 0, &[]);
+    // Allow testing labels longer than the frame helper's default.
+    empty[28..32].copy_from_slice(&128u32.to_le_bytes());
+    let template = Template::from_bytes(&empty).unwrap();
+    let limits = Limits::portable();
+    let mut packet = |data: &[u8]| {
+        empty[16..20].copy_from_slice(&1u32.to_le_bytes());
+        empty[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let mut result = empty.clone();
+        result.extend_from_slice(data);
+        result
+    };
+    for n in 0..=70u32 {
+        let mut body = n.to_le_bytes().to_vec();
+        body.extend(std::iter::repeat_n(b'a', n as usize));
+        let scalar = body.len();
+        body.extend_from_slice(&[0xff; 2]);
+        body.extend_from_slice(&f64::MIN.to_le_bytes());
+        body.push(2);
+        body.extend_from_slice(&(-0.0f32).to_le_bytes());
+        body.push(1);
+        body.extend_from_slice(&[0xff; 8]);
+        body.extend_from_slice(&f64::from_bits(1).to_le_bytes());
+        body.extend_from_slice(&f64::MAX.to_le_bytes());
+        body.push(0);
+        let valid = packet(&body);
+        assert_eq!(template.validate_frame(&valid, limits), Ok(1));
+        compare(&template, &valid, limits);
+        for i in 4..scalar {
+            let mut bytes = body.clone();
+            if i + 1 < scalar {
+                bytes[i..i + 2].copy_from_slice("π".as_bytes());
+                assert_eq!(template.validate_frame(&packet(&bytes), limits), Ok(1));
+            }
+            bytes[scalar + 15] = 3;
+            bytes[i] = 0xff;
+            let malformed = packet(&bytes);
+            assert_eq!(
+                template.validate_frame(&malformed, limits),
+                Err(Error::Invalid("UTF-8"))
+            );
+            compare(&template, &malformed, limits);
+        }
+        for (index, width) in [(2, 8), (11, 4), (15, 1), (24, 8), (32, 8)] {
+            let mut bytes = body.clone();
+            bytes[scalar + index..scalar + index + width].fill(0xff);
+            for end in scalar + index..=bytes.len() {
+                compare(&template, &packet(&bytes[..end]), limits);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_integer_prefix_is_skipped_once_per_row_even_at_the_field_limit() {
+    let fields = Limits::portable().max_fields;
+    for kind in [Kind::Bool, Kind::F32, Kind::F64] {
+        let mut schema = vec![(Kind::I64, Mode::Required); fields - 1];
+        schema.push((kind, Mode::Required));
+        let template = Template::from_bytes(&frame(&schema, 0, &[])).unwrap();
+        let prefix = (fields - 1) * 8;
+        let stride = prefix + kind.width().unwrap();
+        let mut body = vec![0xff; stride * 3];
+        for row in body.chunks_exact_mut(stride) {
+            row[prefix..].fill(0);
+        }
+        let limits = Limits::portable();
+        let mut offsets = Vec::new();
+        let valid = frame(&schema, 3, &body);
+        template
+            .index_frame_into(&valid, &mut offsets, &limits)
+            .unwrap();
+        assert_eq!(offsets, [1, 2, 3].map(|i| (i * stride) as u32));
+        for i in 0..3 {
+            let slot = i * stride + prefix..(i + 1) * stride;
+            body[slot.clone()].fill(0xff);
+            let packet = frame(&schema, 3, &body);
+            assert!(template.validate_frame(&packet, limits).is_err());
+            compare(&template, &packet, limits);
+            body[slot].fill(0);
+        }
+    }
+}
