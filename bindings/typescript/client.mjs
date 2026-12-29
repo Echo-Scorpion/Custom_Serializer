@@ -659,7 +659,10 @@ console.log("Named records match ID records in every layout");
       label = expected.decode(bytes);
     } catch (error) {
       assert(error instanceof TypeError);
-      assert.throws(() => text.decode(packet), TypeError);
+      assert.throws(
+        () => text.decode(packet),
+        (caught) => caught instanceof TypeError && caught.code === error.code,
+      );
       return;
     }
     assert.equal(text.decode(packet)[0].label, label);
@@ -1256,6 +1259,112 @@ assert.throws(
   SnapshotMismatch,
 );
 const full = codec.snapshot(stream, 9n, second.rows);
+// A well-formed wrong key can preserve every numeric total. Rejecting
+// that update must leave the exact packet and its checkpoint eligible.
+{
+  const receiver = codec.receiver(stream);
+  const calls = [];
+  function approve(prior, next, positions) {
+    calls.push([prior, next, positions]);
+    if (positions === null) return true;
+    assert(Object.isFrozen(positions));
+    return positions.every((i) => prior.rows[i].sku === next.rows[i].sku);
+  }
+  const start = receiver.acceptChecked(firstBytes, approve);
+  assert.deepEqual(calls, [[undefined, start, null]]);
+  const wrong = codec.changes(start.checkpoint, 8n, [
+    [1, { ...records[1], sku: "other" }],
+  ]);
+  assert.throws(
+    () => receiver.acceptChecked(wrong, approve),
+    /snapshot rejected/,
+  );
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1][2], [1]);
+  assert.equal(receiver.acceptChecked(firstBytes, approve), start);
+  assert.deepEqual(calls.at(-1), [start, start, []]);
+  const fixed = { ...records[1], stock: 42n };
+  const valid = codec.changes(start.checkpoint, 8n, [
+    [1, fixed],
+    [2, records[2]],
+  ]);
+  const after = receiver.acceptChecked(valid, approve);
+  assert.deepEqual(calls.at(-1), [start, after, [1, 2]]);
+  assert.equal(after.rows[0], start.rows[0]);
+  assert.deepEqual(start.rows, records);
+  assert.deepEqual(after.rows, [records[0], fixed, records[2]]);
+  after.rows[2].raw.fill(4);
+  assert.deepEqual(after.rows[2], records[2]);
+  const empty = codec.changes(after.checkpoint, 9n, []);
+  const last = receiver.acceptChecked(empty, approve);
+  assert.deepEqual(calls.at(-1), [after, last, []]);
+  assert.equal(last.revision, 9n);
+}
+
+{
+  const reader = mapped.receiver(stream);
+  for (const value of [
+    false,
+    1,
+    "approved",
+    null,
+    undefined,
+    {},
+    Promise.resolve(true),
+  ])
+    assert.throws(
+      () => reader.acceptChecked(firstBytes, () => value),
+      /snapshot rejected/,
+    );
+  assert.throws(
+    () => reader.acceptChecked(firstBytes, undefined),
+    /expected verifier/,
+  );
+  const seen = [];
+  const approve = (previous, next, positions) => {
+    assert(Object.isFrozen(next) && Object.isFrozen(next.rows));
+    assert(next.rows.every(Object.isFrozen));
+    assert.throws(() => reader.accept(firstBytes), /receiver busy/);
+    seen.push([previous, next.revision, positions]);
+    return true;
+  };
+  const base = reader.acceptChecked(firstBytes, approve);
+  assert.deepEqual(seen, [[undefined, 7n, null]]);
+  assert.throws(
+    () => reader.acceptChecked(firstBytes, () => false),
+    /snapshot rejected/,
+  );
+  assert.equal(reader.acceptChecked(firstBytes, approve), base);
+  assert.deepEqual(seen.at(-1), [base, 7n, []]);
+  for (const bad of [
+    patch.slice(0, -1),
+    full.slice(0, -1),
+    codec.snapshot(2n, 8n, records),
+    codec.snapshot(stream, 8n, records.slice(0, 1)),
+    new Uint8Array([...patch, 0]),
+  ])
+    assert.throws(() => reader.acceptChecked(bad, approve));
+  assert.equal(seen.length, 2);
+  for (const packet of [firstBytes, patch, full]) {
+    assert.throws(
+      () =>
+        reader.acceptChecked(packet, (prior, next) => {
+          prior.rows[2].raw.fill(0);
+          next.rows[2].raw.fill(0);
+          throw new Error("selection changed");
+        }),
+      /selection changed/,
+    );
+    assert.equal(reader.accept(firstBytes), base);
+    assert.deepEqual(base.rows, records);
+  }
+  const next = reader.acceptChecked(full, approve);
+  assert.deepEqual(seen.at(-1), [base, 9n, null]);
+  assert.equal(reader.accept(full), next);
+  assert.throws(() => reader.acceptChecked(patch, approve), SnapshotMismatch);
+  assert.equal(seen.length, 3);
+}
+
 assert.throws(() => mapped.receiver(-1n), RangeError);
 assert.throws(
   () => mapped.receiver(stream).accept(Array.from(firstBytes)),

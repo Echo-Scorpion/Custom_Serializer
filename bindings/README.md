@@ -141,7 +141,7 @@ console.assert(first === again);
 const changed = reader.accept(update);
 ```
 
-Use `accept` for every message in the stream. A byte-identical repeat of the most recent complete snapshot can reuse the checked page. Any delta still needs the exact base revision. Accepting a delta retires the previous complete packet. Other complete packets must advance the revision and preserve the row count. Failures leave the prior state intact. The ordinary `refresh` method continues to reject repeats.
+For wire validation alone, use `accept` for every message in the stream. A byte-identical repeat of the most recent complete snapshot can reuse the checked page. Any delta still needs the exact base revision. Accepting a delta retires the previous complete packet. Other complete packets must advance the revision and preserve the row count. Failures leave the prior state intact. The ordinary `refresh` method continues to reject repeats.
 
 The receiver retains one complete packet while eligible and the current decoded rows. It freezes the rows and returns a fresh copy on each byte-field read. First use includes allocation and freezing. Compare that cost with the expected number of repeats. Drop the receiver when authority, membership, ordering or stream changes. Check request identity, freshness and permission on every delivery, including repeats. For a one-off reply, use `open`.
 
@@ -167,6 +167,58 @@ For a single frame, use `codec.encode(rows, layout)` and `codec.decode(frame)`. 
 Keep a page's records and nested byte values immutable. Successful refreshes share unchanged records. A failed refresh leaves the old page in place. On a missed revision, request a newer full snapshot for the same authorized selection. Pass it through `current.refresh` to enforce the row count and revision. A new selection needs a new authorized stream. Both clients report incompatible revisions or streams as `SnapshotMismatch`. Never fall back to decoding damaged bytes as another format.
 
 Run `python tools/clients.py --typecheck --stress` after installing TypeScript development dependencies. The command generates a temporary consumer, checks typed usage including invalid declarations, then compares accepted snapshots and rejection decisions across all three implementations.
+
+### Check a candidate before retaining it
+
+Use `accept_checked` in Python or `acceptChecked` in TypeScript for every delivery that needs application approval. These methods perform the usual wire checks first. A synchronous callback then receives the previous page, the proposed page and the positions supplied in the message.
+
+| Message | Previous page | Positions |
+| --- | --- | --- |
+| First complete page | Python `None` or TypeScript `undefined` | Python `None` or TypeScript `null` |
+| Newer complete page | Current page | Python `None` or TypeScript `null` |
+| Exact repeat | Same object as the candidate | Empty sequence |
+| Delta | Current page | Read-only sequence of sorted replacement positions, possibly empty |
+
+A delta lists all supplied replacements, even when a new value equals the old one. Its revision always increases. A repeat keeps the revision. Freshness, selection identity and access still require a check on **every** delivery. Use the same stream only while the authorized selection and ordering remain stable.
+
+In this one-row example the expected code, revision and quantity come from an independent application check. The first message supplies the initial value and the second supplies its replacement.
+
+```python
+checked = codec.receiver(884)
+
+def verify_part(old, candidate, positions):
+    if len(candidate) != 1 or candidate.stream != 884:
+        return False
+    expected = {7: 12, 8: 9}.get(candidate.revision)
+    if expected is None:
+        return False
+    rows = candidate.copy_rows(0, 1)
+    return rows[0]["code"] == "0003-Ø" and rows[0]["quantity"] == expected
+
+approved = checked.accept_checked(packet, verify_part)
+revised = checked.accept_checked(update, verify_part)
+assert approved.revision == 7 and revised.revision == 8
+```
+
+```ts
+const checked = codec.receiver(884n);
+const expected = new Map([[7n, 12], [8n, 9]]);
+for (const message of [packet, update]) {
+  const approved = checked.acceptChecked(message, (old, page, positions) => {
+    const amount = expected.get(page.revision);
+    return page.stream === 884n && page.rows.length === 1 &&
+      amount !== undefined && page.rows[0].code === "0003-Ø" &&
+      page.rows[0].quantity === amount;
+  });
+  console.log(approved.revision);
+}
+```
+
+For larger pages check every key and recompute totals on a complete page. For a delta, compare the keys at each supplied position and adjust a **temporary** total by subtracting each old contribution and adding the new one. In Python, `copy_rows(i, i + 1)` limits a copy to one record. Compare the result with an independently approved target before returning true. Recheck the live request and authority before publication.
+
+Only a literal boolean true approves the proposal. A rejection, exception or nested call that fails leaves the prior page and repeat packet available. A malformed or incompatible message never invokes the callback. Do not publish a proposal or mutate application state inside the callback. Commit application changes only after the method returns successfully. The receiver cannot undo external side effects.
+
+The client still copies the row reference array for a delta. TypeScript freezes the replacement rows and shares the other frozen rows with the previous page. Python keeps the dictionaries private. Charge the full first page, repeat comparison, application checks, retained pages and any requested copies when comparing performance.
 
 ## Export the schema once
 

@@ -42,6 +42,10 @@ def packed_frame():
     return codec.encode_columns(3, columns)
 
 
+def _unexpected_callback():
+    raise AssertionError("invalid update reached application check")
+
+
 def main():
     layouts = ("General", "Fixed", "Columnar", "Compact")
     frames = {
@@ -98,6 +102,26 @@ def main():
         == frames["Delta"]
     )
     assert first.refresh(frames["Delta"]).rows[1] == updated
+    approved = codec.receiver(915)
+    previous = approved.accept_checked(
+        packet,
+        lambda old, new, changed: (
+            old is None and new.revision == 17 and changed is None
+        ),
+    )
+    try:
+        approved.accept_checked(frames["Delta"], lambda *_: False)
+    except ValueError:
+        assert approved.accept(packet) is previous
+    else:
+        raise AssertionError("rejected replacement advanced state")
+    recovered = approved.accept_checked(
+        frames["Delta"],
+        lambda old, new, changed: (
+            old is previous and new.revision == 19 and changed == (1,)
+        ),
+    )
+    assert recovered.copy_rows(1, 2) == [updated]
     stream = sys.stdin.buffer
     while length := stream.read(4):
         n = int.from_bytes(length, "little")
@@ -113,14 +137,26 @@ def main():
             result = b""
             if data != packet:
                 try:
-                    reader.accept(data)
+                    reader.accept_checked(data, lambda *_: _unexpected_callback())
                 except ValueError:
                     assert reader.accept(packet) is prior
                 else:
                     raise AssertionError("receiver accepted a rejected update")
         else:
             result = codec.snapshot(page.stream, page.revision, page.rows)
-            received = reader.accept(data)
+            expected = (
+                tuple(i for i, row in enumerate(page.rows) if row is not first.rows[i])
+                if data[:4] == b"CSD1"
+                else None
+            )
+            received = reader.accept_checked(
+                data,
+                lambda old, new, positions, wanted=expected: (
+                    old is not None
+                    and new.revision > old.revision
+                    and positions == wanted
+                ),
+            )
             assert received.checkpoint == page.checkpoint
             assert codec.snapshot(915, page.revision, received.copy_rows()) == result
             assert prior.copy_rows() == original

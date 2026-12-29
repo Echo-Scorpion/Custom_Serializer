@@ -193,6 +193,26 @@ const received = receiver.accept(packet(frames.General));
 assert.equal(receiver.accept(packet(frames.General)), received);
 assert.deepEqual(receiver.accept(frames.Delta).rows, revised.rows);
 assert.throws(() => receiver.accept(packet(frames.General)));
+const checked = codec.receiver(915n);
+const initial = checked.acceptChecked(
+  packet(frames.General),
+  (prev, next, changed) =>
+    prev === undefined && next.revision === 17n && changed === null,
+);
+assert.throws(
+  () => checked.acceptChecked(frames.Delta, () => false),
+  /snapshot rejected/,
+);
+assert.equal(checked.accept(packet(frames.General)), initial);
+assert.deepEqual(
+  checked.acceptChecked(frames.Delta, (prev, next, changed) => {
+    assert.equal(prev, initial);
+    assert.deepEqual(changed, [1]);
+    assert.equal(next.rows[1].note, "Revised");
+    return next.revision === 19n;
+  }).rows,
+  revised.rows,
+);
 assert.deepEqual(
   codec.changes(first.checkpoint, 19n, [[1, replacement]]),
   frames.Delta,
@@ -214,6 +234,33 @@ for (let at = 0; at < input.length; ) {
         (err instanceof TypeError &&
           err.code === "ERR_ENCODING_INVALID_ENCODED_DATA"),
     );
+  }
+  const message = input.subarray(at, at + n);
+  const guard = codec.receiver(915n);
+  const originalPacket = packet(frames.General);
+  const before = guard.accept(originalPacket);
+  if (page) {
+    const expected =
+      message.toString("ascii", 0, 4) === "CSD1"
+        ? page.rows.flatMap((row, i) => (row === first.rows[i] ? [] : [i]))
+        : null;
+    const approved = guard.acceptChecked(message, (old, proposal, changed) => {
+      assert.equal(old, before);
+      assert.equal(proposal.revision, page.revision);
+      assert.deepEqual(changed, expected);
+      return true;
+    });
+    assert.deepEqual(approved.rows, page.rows);
+  } else if (!message.equals(originalPacket)) {
+    let reached = false;
+    assert.throws(() =>
+      guard.acceptChecked(message, () => {
+        reached = true;
+        return true;
+      }),
+    );
+    assert(!reached);
+    assert.equal(guard.accept(originalPacket), before);
   }
   const response = page
     ? codec.snapshot(page.stream, page.revision, page.rows)

@@ -3,7 +3,7 @@
 import re
 import struct
 from array import array
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from itertools import pairwise
@@ -601,9 +601,10 @@ def _encode(schema, rows, layout, keys, key_type, *, offsets=None, integer_input
 
 def apply_delta(schema: Schema, stream: int, revision: int, rows, delta: bytes):
     """Return a new revision and list, preserving the dictionaries of unchanged rows."""
-    return _apply_delta(
+    new, updated, _ = _apply_delta(
         schema, stream, revision, rows, delta, tuple(f.id for f in schema.fields)
     )
+    return new, updated
 
 
 class SnapshotMismatch(ValueError):
@@ -639,7 +640,7 @@ def _apply_delta(schema, stream, revision, rows, delta, keys, native=None):
     result = list(rows)
     for i, row in zip(indices, replacements, strict=True):
         result[i] = row
-    return new, result
+    return new, result, indices
 
 
 _Row = TypeVar("_Row")
@@ -693,7 +694,7 @@ class Snapshot(Generic[_Row]):
 
     def refresh(self, data: bytes) -> "Snapshot[_Row]":
         """Return a new snapshot only after validating the entire update."""
-        return self._codec._refresh(self, data)
+        return self._codec._refresh(self, data)[0]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1018,19 +1019,52 @@ class SnapshotReceiver(Generic[_Row]):
 
     def accept(self, data: bytes) -> ReceivedSnapshot[_Row]:
         """Validate a full snapshot, exact repeat or delta. Serialize calls per stream."""
+        return self.__accept(data, None)
+
+    def accept_checked(
+        self,
+        data: bytes,
+        verify: Callable[
+            [
+                ReceivedSnapshot[_Row] | None,
+                ReceivedSnapshot[_Row],
+                tuple[int, ...] | None,
+            ],
+            bool,
+        ],
+    ) -> ReceivedSnapshot[_Row]:
+        """Require explicit approval before advancing, even on exact repeats.
+
+        verify receives the prior page (or None), the candidate, and the
+        replacement positions. A full page uses None. A repeat or an empty
+        delta uses (). Only a synchronous True commits. Never publish inside
+        the callback. Recheck authority and stream identity there.
+        """
+        _require(callable(verify), "expected verifier")
+        return self.__accept(data, verify)
+
+    def __accept(self, data: bytes, verify) -> ReceivedSnapshot[_Row]:
         _require(type(data) is bytes and len(data) <= _LIMIT, "expected bounded bytes")
         _require(self.__lock.acquire(blocking=False), "receiver busy")
         try:
+            prior = None
+            positions = None
             if self.__state is None:
                 page = self.__codec.open(self.__stream, data)
             else:
                 current, complete, prior = self.__state
                 if data == complete:
+                    if verify is not None:
+                        _require(verify(prior, prior, ()) is True, "snapshot rejected")
                     return prior
-                page = current.refresh(data)
+                page, changed = self.__codec._refresh(current, data)
+                if verify is not None and changed is not None:
+                    positions = tuple(changed)
             result: ReceivedSnapshot[_Row] = ReceivedSnapshot(
                 page.checkpoint, cast(tuple[dict, ...], page.rows)
             )
+            if verify is not None:
+                _require(verify(prior, result, positions) is True, "snapshot rejected")
             self.__state = (page, data if data.startswith(b"CSS1") else None, result)
             return result
         finally:
@@ -1315,10 +1349,12 @@ class NamedCodec(Generic[_Row]):
         rows = self._read(data, src.pos)
         return Snapshot(stream, revision, tuple(rows), self)
 
-    def _refresh(self, current: Snapshot[_Row], data: bytes) -> Snapshot[_Row]:
+    def _refresh(
+        self, current: Snapshot[_Row], data: bytes
+    ) -> tuple[Snapshot[_Row], list[int] | None]:
         if data[:4] != b"CSD1":
-            return self._open(current.stream, data, current.checkpoint)
-        revision, rows = _apply_delta(
+            return self._open(current.stream, data, current.checkpoint), None
+        revision, rows, indices = _apply_delta(
             self._schema,
             current.stream,
             current.revision,
@@ -1327,7 +1363,7 @@ class NamedCodec(Generic[_Row]):
             self._names,
             self._native,
         )
-        return Snapshot(current.stream, revision, tuple(rows), self)
+        return Snapshot(current.stream, revision, tuple(rows), self), indices
 
     def changes(
         self, base: Checkpoint, revision: int, replacements: Sequence[tuple[int, _Row]]

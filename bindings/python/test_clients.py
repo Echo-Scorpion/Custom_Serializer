@@ -476,6 +476,115 @@ class NamedClientTests(unittest.TestCase):
                     pages.changes(base, bad, ())
             self.assertEqual(pages.select(range(3)), codec.encode(ROWS))
 
+    def test_checked_receiver_keeps_the_last_approved_page_on_rejection(self):
+        for backend in ("portable", "auto"):
+            with self.subTest(backend=backend):
+                self._check_key_approval(NamedCodec(TEMPLATE, NAMES, backend=backend))
+
+    def _check_key_approval(self, codec):
+        stream, revision = 2**64 - 2, 2**53 + 1
+        packet = codec.snapshot(stream, revision, ROWS, Layout.COMPACT)
+        reader = codec.receiver(stream)
+        calls = []
+
+        def approve(before, after, positions):
+            calls.append((before, after, positions))
+            if before is None:
+                return after.copy_rows() == ROWS
+            return all(
+                before.copy_rows(i, i + 1)[0]["sku"]
+                == after.copy_rows(i, i + 1)[0]["sku"]
+                for i in positions
+            )
+
+        first = reader.accept_checked(packet, approve)
+        self.assertEqual(calls, [(None, first, None)])
+        # A different key with the same numeric total must fail.
+        wrong = dict(ROWS[1], sku="other")
+        bad = codec.changes(first.checkpoint, revision + 1, [(1, wrong)])
+        with self.assertRaisesRegex(ValueError, "snapshot rejected"):
+            reader.accept_checked(bad, approve)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][2], (1,))
+        self.assertIs(first, reader.accept_checked(packet, approve))
+        self.assertEqual(calls[-1], (first, first, ()))
+        fixed = dict(ROWS[1], stock=42)
+        delta = codec.changes(
+            first.checkpoint, revision + 1, [(1, fixed), (2, ROWS[2])]
+        )
+        second = reader.accept_checked(delta, approve)
+        self.assertEqual(calls[-1], (first, second, (1, 2)))
+        self.assertEqual(first.copy_rows(), ROWS)
+        self.assertEqual(second.copy_rows(), [ROWS[0], fixed, ROWS[2]])
+        empty = codec.changes(second.checkpoint, revision + 2, [])
+        third = reader.accept_checked(empty, approve)
+        self.assertEqual(calls[-1], (second, third, ()))
+        self.assertEqual(third.revision, revision + 2)
+
+    def test_checked_receiver_requires_fresh_synchronous_approval_on_every_call(self):
+        for backend in ("portable", "auto"):
+            with self.subTest(backend=backend):
+                self._check_receiver_failures(
+                    NamedCodec(TEMPLATE, NAMES, backend=backend)
+                )
+
+    def _check_receiver_failures(self, codec):
+        reader = codec.receiver(22)
+        packet = codec.snapshot(22, 4, ROWS)
+        for invalid in (None, False, 1, "yes", object()):
+            with self.assertRaises(ValueError):
+                reader.accept_checked(packet, lambda *_, answer=invalid: answer)
+        with self.assertRaises(ValueError):
+            reader.accept_checked(packet, None)
+
+        seen = []
+
+        def verify(prior, candidate, positions):
+            seen.append((prior, candidate.revision, positions))
+            candidate.copy_rows()[0].clear()
+            with self.assertRaisesRegex(ValueError, "receiver busy"):
+                reader.accept(packet)
+            return True
+
+        first = reader.accept_checked(packet, verify)
+        self.assertEqual(seen, [(None, 4, None)])
+        self.assertEqual(first.copy_rows(), ROWS)
+        # A revoked role must deny even a byte-for-byte replay.
+        with self.assertRaises(ValueError):
+            reader.accept_checked(packet, lambda *_: False)
+        self.assertIs(first, reader.accept_checked(packet, verify))
+        self.assertEqual(seen[-1], (first, 4, ()))
+
+        delta = codec.changes(first.checkpoint, 5, [(0, ROWS[1])])
+        full = codec.snapshot(22, 6, ROWS, Layout.COLUMNAR)
+        for bad in (
+            delta[:-1],
+            delta + b"x",
+            full[:-1],
+            full + b"x",
+            codec.snapshot(21, 6, ROWS),
+            codec.snapshot(22, 6, ROWS[:1]),
+        ):
+            with self.assertRaises(ValueError):
+                reader.accept_checked(bad, verify)
+        self.assertEqual(len(seen), 2)
+
+        def cancel(prior, candidate, positions):
+            prior.copy_rows().clear()
+            raise RuntimeError("stale selection")
+
+        for valid in (packet, delta, full):
+            with self.assertRaisesRegex(RuntimeError, "stale selection"):
+                reader.accept_checked(valid, cancel)
+            self.assertIs(first, reader.accept(packet))
+            self.assertEqual(first.copy_rows(), ROWS)
+        approved = reader.accept_checked(full, verify)
+        self.assertEqual(seen[-1], (first, 6, None))
+        self.assertIs(approved, reader.accept(full))
+        with self.assertRaises(ValueError):
+            reader.accept_checked(delta, verify)
+        self.assertEqual(len(seen), 3)
+
     def test_receiver_rejects_reentry_and_can_retry_after_a_decode_error(self):
         class ReentrantCodec(NamedCodec):
             attempt = True

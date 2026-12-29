@@ -30,6 +30,22 @@ codec.prepare(rows, "Compact");
 // @ts-expect-error A complete frame must use a byte view.
 codec.validateFrame(rows);
 const retained = codec.receiver(1n).accept(data);
+const guarded = codec.receiver(1n);
+guarded.acceptChecked(data, (old, next, positions) => {
+  const previous: bigint | undefined = old?.revision;
+  const replacements: readonly number[] | null = positions;
+  const exact: bigint = next.rows[0].count;
+  // @ts-expect-error Proposed records are read-only.
+  next.rows[0].count = 0n;
+  // @ts-expect-error Replacement positions are read-only.
+  if (positions) positions[0] = 0;
+  return previous === undefined || next.revision >= previous;
+});
+// @ts-expect-error Only a synchronous boolean can approve a page.
+guarded.acceptChecked(data, async () => true);
+// @ts-expect-error An explicit verifier is required.
+guarded.acceptChecked(data);
+
 codec.encode(retained.rows);
 // @ts-expect-error Reused rows are read-only.
 retained.rows[0].count = 1n;

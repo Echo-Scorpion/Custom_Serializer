@@ -180,6 +180,34 @@ try {
       )
     )
       throw Error("prepared delta");
+    const checked = codec.receiver(741n);
+    const base = checked.acceptChecked(
+      raw,
+      (prior, next, changes) =>
+        prior === undefined &&
+        next.revision === source.revision &&
+        changes === null,
+    );
+    let denied = false;
+    try {
+      checked.acceptChecked(delta, () => false);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      denied = true;
+    }
+    if (!denied || checked.accept(raw) !== base)
+      throw Error("failed update replaced prior page");
+    const next = checked.acceptChecked(
+      delta,
+      (prior, page, positions) =>
+        prior === base &&
+        page.revision === 18n &&
+        positions?.length === 1 &&
+        positions[0] === 7 &&
+        Object.isFrozen(positions),
+    );
+    if (next.rows[8] !== base.rows[8] || !Object.isFrozen(next.rows[7]))
+      throw Error("changed row ownership");
     const updated = batch.replaced([7], patch);
     if (
       !bytesEqual(

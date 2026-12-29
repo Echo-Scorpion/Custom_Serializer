@@ -69,6 +69,26 @@ export interface SnapshotReceiver<T extends object> {
   accept(message: Uint8Array): NamedSnapshot<Readonly<T>>;
 }
 
+/** The proposed page is frozen. A null position list denotes a full page.
+ * A repeat and an empty delta both have zero positions. Check the revision
+ * to distinguish them. Only synchronous, explicit approval advances state. */
+export type SnapshotVerifier<T extends object> = (
+  previous: NamedSnapshot<Readonly<T>> | undefined,
+  candidate: NamedSnapshot<Readonly<T>>,
+  positions: readonly number[] | null,
+) => boolean;
+
+export interface CheckedSnapshotReceiver<
+  T extends object,
+> extends SnapshotReceiver<T> {
+  acceptChecked(
+    message: Uint8Array,
+    verify: SnapshotVerifier<T>,
+  ): NamedSnapshot<Readonly<T>>;
+}
+
+const noReplacements: readonly number[] = Object.freeze([]);
+
 /** The stream or revision does not match this receiver's current page. */
 export class SnapshotMismatch extends RangeError {}
 
@@ -209,21 +229,17 @@ function present(tag: number, mode: number) {
   return true;
 }
 
-function invalidText(): never {
-  throw new TypeError("invalid UTF-8");
-}
-
 // RFC 3629 section 4. At most 72 source bytes, so the final call has
 // at most 72 UTF-16 code units. U+FEFF is an ordinary character here.
-function shortText(b: Uint8Array, i: number, end: number): string {
+function shortText(b: Uint8Array, i: number, end: number): string | undefined {
   const out: number[] = [];
   while (i < end) {
     const a = b[i++];
     let value = a;
     if (a >= 0x80) {
-      if (a < 0xc2 || a > 0xf4 || i >= end) invalidText();
+      if (a < 0xc2 || a > 0xf4 || i >= end) return undefined;
       const d = b[i++];
-      if ((d & 0xc0) !== 0x80) invalidText();
+      if ((d & 0xc0) !== 0x80) return undefined;
       if (a <= 0xdf) value = ((a & 31) << 6) | (d & 63);
       else {
         // Exclude overlong forms, surrogate code points and values above U+10FFFF.
@@ -234,14 +250,14 @@ function shortText(b: Uint8Array, i: number, end: number): string {
           (a === 0xf0 && d < 0x90) ||
           (a === 0xf4 && d >= 0x90)
         )
-          invalidText();
+          return undefined;
         const e = b[i++];
-        if ((e & 0xc0) !== 0x80) invalidText();
+        if ((e & 0xc0) !== 0x80) return undefined;
         value = ((a & 15) << 12) | ((d & 63) << 6) | (e & 63);
         if (a >= 0xf0) {
-          if (i >= end) invalidText();
+          if (i >= end) return undefined;
           const f = b[i++];
-          if ((f & 0xc0) !== 0x80) invalidText();
+          if ((f & 0xc0) !== 0x80) return undefined;
           value = (value << 6) | (f & 63);
         }
       }
@@ -418,7 +434,11 @@ class Reader {
           return s;
       }
     }
-    if (n <= 72) return shortText(b, p, end);
+    if (n <= 72) {
+      const value = shortText(b, p, end);
+      if (value !== undefined) return value;
+      // Let the host's fatal decoder report its original error and code.
+    }
     return utf8.decode(b.subarray(p, end));
   }
   content(f: Field, n: number): Cell {
@@ -1230,7 +1250,7 @@ export function applyDelta(
   snapshot: Snapshot,
   bytes: Uint8Array,
 ): Snapshot {
-  return readDelta(schema, snapshot, frameInput(bytes, false));
+  return readDelta(schema, snapshot, frameInput(bytes, false)).snapshot;
 }
 
 function readDelta<T extends object>(
@@ -1239,7 +1259,7 @@ function readDelta<T extends object>(
   bytes: Uint8Array,
   names?: readonly string[],
   plan?: NamedPlan,
-): Snapshot<T> {
+): { snapshot: Snapshot<T>; indices: number[] } {
   check(bytes.length <= maxBytes, "byte limit");
   const r = new Reader(bytes);
   check(r.word() === 0x31445343, "delta magic");
@@ -1275,7 +1295,7 @@ function readDelta<T extends object>(
   const changes = decodeRows(schema, frame, names, plan) as T[];
   const rows = snapshot.rows.slice();
   for (const [i, index] of indices.entries()) rows[index] = changes[i];
-  return { stream, revision, rows };
+  return { snapshot: { stream, revision, rows }, indices };
 }
 
 // Include legacy Object properties even on hosts that disable them.
@@ -2139,7 +2159,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
 
   /** Keep one immutable page while a stream remains authorized. Drop the
    * receiver on a scope or selection change. Reauthorize every delivery. */
-  receiver(stream: bigint): SnapshotReceiver<T> {
+  receiver(stream: bigint): CheckedSnapshotReceiver<T> {
     u64(stream);
     const byteKeys = this.#names.filter(
       (_, i) => this.#schema.fields[i].kind === Kind.Bytes,
@@ -2147,31 +2167,63 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     let current: NamedSnapshot<T> | undefined;
     let complete: Uint8Array | undefined;
     let busy = false;
-    return Object.freeze({
-      accept: (message: Uint8Array): NamedSnapshot<Readonly<T>> => {
-        check(!busy, "receiver busy");
-        busy = true;
-        try {
-          const input = frameInput(message, false);
-          if (current && complete && samePacket(complete, input))
-            return current;
-          const delta =
-            input.length >= 4 && view(input).getUint32(0, true) === 0x31445343;
-          const packet = delta ? input : new Uint8Array(input);
-          const next = current
-            ? current.refresh(packet)
-            : this.open(stream, packet);
-          for (let i = 0; i < next.rows.length; ++i) {
-            if (current?.rows[i] !== next.rows[i])
-              freezeRow(next.rows[i] as Record<string, Cell>, byteKeys);
-          }
-          Object.freeze(next.rows);
-          current = next;
-          complete = delta ? undefined : packet;
-          return next;
-        } finally {
-          busy = false;
+    const receive = (
+      message: Uint8Array,
+      verify?: SnapshotVerifier<T>,
+    ): NamedSnapshot<Readonly<T>> => {
+      check(!busy, "receiver busy");
+      busy = true;
+      try {
+        const input = frameInput(message, false);
+        if (current && complete && samePacket(complete, input)) {
+          if (verify)
+            check(
+              verify(current, current, noReplacements) === true,
+              "snapshot rejected",
+            );
+          return current;
         }
+        const delta =
+          input.length >= 4 && view(input).getUint32(0, true) === 0x31445343;
+        let packet: Uint8Array | undefined;
+        let next: NamedSnapshot<T>;
+        let positions: readonly number[] | null = null;
+        if (delta) {
+          check(current !== undefined, "snapshot signature");
+          const { snapshot, indices } = readDelta(
+            this.#schema,
+            current,
+            input,
+            this.#names,
+            this.#plan,
+          );
+          next = this.#page(snapshot);
+          // The checked delta names every new row. Unchanged rows
+          // were already frozen before the previous publication.
+          for (const i of indices)
+            freezeRow(next.rows[i] as Record<string, Cell>, byteKeys);
+          if (verify) positions = Object.freeze(indices);
+        } else {
+          packet = new Uint8Array(input);
+          next = this.#full(stream, packet, current?.checkpoint);
+          for (const row of next.rows)
+            freezeRow(row as Record<string, Cell>, byteKeys);
+        }
+        Object.freeze(next.rows);
+        if (verify)
+          check(verify(current, next, positions) === true, "snapshot rejected");
+        current = next;
+        complete = packet;
+        return next;
+      } finally {
+        busy = false;
+      }
+    };
+    return Object.freeze({
+      accept: (message: Uint8Array) => receive(message),
+      acceptChecked: (message: Uint8Array, verify: SnapshotVerifier<T>) => {
+        check(typeof verify === "function", "expected verifier");
+        return receive(message, verify);
       },
     });
   }
@@ -2217,7 +2269,8 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
         const data = frameInput(message, false);
         if (data.length >= 4 && view(data).getUint32(0, true) === 0x31445343) {
           return this.#page(
-            readDelta(this.#schema, snapshot, data, this.#names, this.#plan),
+            readDelta(this.#schema, snapshot, data, this.#names, this.#plan)
+              .snapshot,
           );
         }
         return this.#full(stream, data, checkpoint);

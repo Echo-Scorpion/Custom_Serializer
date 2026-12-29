@@ -71,6 +71,8 @@ All layouts support `encode_into`. It replaces a vector's contents while retaini
 
 Enable `bindings` and call `Bindings::for_record::<Part>()?` to generate a Python TypedDict, TypeScript declarations, and checked named clients from a Rust record. Applications using numeric field IDs can still export `General::encode::<Part>(&[])?` as a trusted template. See the [client guide](bindings/README.md).
 
+For a stream with application-level key or total checks, [approve a proposed snapshot](bindings/README.md#check-a-candidate-before-retaining-it) in Python or TypeScript. Rust exposes [the checked replacement iterator](docs/api.md#check-keys-and-totals-before-publication). Rejected proposals leave the previous revision in place.
+
 ## Model the values
 
 - `Option<T>` distinguishes a nullable field from a present value. `Presence<T>` adds an explicit missing state. False, zero and empty text remain values.
