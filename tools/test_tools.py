@@ -1,4 +1,4 @@
-"""Regression checks for private distribution and benchmark evidence."""
+"""Regression checks for local distribution and benchmark evidence."""
 
 import csv
 import gzip
@@ -18,12 +18,22 @@ from tools import bench, candidate, client_packages, interop, package, pilot_res
 
 
 def example_artifact(name):
+    if name in client_packages.LICENSE_FILES:
+        return client_packages.license_files(package.ROOT)[name]
     if name.endswith(".crate"):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as tar:
             tar.addfile(tarfile.TarInfo(name.removesuffix(".crate") + "/Cargo.toml"))
         return gzip.compress(archive.getvalue(), mtime=0)
     return name.encode()
+
+
+def write_test_tar(path, prefix, files):
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(f"{prefix}/{name}")
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
 
 
 class PrivateCandidate(unittest.TestCase):
@@ -105,6 +115,14 @@ class PrivateCandidate(unittest.TestCase):
                 root, "cp313-cp313-win_amd64", {name: example_artifact(name) + b"H\0\0"}
             )
             with self.assertRaisesRegex(ValueError, "trailing"):
+                candidate.read_variant(folder)
+
+    def test_candidate_rejects_replaced_notice_with_valid_checksums(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = self.make_variant(
+                Path(work), "cp313-cp313-win_amd64", {"NOTICE.md": b"changed"}
+            )
+            with self.assertRaisesRegex(ValueError, "candidate license"):
                 candidate.read_variant(folder)
 
     def test_variant_filename_must_match_the_native_wheel(self):
@@ -1456,6 +1474,44 @@ class ClientReport(unittest.TestCase):
 
 
 class ClientDistribution(unittest.TestCase):
+    def test_client_packages_reject_changed_notices_even_with_valid_checksums(self):
+        meta = f"custom_serializer-{client_packages.VERSION}.dist-info/"
+        notices = client_packages.license_files(package.ROOT)
+        for changed in (None, "wheel", "npm"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                files = {
+                    "custom_serializer/__init__.py": b"",
+                    "custom_serializer/py.typed": b"",
+                    meta + "top_level.txt": b"custom_serializer",
+                    meta + "METADATA": b"Name: custom-serializer",
+                    meta + "WHEEL": b"Wheel-Version: 1.0",
+                    **{meta + "licenses/" + k: v for k, v in notices.items()},
+                }
+                if changed == "wheel":
+                    files[meta + "licenses/NOTICE.md"] = b"changed"
+                record = meta + "RECORD"
+                files[record] = client_packages.wheel_record(files, record)
+                with zipfile.ZipFile(folder / client_packages.WHEEL, "w") as z:
+                    for name, data in files.items():
+                        z.writestr(name, data)
+                members = {
+                    "package.json": b'{"private":true,"license":"Apache-2.0"}',
+                    "lib/index.js": b"",
+                    "lib/index.d.ts": b"",
+                    **notices,
+                }
+                if changed == "npm":
+                    members["LICENSE"] = b"changed"
+                write_test_tar(folder / client_packages.NPM, "package", members)
+                sums = client_packages.checksums(folder, native=False)
+                (folder / "SHA256SUMS").write_text(sums, encoding="ascii")
+                if changed:
+                    with self.assertRaisesRegex(ValueError, changed + " license"):
+                        client_packages.verify_files(folder, native=False)
+                else:
+                    client_packages.verify_files(folder, native=False)
+
     def test_portable_wheel_is_identical_across_hosts(self):
         meta = f"custom_serializer-{client_packages.VERSION}.dist-info/"
         code = "custom_serializer/__init__.py"
@@ -1528,6 +1584,10 @@ class ClientDistribution(unittest.TestCase):
                     (stage / name).read_text("utf8"),
                     (upstream / name).read_text("utf8"),
                 )
+            self.assertEqual(
+                client_packages.license_files(stage),
+                client_packages.license_files(root),
+            )
             expected = {"Cargo.toml"} | {
                 f.relative_to(root).as_posix() for f in (root / "src").rglob("*.rs")
             }
@@ -2156,6 +2216,49 @@ class Evidence(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
+    def test_distribution_includes_consistent_project_notices(self):
+        expected = {"LICENSE", "NOTICE.md"}
+        self.assertTrue(expected <= candidate.FIXED)
+        self.assertTrue(expected <= package.FILES)
+        self.assertTrue(
+            {"CODE_OF_CONDUCT.md", ".github/PULL_REQUEST_TEMPLATE.md"} <= package.FILES
+        )
+        originals = client_packages.license_files(package.ROOT)
+        self.assertEqual(set(originals), expected)
+        for folder in (
+            "crates/derive",
+            "bindings/python",
+            "bindings/native",
+            "bindings/typescript",
+        ):
+            self.assertTrue({f"{folder}/{n}" for n in expected} <= package.FILES)
+            self.assertEqual(
+                client_packages.license_files(package.ROOT / folder), originals
+            )
+
+    def test_both_crates_require_exact_license_files(self):
+        notices = client_packages.license_files(package.ROOT)
+        for crate in package.NAMES:
+            for issue in ("missing", "changed", "valid"):
+                with (
+                    self.subTest(crate=crate, issue=issue),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    root = Path(tmp)
+                    path = root / f"{crate}-{package.VERSION}.crate"
+                    members = {"Cargo.toml": b"[package]", **notices}
+                    if issue == "missing":
+                        del members["NOTICE.md"]
+                    elif issue == "changed":
+                        members["LICENSE"] = b"changed"
+                    write_test_tar(path, path.stem, members)
+                    if issue == "valid":
+                        out = package.unpack_crate(path, root)
+                        self.assertEqual(client_packages.license_files(out), notices)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "crate license"):
+                            package.unpack_crate(path, root)
+
     def test_source_rejects_partial_or_multiple_gzip_members(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -2223,6 +2326,16 @@ class Distribution(unittest.TestCase):
                     archive.addfile(tarfile.TarInfo(path.stem + "/local/README.md"))
                 with self.assertRaisesRegex(ValueError, "unexpected package member"):
                     package.unpack_crate(path, root / "unpack")
+
+    def test_crate_rejects_source_only_documents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / f"custom-serializer-{package.VERSION}.crate"
+            files = client_packages.license_files(package.ROOT)
+            files["START-HERE.md"] = b"source bundle only"
+            write_test_tar(path, path.stem, files)
+            with self.assertRaisesRegex(ValueError, "unexpected package member"):
+                package.unpack_crate(path, root)
 
     def test_cargo_manifest_rules_exclude_unrelated_nested_files(self):
         # Exercise Cargo's pattern matching with each real include list, even

@@ -3,6 +3,7 @@
   "version": "0.3.0",
   "type": "module",
   "private": true,
+  "license": "Apache-2.0",
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -10,6 +11,8 @@
     }
   },
   "files": [
+    "LICENSE",
+    "NOTICE.md",
     "lib/index.js",
     "lib/index.d.ts"
   ],

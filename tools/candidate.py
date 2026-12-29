@@ -20,7 +20,14 @@ VERSION = package.VERSION
 SOURCE = {f"{name}-{VERSION}.crate" for name in package.NAMES} | {
     f"custom-serializer-{VERSION}-source.zip"
 }
-FIXED = {*SOURCE, clients.WHEEL, clients.NPM, "inventory.html", "START-HERE.md"}
+FIXED = {
+    *SOURCE,
+    *clients.LICENSE_FILES,
+    clients.WHEEL,
+    clients.NPM,
+    "inventory.html",
+    "START-HERE.md",
+}
 MANIFEST = "SHA256SUMS"
 RELEASE_TARGETS = (
     r"cp313-cp313-manylinux_2_\d+_x86_64",
@@ -75,6 +82,9 @@ def verify(path):
         sums = "".join(digest(data, name) for name, data in files.items())
         if sums.encode("ascii") != z.read(MANIFEST):
             raise ValueError("candidate content changed")
+        for name, expected in clients.license_files(package.ROOT).items():
+            if files[name] != expected:
+                raise ValueError(f"incorrect candidate license file {name}")
         for name, data in files.items():
             if name.endswith(".crate"):
                 package.verify_crate_stream(data)
@@ -169,6 +179,7 @@ def assemble(source, packages, demo, dest, native):
     contents = {
         "inventory.html": preview,
         "START-HERE.md": start,
+        **clients.license_files(package.ROOT),
         **{name: (source / name).read_bytes() for name in SOURCE},
         **client_files,
     }

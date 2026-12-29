@@ -1,25 +1,35 @@
 # Custom Serializer
 
+[![CI on main](https://github.com/Echo-Scorpion/Custom_Serializer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Echo-Scorpion/Custom_Serializer/actions/workflows/ci.yml?query=branch%3Amain)
+
 Define a typed Rust record once, then choose how to store a batch. The same record can produce length-prefixed rows, fixed slots, compact integers or a table of columns. Each frame identifies its schema, version and layout. The default Rust library uses only the standard library at runtime. An optional integration adds Serde traits.
 
-**Private development preview.** Use a path dependency or the source archive. The format is experimental. Registry publishing is disabled. All examples use synthetic data. The [adoption guide](docs/adoption.md) walks through a read-only page in an existing application.
+Read the same values in Rust, Python or TypeScript. For a page that changes over time, send a snapshot first and then send only the rows that changed.
+
+**Experimental source preview.** Use a checkout or local path dependency. The wire format can change. Registry publishing is disabled. The [adoption guide](docs/adoption.md) walks through a read-only page in an existing application.
 
 ## Try it
+
+Run the [page refresh example](examples/workflow.rs) from the repository root with Rust 1.85 or later.
+
+```sh
+cargo run --locked --example workflow
+```
+
+```text
+Validated 2 rows, original total 15, applied one change
+```
+
+The two fictional parts start with quantities 12 and 3. The reader sums one column, then applies a delta that changes the second quantity to 5. Replaying that delta fails because the page has already advanced. The example also checks that a zero-change budget requests a full response.
+
+### Define a record
+
+The [smallest example](examples/parts.rs) checks that a part code keeps its leading zeroes and non-ASCII character. A successful round trip is silent apart from Cargo's own output.
 
 ```sh
 cargo run --locked --example parts
 cargo test --locked
 ```
-
-To try the full [read-only inventory pilot](docs/pilot.md), use Python 3.11 or later and Node 24. The first command below needs no npm install. The browser export also uses the pinned TypeScript compiler.
-
-```sh
-python tools/pilot.py --debug
-npm ci --ignore-scripts --prefix bindings/typescript
-python tools/pilot.py --debug --demo target/inventory.html
-```
-
-Open `target/inventory.html` to compare four layouts, apply a delivery, skip a revision, and recover a full page. The demo runs offline with fictional parts. The [complete distribution](docs/development.md#complete-distribution) includes this file ready to open.
 
 ```rust
 use custom_serializer::{General, Record};
@@ -34,7 +44,10 @@ struct Part<'a> {
 }
 
 fn main() -> custom_serializer::Result<()> {
-    let parts = [Part { code: "0003-Ø", quantity: 12 }];
+    let parts = [Part {
+        code: "0003-Ø",
+        quantity: 12,
+    }];
     let bytes = General::encode(&parts)?;
     let decoded = General::decode::<Part>(&bytes)?;
     assert_eq!(parts.as_slice(), decoded);
@@ -82,12 +95,29 @@ For a stream with application-level key or total checks, [approve a proposed sna
 - Keep a `Snapshot` for an ordered selection. `Delta::encode` compares field representations using `Record::wire_eq` and `Delta::encode_known` accepts trusted change positions. `Delta::encode_if_sparse` stops when a caller-set change budget is exceeded so the application can send a complete page. A receiver validates the entire patch before changing the snapshot.
 - For frequent updates to owned records, `page.apply_reusing(&patch, &mut spare)` lets the next patch reuse the strings and byte buffers of displaced rows. Keep the spare vector private to the same stream. See the [adoption guide](docs/adoption.md#reuse-replacement-storage).
 
+## Replay a missed update
+
+The offline inventory demo uses 200 fictional parts from the [Python generator](https://github.com/Echo-Scorpion/Custom_Serializer/blob/main/pilot/producer.py) and the [Rust schema](examples/inventory.rs). The [capture script](https://github.com/Echo-Scorpion/Custom_Serializer/blob/main/pilot/capture.py) builds the update sequence. All example records are synthetic. The archived timings measure these kinds of workloads on real machines.
+
+Use Rust, Python 3.11 or later, Node 24 and npm. The first command runs the terminal check without installing npm packages. For the browser demo, choose a new output filename if the page already exists.
+
+```sh
+python tools/pilot.py --debug
+npm ci --ignore-scripts --no-audit --no-fund --prefix bindings/typescript
+python tools/pilot.py --debug --demo target/inventory.html
+```
+
+Open `target/inventory.html` in a browser to compare the four layouts. Choose **Test truncation** to see the damaged packet rejected. Choose **Skip an update** to keep revision 17 visible when revision 18 is missing. **Recover with full snapshot** restores revision 19. The [browser test](https://github.com/Echo-Scorpion/Custom_Serializer/blob/main/bindings/typescript/browser.mjs) checks that applying both updates reaches the same result. The [local distribution](docs/development.md#complete-distribution) also includes the page.
+
+Packet size depends on the operation. For this fixture the initial General snapshot takes 19,284 bytes versus 46,262 for JSON. The one-row update takes 329 bytes versus 312 for JSON. See the [inventory study](docs/pilot.md) for methods and limitations.
+
 ## Build and quality
 
 Use Rust 1.85 or newer. General is always available. Default features are `derive`, `fixed`, `compact`, `columnar` and `delta`. An opt-in `serde` feature adds support for `BoundedText` and `Presence` on existing JSON routes. See [using one Rust record with JSON and binary data](docs/development.md#json-interoperability). For a minimal build run `cargo build --locked -p custom-serializer --no-default-features`.
 
 | Task | Command |
 | --- | --- |
+| Rust workspace tests | `cargo test --locked --workspace --all-features` |
 | Fast local verification | `python tools/check.py --quick` |
 | Full Rust and cross-language verification | `python tools/check.py` |
 | Include generated frames and extensive mutations | `python tools/check.py --stress` |
@@ -107,6 +137,12 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Check a saved application study | `python tools/pilot.py --verify docs/measurements/pilot-primary` |
 | Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
 | Create the Rust archives and source ZIP | `python tools/package.py` |
-| Build a complete private distribution | `python tools/build.py --native --output target/distribution` |
+| Build a complete local distribution | `python tools/build.py --native --output target/distribution` |
 
-The [development guide](docs/development.md) lists prerequisites, feature combinations, release gates and the private consumer setup. The [performance guide](docs/performance.md) covers Rust measurements. The [inventory pilot](docs/pilot.md) compares checked writers end to end. The [batching study](docs/batching.md) isolates the effect of making fewer requests. See [portable codecs](bindings/README.md), [verification](docs/verification.md), [security](SECURITY.md), [contributing](CONTRIBUTING.md) and the [glossary](GLOSSARY.md).
+The [development guide](docs/development.md) lists prerequisites, feature combinations, release gates and the isolated consumer setup. The [performance guide](docs/performance.md) covers Rust measurements. The [inventory pilot](docs/pilot.md) compares checked writers end to end. The [batching study](docs/batching.md) isolates the effect of making fewer requests. See [portable codecs](bindings/README.md), [verification](docs/verification.md) and the [glossary](GLOSSARY.md).
+
+## Community and license
+
+See [GitHub Issues](https://github.com/Echo-Scorpion/Custom_Serializer/issues), [contribution guidelines](CONTRIBUTING.md), [code of conduct](CODE_OF_CONDUCT.md) and [private security reporting](SECURITY.md).
+
+Copyright 2026 Echo-Scorpion. Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE.md](NOTICE.md).

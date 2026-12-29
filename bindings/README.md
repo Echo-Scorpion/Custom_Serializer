@@ -325,7 +325,7 @@ For a larger cross-language test, `python tools/interop.py --stress` also tries 
 
 The frame is a data interchange format. It carries no identity proof, access decision or application-level validation. Bind each stream to the correct authorized session outside these codecs.
 
-## Build and install the private clients
+## Build and install the clients locally
 
 Use a dedicated Python 3.13 environment for the commands below. The portable Python module needs no runtime dependency. The native General codec is a separate optional package for the CPython version and platform that build it. Rust, a linker, Node 24 and npm are required to build and test the complete set.
 

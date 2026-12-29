@@ -1,4 +1,4 @@
-"""Rehearse a private distribution, with no upload or registry access for publishing."""
+"""Rehearse a local distribution without uploading or publishing."""
 
 import argparse
 import os

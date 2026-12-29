@@ -85,4 +85,17 @@ The standard benchmark, change-budget sweep, single-record study, index study, p
 
 The timing tool keeps integer nanoseconds for each batch of calls. It compares the median and p95 as exact ratios before rounding for display. A regression test covers a 96-call sample where dividing the two durations by 96 before calculating the ratio would incorrectly classify an exact 10× as a miss.
 
-The CI Rust matrix exercises the minimum toolchain and current stable on Linux, plus stable on Windows. The quality job uses the formatting and Clippy toolchain in the [development guide](development.md). Use `python tools/check.py --matrix-only` to reproduce the feature checks. A release candidate also runs a short optimized benchmark to verify the executable and sample collection. Timing on shared hosted runners is advisory. The portable job tests the packaging and reporting tools using `python -B -m unittest tools.test_tools`. The package rehearsal recomputes the saved measurement tables after unpacking the source.
+## Hosted checks
+
+The [CI workflow](../.github/workflows/ci.yml) runs on public branch pushes and pull requests. It checks public visibility before allocating any runners. The standard seven jobs have read-only repository access.
+
+| Jobs | Coverage |
+| --- | --- |
+| Rust on Linux stable and 1.85.0, Windows stable | Locked workspace tests with all features. Stable Linux also builds optimized examples. |
+| Quality on Linux | Rust 1.93.0 formatting, Clippy, docs, both introductory examples and the minimal and optional feature checks. Run `python tools/check.py --matrix-only` to reproduce the feature matrix. |
+| Portable on Linux | Python 3.13, Node 24, Ruff, `python -B -m unittest tools.test_tools`, cross-language vectors, types, benchmark checks, offline report, extracted source, seven archived study pairs, installed packages and the Chrome replay. |
+| Native on Linux and Windows | Native formatting and Clippy, client installation, pilot checks and browser replay with Python 3.13 and Chrome on Linux or Python 3.14 and Edge on Windows. |
+
+Choose **Actions → CI → Run workflow** on the revision to check for an extended run. This adds an eighth job for Windows with Python 3.13. It also exercises the stress corpus and installed consumers, verifies quick, index, single-record and change-budget smoke results, and rebuilds all three native wheels from extracted source. Each runner verifies its own bundle without uploading it. The version argument selects the local rebuild checks and creates no Git tag.
+
+Record the commit and the jobs that actually ran. Skipped jobs provide no test result. Timings on shared runners have no speed threshold. See [cross-platform assembly](development.md#verify-the-release-across-platforms) for comparing complete bundles separately.

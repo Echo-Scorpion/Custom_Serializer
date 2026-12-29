@@ -1,6 +1,6 @@
 # Changelog
 
-## Private preview · 0.3.0
+## Source preview · 0.3.0
 
 This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scorpion/Custom_Serializer/issues/5) for the read pipeline study.
 

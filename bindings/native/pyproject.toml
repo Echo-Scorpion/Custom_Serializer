@@ -6,6 +6,8 @@ build-backend = "maturin"
 name = "custom-serializer-native"
 requires-python = ">=3.11"
 dynamic = ["version"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE.md"]
 classifiers = ["Private :: Do Not Upload"]
 
 [tool.maturin]

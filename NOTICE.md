@@ -1,3 +1,3 @@
-# Private development build
+Custom Serializer
 
-This project is preparing for a possible open-source release. The owner has not selected a public license. Keep source and build artifacts within the private project until that decision is recorded. No third-party source or compiled dependencies are bundled in the source archive.
+Copyright 2026 Echo-Scorpion

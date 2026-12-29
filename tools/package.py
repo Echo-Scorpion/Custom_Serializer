@@ -1,4 +1,4 @@
-"""Build private, reproducible source bundles and verify both unpacked crates.
+"""Build reproducible source bundles and verify both unpacked crates.
 
 No registry write, upload or release is performed by this script.
 """
@@ -44,13 +44,14 @@ PILOTS = tuple(study for pair in PILOT_COMPARISONS for study in pair)
 TIMINGS = {study + "/samples.csv.gz" for study in (*STUDIES, *PILOTS)}
 
 # Ship just the source required to build, test, benchmark and use the library.
-# A private checkout can also contain local research and operational fixtures.
+# Keep local research and unrelated fixtures out of the distribution.
 FILES = (
     {
         ".gitattributes",
         ".gitignore",
         ".github/ISSUE_TEMPLATE/compatibility.yml",
         ".github/ISSUE_TEMPLATE/performance.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "ruff.toml",
@@ -61,10 +62,11 @@ FILES = (
         "README.md",
         "START-HERE.md",
         "CHANGELOG.md",
+        "CODE_OF_CONDUCT.md",
         "CONTRIBUTING.md",
         "SECURITY.md",
         "GLOSSARY.md",
-        "NOTICE.md",
+        *client_packages.LICENSE_FILES,
         "docs/adoption.md",
         "docs/api.md",
         "docs/format.md",
@@ -122,6 +124,16 @@ FILES = (
         "bindings/python/stress_vectors.py",
         "benchmarks/Cargo.toml",
         "crates/derive/Cargo.toml",
+    }
+    | {
+        f"{folder}/{name}"
+        for folder in (
+            "crates/derive",
+            "bindings/python",
+            "bindings/native",
+            "bindings/typescript",
+        )
+        for name in client_packages.LICENSE_FILES
     }
     | TIMINGS
     | {study + "/summary.csv" for study in (*STUDIES, *PILOTS)}
@@ -217,6 +229,7 @@ def unpack_crate(path, dest):
     # Cargo adds manifest and VCS metadata. Everything else must also be
     # approved for the source ZIP, even if an include pattern regresses.
     generated = {"Cargo.toml", "Cargo.toml.orig", "Cargo.lock", ".cargo_vcs_info.json"}
+    notices = client_packages.license_files(ROOT)
     if path.stem == f"custom-serializer-derive-{VERSION}":
         allowed = {
             source.removeprefix("crates/derive/")
@@ -224,14 +237,17 @@ def unpack_crate(path, dest):
             if source.startswith("crates/derive/src/")
         }
     elif path.stem == f"custom-serializer-{VERSION}":
+        manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))
+        includes = manifest["package"]["include"]
         allowed = {
             source
             for source in source_list()
             if source.startswith(("src/", "tests/", "examples/"))
-            or source.endswith(".md")
+            or (source.endswith(".md") and f"/{source}" in includes)
         }
     else:
         raise ValueError("unexpected crate name")
+    allowed.update(notices)
     with tarfile.open(path, "r:gz") as t:
         for member in t:
             name = Path(member.name)
@@ -249,7 +265,12 @@ def unpack_crate(path, dest):
             f.parent.mkdir(exist_ok=True, parents=True)
             with f.open("xb") as out:
                 shutil.copyfileobj(t.extractfile(member), out)
-    return dest / path.stem
+    extracted = dest / path.stem
+    for name, data in notices.items():
+        file = extracted / name
+        if not file.is_file() or file.read_bytes() != data:
+            raise ValueError(f"missing or incorrect crate license file {name}")
+    return extracted
 
 
 def checksums(dest):
@@ -288,7 +309,7 @@ def build(temp, offline, dirty, native_clients=None):
             check=True,
         )
 
-    # A separate private crate cannot be resolved from the public index.
+    # The unpublished derive crate cannot be resolved from the public index.
     # Verify the actual archived derive code through a temporary local patch.
     def local_derive(directory):
         return [
@@ -415,7 +436,7 @@ def main():
     if args.verify:
         if checksums(dest) != (dest / "SHA256SUMS").read_text(encoding="ascii"):
             raise ValueError("package checksums disagree")
-        print("Verified private release", VERSION)
+        print("Verified local distribution", VERSION)
         return
     if dest.exists():
         p.error("choose a new output directory to avoid replacing earlier artifacts")

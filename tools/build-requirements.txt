@@ -1,4 +1,4 @@
-# Development and private distribution only. The portable client has no dependencies.
+# Development and local packaging only. The portable client has no dependencies.
 setuptools==84.2.1
 packaging==26.4
 wheel==0.48.0

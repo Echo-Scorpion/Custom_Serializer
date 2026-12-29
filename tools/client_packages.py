@@ -1,4 +1,4 @@
-"""Build and install verified private Python and TypeScript artifacts."""
+"""Build and test local Python and TypeScript packages without publishing."""
 
 import argparse
 import base64
@@ -29,9 +29,18 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))["works
 ]["version"]
 WHEEL = f"custom_serializer-{VERSION}-py3-none-any.whl"
 NPM = f"custom-serializer-reference-{VERSION}.tgz"
+LICENSE_FILES = ("LICENSE", "NOTICE.md")
 EXTENSION = re.compile(
     rf"custom_serializer_native-{re.escape(VERSION)}-cp\d+t?-cp\d+t?-[\w.]+\.whl"
 )
+
+
+def license_files(root):
+    """Read the project's license and notice with LF line endings."""
+    return {
+        name: (root / name).read_text(encoding="utf8").encode("utf8")
+        for name in LICENSE_FILES
+    }
 
 
 def portable_inventory(raw):
@@ -95,7 +104,7 @@ def copy_inputs(root, folder, names):
 
 
 def wheel_record(entries, record):
-    """The private wheels use sorted, SHA-256 hashed RECORD rows."""
+    """The wheels use sorted, SHA-256 hashed RECORD rows."""
     text = io.StringIO()
     rows = csv.writer(text, lineterminator="\n")
     for name, data in sorted(entries.items()):
@@ -138,6 +147,7 @@ def build_portable(work, stage, env):
         python,
         [
             "pyproject.toml",
+            *LICENSE_FILES,
             "custom_serializer/__init__.py",
             "custom_serializer/py.typed",
         ],
@@ -166,7 +176,9 @@ def build_portable(work, stage, env):
         write_portable_wheel(reader, stage / WHEEL)
     ts = work / "typescript"
     source = ROOT / "bindings/typescript"
-    copy_inputs(source, ts, ["package.json", "tsconfig.json", "index.ts"])
+    copy_inputs(
+        source, ts, ["package.json", "tsconfig.json", "index.ts", *LICENSE_FILES]
+    )
     subprocess.run(
         [
             "node",
@@ -194,7 +206,7 @@ def stage_native(root, dest):
     copy_inputs(
         root / "bindings/native",
         dest,
-        ["Cargo.toml", "Cargo.lock", "pyproject.toml", "src/lib.rs"],
+        ["Cargo.toml", "Cargo.lock", "pyproject.toml", "src/lib.rs", *LICENSE_FILES],
     )
     sources = [p.relative_to(root) for p in (root / "src").rglob("*.rs")]
     copy_inputs(root, dest / "core", ["Cargo.toml", *sources])
@@ -309,6 +321,7 @@ def check_content(name, raw):
 
 def verify_files(folder, native):
     digest = checksums(folder, native=native)
+    notices = license_files(ROOT)
     if digest != (folder / "SHA256SUMS").read_text(encoding="ascii"):
         raise ValueError("client checksums disagree")
     for path in folder.glob("*.whl"):
@@ -316,7 +329,8 @@ def verify_files(folder, native):
         meta = (
             "custom_serializer_native" if ext else "custom_serializer"
         ) + f"-{VERSION}.dist-info/"
-        common = {meta + "METADATA", meta + "WHEEL", meta + "RECORD"}
+        legal = {meta + "licenses/" + name: data for name, data in notices.items()}
+        common = {meta + "METADATA", meta + "WHEEL", meta + "RECORD", *legal}
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
             if len(names) != len(z.namelist()) or z.testzip() is not None:
@@ -348,14 +362,18 @@ def verify_files(folder, native):
                 }
             if names != expected:
                 raise ValueError(f"unexpected wheel entries {names ^ expected}")
+            if any(z.read(name) != data for name, data in legal.items()):
+                raise ValueError("wheel license files differ from the project")
             verify_record(z, meta + "RECORD")
             for name in names:
                 check_content(name, z.read(name))
     with tarfile.open(folder / NPM, mode="r:gz") as archive:
+        legal = {"package/" + name: data for name, data in notices.items()}
         required = {
             "package/package.json",
             "package/lib/index.js",
             "package/lib/index.d.ts",
+            *legal,
         }
         for member in archive:
             if member.name not in required or not member.isfile():
@@ -363,6 +381,8 @@ def verify_files(folder, native):
             required.remove(member.name)
             data = archive.extractfile(member).read()
             check_content(member.name, data)
+            if member.name in legal and data != legal[member.name]:
+                raise ValueError("npm license files differ from the project")
             if (
                 member.name == "package/package.json"
                 and json.loads(data).get("private") is not True

@@ -5,6 +5,7 @@ exclude = ["experiments/tenfold", "fuzz", "bindings/native"]
 resolver = "2"
 
 [workspace.package]
+license = "Apache-2.0"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
@@ -20,6 +21,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Checked binary layouts for typed record batches"
 readme = "README.md"
@@ -27,7 +29,7 @@ readme = "README.md"
 # dependency documentation below bindings/typescript/node_modules.
 include = [
     "/src/**/*.rs", "/tests/**/*.rs", "/examples/**/*.rs", "/README.md", "/Cargo.toml",
-    "/NOTICE.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/GLOSSARY.md",
+    "/LICENSE", "/NOTICE.md", "/CODE_OF_CONDUCT.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/GLOSSARY.md",
     "/docs/adoption.md", "/docs/api.md", "/docs/format.md", "/docs/development.md", "/docs/performance.md", "/docs/verification.md",
     "/bindings/README.md", "/docs/pilot.md", "/docs/batching.md",
 ]

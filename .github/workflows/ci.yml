@@ -18,7 +18,9 @@ env:
   RUSTDOCFLAGS: -D warnings
 
 jobs:
+  # Check visibility at job level, before matrix expansion or runner allocation.
   rust:
+    if: github.event.repository.visibility == 'public' && github.event.repository.private == false
     name: Rust ${{ matrix.channel }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -43,6 +45,7 @@ jobs:
         run: cargo +stable build --locked --release -p custom-serializer --examples --all-features
 
   quality:
+    if: github.event.repository.visibility == 'public' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -62,9 +65,10 @@ jobs:
         run: python3 tools/check.py --matrix-only --jobs 2
 
   portable:
+    if: github.event.repository.visibility == 'public' && github.event.repository.private == false
     name: Portable codecs and packaging
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: '1.93.0'
       CARGO_BUILD_JOBS: '2'
@@ -78,8 +82,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: bindings/typescript/package-lock.json
+          package-manager-cache: false
       - run: rustup toolchain install 1.93.0 --profile minimal --no-self-update
       - run: npm ci --ignore-scripts --no-audit --no-fund --prefix bindings/typescript
       - run: 'python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps -r tools/build-requirements.txt'
@@ -115,14 +118,26 @@ jobs:
           --pilot-pair docs/measurements/pilot-primary docs/measurements/pilot-repeat
           --pilot-pair docs/measurements/batch-primary docs/measurements/batch-repeat
           --output target/pages.html
-      - run: python tools/interop.py --typecheck
+      - name: Check optimized benchmarks on manual verification
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          for mode in quick index single sweep; do
+            python tools/bench.py "--$mode" --runs 1 --output "target/$mode-smoke"
+            python tools/bench.py --verify "target/$mode-smoke"
+          done
+      - run: python tools/interop.py --typecheck ${{ github.event_name == 'workflow_dispatch' && '--stress' || '' }}
       - name: Rehearse a portable distribution
-        run: python tools/build.py --fast-json --browser chrome --output target/portable
+        run: >-
+          python tools/build.py --fast-json --browser chrome --output target/portable
+          ${{ github.event_name == 'workflow_dispatch' && '--stress' || '' }}
+      - name: Verify the portable candidate on this runner
+        run: python tools/candidate.py --verify target/portable/candidate/*.zip
 
   native:
+    if: github.event.repository.visibility == 'public' && github.event.repository.private == false
     name: Native Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -133,23 +148,20 @@ jobs:
           - os: windows-latest
             python: '3.14'
             browser: msedge
-    env:
+    env: &native-env
       RUSTUP_TOOLCHAIN: '1.93.0'
       CARGO_BUILD_JOBS: '2'
-    steps:
+    steps: &native-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: tools/build-requirements.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: bindings/typescript/package-lock.json
+          package-manager-cache: false
       - run: rustup toolchain install 1.93.0 --profile minimal --component rustfmt,clippy --no-self-update
       - run: npm ci --ignore-scripts --no-audit --no-fund --prefix bindings/typescript
       - run: 'python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps -r tools/build-requirements.txt'
@@ -159,3 +171,24 @@ jobs:
           PYO3_PYTHON: python
       - name: Build and exercise the installed packages and offline demo
         run: python tools/build.py --clients-only --native --fast-json --browser ${{ matrix.browser }} --output target/native-check
+      - name: Rebuild the native wheel from source and verify the local bundle
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          version=$(python -B -c 'from tools.package import VERSION; print(VERSION, end="")')
+          python tools/build.py --tag "v$version" --native --stress --fast-json --browser ${{ matrix.browser }} --output target/native-full
+          python tools/candidate.py --verify target/native-full/candidate/*.zip
+
+  native-windows-313:
+    if: github.event.repository.visibility == 'public' && github.event.repository.private == false && github.event_name == 'workflow_dispatch'
+    name: Native Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            python: '3.13'
+            browser: msedge
+    env: *native-env
+    steps: *native-steps
