@@ -138,6 +138,8 @@ def measure(app, relay, env, opt, output, *, mode):
         samples=opt.samples,
         warmups=4,
     )
+    if mode == "refresh":
+        plan["python_receivers"] = study.python_receivers(plan["routes"])
     if writer and writer.javascript:
         plan["javascript"] = writer.javascript
     (app / "plan.json").write_text(json.dumps(plan), encoding="ascii")
@@ -171,7 +173,8 @@ def measure(app, relay, env, opt, output, *, mode):
         (staged / "samples.csv.gz").open("wb") as raw,
         gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as samples,
     ):
-        samples.write((",".join(study.HEADER) + "\n").encode("ascii"))
+        header = pilot_results.writer_header(writer.version) if writer else study.HEADER
+        samples.write((",".join(header) + "\n").encode("ascii"))
         for run in range(1, opt.runs + 1):
             commands = [["node", program, relay, sys.executable, str(run)]]
             if writer:

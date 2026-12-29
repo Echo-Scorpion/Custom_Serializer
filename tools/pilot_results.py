@@ -35,6 +35,7 @@ class WriterStudy(NamedTuple):
     routes: Callable
     helpers: tuple[str, ...]
     javascript: dict | None = None
+    header: list[str] | None = None
 
 
 # New runs and archive replay use the same manifest. Old archives retain
@@ -59,12 +60,13 @@ WRITERS = {
         column_results.checked_routes(column_results.JS_ROUTES),
     ),
     "refresh": WriterStudy(
-        "refresh-v2",
+        "refresh-v3",
         refresh_results,
         refresh_results.checked_inputs,
-        refresh_results.summarize_checked,
-        refresh_results.checked_routes,
+        refresh_results.summarize_sparse,
+        refresh_results.sparse_routes,
         (*CHECKS, "refresh_controls.py"),
+        header=refresh_results.SPARSE_HEADER,
     ),
 }
 ARCHIVES = {
@@ -79,7 +81,19 @@ ARCHIVES = {
         column_results.summarize_clients,
     ),
     "refresh": (refresh_results, refresh_results.inputs, refresh_results.summarize),
+    "refresh-v2": (
+        refresh_results,
+        refresh_results.checked_inputs,
+        refresh_results.summarize_checked,
+    ),
 }
+
+
+def writer_header(name):
+    for study in WRITERS.values():
+        if study.version == name and study.header is not None:
+            return study.header
+    return ARCHIVES[name][0].HEADER
 
 
 def scenarios():
@@ -346,7 +360,7 @@ def analyze(samples, info, seen=None, *, timings=None):
     elif isinstance(name, str) and name in ARCHIVES:
         results, files, compute = ARCHIVES[name]
         forward_results.validate_metadata(info, files=files)
-        header = results.HEADER
+        header = writer_header(name)
     elif name == "inventory":
         header, compute = HEADER, summarize
     else:
@@ -371,8 +385,9 @@ def verify(directory, *, seen=None, timings=None, info=None):
     if summary_bytes(summary) != (directory / "summary.csv").read_bytes():
         raise ValueError("summary does not match saved samples")
     n = len(summary) * info["design"]["runs"] * info["design"]["samples"]
+    name = info.get("study", "inventory")
     print(
-        f"Verified {n:,} samples across {len(summary)} matched inventory cases.",
+        f"Verified {n:,} samples across {len(summary)} matched {name} cases.",
         flush=True,
     )
     return summary

@@ -445,6 +445,203 @@ class RefreshEvidence(unittest.TestCase):
                 rows.append(other)
         return rows
 
+    def test_retention_probe_measures_the_same_history(self):
+        def collect(*flags):
+            output = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    "-S",
+                    package.ROOT / "tools/retained.py",
+                    "--rows",
+                    "128",
+                    *flags,
+                ],
+                cwd=package.ROOT,
+            )
+            return json.loads(output)
+
+        flat, shared = collect(), collect("--sparse")
+        self.assertFalse(flat["sparse"])
+        self.assertTrue(shared["sparse"])
+        self.assertEqual(flat["packets_sha256"], shared["packets_sha256"])
+        for record in (flat, shared):
+            self.assertEqual(record["backend"], "portable")
+            self.assertEqual(record["rows"], 128)
+            self.assertEqual(record["changes"], 64)
+            self.assertGreater(record["initial_bytes"], 0)
+            self.assertGreater(record["history_bytes"], 0)
+
+    def test_flat_and_sparse_control_snapshots_keep_prior_revisions(self):
+        with patch.object(sys, "path", [str(package.ROOT / "pilot"), *sys.path]):
+            from refresh_controls import Reference
+
+        initial = [{"stock": i} for i in range(200)]
+        changed = [(i, {"stock": -i}) for i in (1, 63, 64, 65, 199)]
+        target = initial.copy()
+        for i, row in changed:
+            target[i] = row
+        packets = {
+            b"first": dict(stream=81, revision=1, rows=initial),
+            b"delta": dict(stream=81, revision=2, base=1, count=200, changes=changed),
+            b"same": dict(stream=81, revision=3, base=2, count=200, changes=[]),
+            b"full": dict(
+                stream=81,
+                revision=4,
+                base=3,
+                count=200,
+                changes=list(enumerate(initial)),
+            ),
+        }
+
+        def allow(*args):
+            return True
+
+        def decline(prior, candidate, positions):
+            for page in (prior, candidate):
+                with self.assertRaises(TypeError):
+                    iter(page)
+                with self.assertRaises(AttributeError):
+                    page.revision = 99
+                with self.assertRaises(AttributeError):
+                    page.stream = 88
+                page.copy_rows(0, 1)[0]["stock"] = 999
+            return False
+
+        for sparse in (False, True):
+            receiver = Reference(81, lambda packet, _: packets[packet], sparse=sparse)
+            old = receiver.accept(b"first", allow, False)
+            for indices in ((True,), (-1,), (200,), (63, 63), (64, 63), (1, 64, 64)):
+                packets[b"bad"] = dict(
+                    packets[b"delta"], changes=[(i, initial[0]) for i in indices]
+                )
+                with self.assertRaises(ValueError):
+                    receiver.accept(b"bad", allow, True)
+            with self.assertRaises(ValueError):
+                receiver.accept(b"delta", decline, True)
+            self.assertIs(receiver.accept(b"first", allow, False), old)
+            self.assertEqual(old.copy_rows(), initial)
+            new = receiver.accept(b"delta", allow, True)
+            self.assertEqual(new.copy_rows(63, 66), target[63:66])
+            self.assertEqual(new.copy_rows(199, 200), target[-1:])
+            new.copy_rows(199, 200)[0].clear()
+            self.assertEqual(receiver.accept(b"same", allow, True).copy_rows(), target)
+            self.assertEqual(receiver.accept(b"full", allow, True).copy_rows(), initial)
+            self.assertEqual(old.copy_rows(), initial)
+            self.assertEqual(new.copy_rows(), target)
+            for start, stop in ((0, 201), (-1, 1), (3, 2), (True, 3)):
+                with self.assertRaises(ValueError):
+                    new.copy_rows(start, stop)
+
+    @classmethod
+    def sparse_observations(cls):
+        records = cls.checked_observations()
+        for row in records:
+            # Distinguish real wire formats and streams in this synthetic
+            # archive. Compact and General share their application deltas.
+            name = row[3].split("-")[1].removesuffix(".checked")
+            fmt = {"compact": 1, "general": 2, "msgpack": 3, "v8": 4}.get(name, 5)
+            row[6] += (10 * row[1] + fmt) * 1_000_000_000
+            if fmt == 1 and row[2].split(".")[0] not in ("repeat", "replace"):
+                fmt = 2
+            row[8] += (10 * row[1] + fmt) * 1_000_000_000
+            row.append(row[0] * 71)
+        for row in records.copy():
+            route = row[3].removesuffix(".checked")
+            if row[1] < 128 or route.startswith("js-"):
+                continue
+            other = row.copy()
+            other[3] = row[3].replace(route, route + ".sparse")
+            if route == "py-msgspec":
+                other[11] //= 5
+            records.append(other)
+        return records
+
+    def test_sparse_and_flat_controls_compete_without_changing_the_wire(self):
+        from tools import refresh_results as study
+
+        data = self.sparse_observations()
+
+        def score():
+            return study.summarize_sparse(
+                data, runs=2, samples=3, native=True, fast=True
+            )
+
+        results = score()
+        table = {(r["rows"], r["task"], r["route"]): r for r in results}
+        self.assertNotIn((16, "one.adjust", "py-general.sparse"), table)
+        self.assertNotIn((500, "one.adjust", "js-json.sparse"), table)
+        self.assertEqual(float(table[16, "one.adjust", "py-general"]["vs_best"]), 10)
+        for name in ("native-general", "native-general.sparse", "py-compact.sparse"):
+            entry = table[500, "one.adjust", name]
+            self.assertEqual(float(entry["vs_best"]), 3)
+            self.assertEqual(float(entry["vs_checked"]), 3)
+            self.assertEqual(float(entry["vs_fastest"]), 3)
+            self.assertEqual(float(entry["p95_vs_fastest"]), 1.5)
+            self.assertEqual(entry["bytes"], 128)
+        self.assertEqual(
+            table[500, "one.adjust", "py-orjson.sparse"]["writer_input"], "trusted"
+        )
+        self.assertEqual(
+            table[500, "one.adjust", "py-msgpack.sparse.checked"]["writer_input"],
+            "checked",
+        )
+        self.assertEqual(float(entry["copy_us"]), 0.1065)
+        # Copying is separately timed and excluded from the delivery clock.
+        self.assertEqual(float(entry["with_setup_us"]), 0.453)
+        data[-1][-1] = 0
+        with self.assertRaisesRegex(ValueError, "sample"):
+            score()
+        data[-1][-1] = data[-1][0] * 71
+        # Even a consistent substitution is invalid if the payload belongs
+        # to another stream, wire format or event.
+        selected = [
+            r
+            for r in data
+            if r[1] == 500 and r[2].startswith("one.") and r[3].startswith("py-msgpack")
+        ]
+        original = selected[0][7:9]
+        for other in (
+            (500, "empty.scan", "py-msgpack"),
+            (200, "one.adjust", "py-msgpack"),
+            (500, "one.scan", "py-msgspec"),
+        ):
+            with self.subTest(substitution=other):
+                signature = next(r[7:9] for r in data if tuple(r[1:4]) == other)
+                for r in selected:
+                    r[7:9] = signature
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    score()
+            for r in selected:
+                r[7:9] = original
+        # A different seed or replacement is never a storage improvement.
+        for k in (6, 8):
+            data[-1][k] += 1
+            with self.assertRaisesRegex(ValueError, "payload"):
+                score()
+            data[-1][k] -= 1
+        data.pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            score()
+
+    def test_replayed_copy_clock_fails_even_if_all_other_clocks_change(self):
+        from tools import refresh_results as study
+
+        rows = self.sparse_observations()
+        seen = set()
+
+        def score():
+            study.summarize_sparse(
+                rows, runs=2, samples=3, native=True, fast=True, seen=seen
+            )
+
+        score()
+        for row in rows:
+            for i in (9, 10, 11):
+                row[i] *= 3
+        with self.assertRaisesRegex(ValueError, "same samples"):
+            score()
+
     def test_trusted_and_checked_writers_keep_the_same_wire_and_separate_scores(self):
         from tools import refresh_results as study
 
@@ -985,7 +1182,7 @@ class ClientReport(unittest.TestCase):
             info = dict(study=study, design=design)
         else:
             results, files, compute = pilot_results.ARCHIVES[study]
-            header = results.HEADER
+            header = pilot_results.writer_header(study)
             single = study == "columns-v3"
             design = dict(
                 native=True,
@@ -1180,6 +1377,40 @@ class ClientReport(unittest.TestCase):
             self.assertNotIn("Checked writers", panel["rows"][0]["controls"])
             if "First load" in panel["title"] or "Approval" in panel["title"]:
                 self.assertIn("exclude", panel["note"])
+
+    def test_sparse_refresh_preserves_older_pairs_and_shows_all_controls(self):
+        from tools import report
+
+        self.assertEqual(pilot_results.WRITERS["refresh"].version, "refresh-v3")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current = self.pair(
+                root, "refresh-v3", RefreshEvidence.sparse_observations()
+            )
+            prior = self.pair(
+                root, "refresh-v2", RefreshEvidence.checked_observations()
+            )
+            with self.assertRaises(ValueError):
+                report.pilot_pairs([(current[0], prior[1])])
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                panels = report.pilot_pairs([current])
+            self.assertIn("matched refresh-v3 cases", output.getvalue())
+        self.assertEqual(len(panels), 12)
+        copy = next(p for p in panels if p["title"] == "Refresh · Copy rows · Python")
+        self.assertEqual(copy["rows"][0]["values"][0], [106.5, 106.5, 0])
+        panel = next(p for p in panels if p["title"] == "Refresh · Approval · Python")
+        self.assertIn(".sparse", panel["note"])
+        matches = {
+            (r["n"], r["variant"]): r["controls"]
+            for r in panel["rows"]
+            if r["task"] == "one.adjust"
+        }
+        for mode in ("py-general", "py-general.sparse"):
+            controls = matches[500, mode]
+            self.assertIn("py-msgpack.sparse.checked", controls)
+            self.assertIn("py-msgpack.checked", controls)
+            self.assertEqual(controls["Fastest matched"][0]["gain"], [3, 1.5])
+        self.assertNotIn("py-msgpack.sparse.checked", matches[16, "py-general"])
 
     def test_refresh_stages_use_their_own_bytes_clocks_and_policy(self):
         from tools import report

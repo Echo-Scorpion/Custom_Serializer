@@ -667,6 +667,116 @@ class NamedClientTests(unittest.TestCase):
             reader.accept_checked(delta, verify)
         self.assertEqual(len(seen), 3)
 
+    def test_receiver_storage_is_an_explicit_choice(self):
+        codec = NamedCodec(TEMPLATE, NAMES)
+        initial = codec.snapshot(19, 1, ROWS)
+        for sparse in (False, True):
+            self.assertEqual(
+                codec.receiver(19, sparse=sparse).accept(initial).copy_rows(), ROWS
+            )
+        for invalid in (0, 1, None, "sparse"):
+            with self.assertRaises(ValueError):
+                codec.receiver(19, sparse=invalid)
+        with self.assertRaises(TypeError):
+            codec.receiver(19, True)
+
+    def test_retained_revisions_are_independent_across_slices_and_failed_updates(self):
+        for backend in ("portable", "auto"):
+            codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+            for sparse in (False, True):
+                for n in (127, 128, 129, 515):
+                    with self.subTest(backend=backend, count=n, sparse=sparse):
+                        self._keep_revisions(codec, n, sparse)
+
+    def _reject_and_retry(self, receiver, prior, changed, packet, candidate, repeat):
+        attempts = []
+
+        def reject(old, new, positions):
+            self.assertIs(old, prior)
+            self.assertEqual(positions, changed)
+            self.assertEqual(new.copy_rows(), candidate)
+            attempts.append(new)
+            new.copy_rows(62, 66)[0].clear()
+            return False
+
+        with self.assertRaises(ValueError):
+            receiver.accept_checked(packet, reject)
+        with self.assertRaises(ValueError):
+            receiver.accept_checked(packet[:-1], reject)
+        self.assertEqual(len(attempts), 1)
+        if repeat is not None:
+            self.assertIs(receiver.accept(repeat), prior)
+        current = receiver.accept_checked(
+            packet, lambda old, new, positions: old is prior and positions == changed
+        )
+        self.assertIsNot(current, attempts[0])
+        return current, attempts[0]
+
+    def _keep_revisions(self, codec, n, sparse):
+        stream = 2**60 + 99
+        initial = 2**53
+        receiver = codec.receiver(stream, sparse=sparse)
+        rows = [dict(sku=str(i), stock=i, ready=None) for i in range(n)]
+        full = codec.snapshot(stream, initial, rows, Layout.COMPACT)
+        prior = receiver.accept(full)
+        history = [(prior, rows)]
+        for step, changed in enumerate(
+            (
+                (0,),
+                (n - 1,),
+                (62, 63, 64, 65),
+                (),
+                (1, 63, n - 1),
+                tuple(range(0, n, 2)),
+                tuple(range(n)),
+                (n - 2,),
+                (63, 64),
+            ),
+            1,
+        ):
+            edits = [
+                (
+                    i,
+                    dict(
+                        rows[i],
+                        stock=2**53 + step,
+                        ready=bool(i % 2),
+                        raw=None if i % 3 else bytes([step]),
+                    ),
+                )
+                for i in changed
+            ]
+            candidate = rows.copy()
+            for i, row in edits:
+                candidate[i] = row
+            packet = codec.changes(prior.checkpoint, initial + step, edits)
+            current, rejected = self._reject_and_retry(
+                receiver, prior, changed, packet, candidate, full if step == 1 else None
+            )
+            self.assertEqual(prior.copy_rows(), rows)
+            for start, stop in (
+                (0, 0),
+                (0, 1),
+                (63, 64),
+                (63, 66),
+                (64, n),
+                (n - 1, n),
+                (n, n),
+            ):
+                self.assertEqual(current.copy_rows(start, stop), candidate[start:stop])
+            history.append((rejected, candidate))
+            history.append((current, candidate))
+            current.copy_rows(n - 1, n)[0].clear()
+            rows, prior = candidate, current
+
+        replacement = codec.snapshot(stream, initial + 100, history[0][1], Layout.FIXED)
+        recovered = receiver.accept(replacement)
+        self.assertEqual(recovered.copy_rows(), history[0][1])
+        self.assertIs(receiver.accept(replacement), recovered)
+        for result, expected in history:
+            self.assertEqual(result.copy_rows(), expected)
+            self.assertEqual(result.copy_rows(63, 66), expected[63:66])
+
     def test_receiver_rejects_reentry_and_can_retry_after_a_decode_error(self):
         class ReentrantCodec(NamedCodec):
             attempt = True
@@ -677,12 +787,13 @@ class NamedClientTests(unittest.TestCase):
                     reader.accept(data)
                 return super().open(stream, data)
 
-        codec = ReentrantCodec(TEMPLATE, NAMES)
-        wire = codec.snapshot(22, 9, ROWS)
-        reader = codec.receiver(22)
-        with self.assertRaisesRegex(ValueError, "receiver busy"):
-            reader.accept(wire)
-        self.assertEqual(reader.accept(wire).copy_rows(), ROWS)
+        for sparse in (False, True):
+            codec = ReentrantCodec(TEMPLATE, NAMES)
+            wire = codec.snapshot(22, 9, ROWS)
+            reader = codec.receiver(22, sparse=sparse)
+            with self.assertRaisesRegex(ValueError, "receiver busy"):
+                reader.accept(wire)
+            self.assertEqual(reader.accept(wire).copy_rows(), ROWS)
 
     def test_receiver_rejects_gaps_and_conflicts_without_losing_prior_snapshot(self):
         from custom_serializer import SnapshotMismatch

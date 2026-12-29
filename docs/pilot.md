@@ -132,7 +132,9 @@ Every receiver uses the same synchronous approval rule. `scan` revisits the enti
 
 The Python controls include the standard library plus orjson, typed msgspec JSON and typed MessagePack when `--fast-json` is enabled. Node uses JSON and trusted local V8 packets. The controls know whether to expect a complete page or a delta. They validate the same row fields and limits, keep the prior page private or frozen and recognize exact repeats. JSON uses revisions within the exact integer range of both runtimes. V8 is local to Node. General and Compact are the initial layouts. Both use General in a delta.
 
-For an empty delta, every receiver can retain the original row sequence. For an all-row delta, each can use a new sequence without copying the previous references. A partial change still copies references to the unchanged records. Python readers can copy one approved row directly. All routes still check every supplied replacement, including positions and payload lengths where present. The study charges these checks and the approval callback to the second delivery.
+For an empty delta, every receiver can retain the original row sequence. For an all-row delta, each can use a new sequence without copying the previous references. A partial change on a flat page copies references to unchanged records. Python readers can copy one approved row directly. All routes still check every supplied replacement, including positions and payload lengths where present. The study charges these checks and the approval callback to the second delivery.
+
+The `refresh-v3` study also measures Python receivers marked `.sparse` at 200, 500 and 2,048 rows. They share unchanged groups across revisions. Both the named client and the independent JSON and MessagePack receivers can do this. All original flat controls remain eligible. Compare the same task and layout with and without `.sparse`. Check first load, sparse approval and dense updates separately. The earlier `refresh` and `refresh-v2` archives still verify with their original designs.
 
 The original control writers trust the known synthetic source. The `.checked` writers also validate the fields and the supplied stream, revision and edit positions. They share the same wire form and receiver. The named binary writer always validates its input. These comparisons cover ordinary data objects on the shared numeric domain. They do not establish equivalent handling of arbitrary JavaScript accessors, nonstandard objects or large JSON integers.
 
@@ -141,14 +143,30 @@ The original control writers trust the known synthetic source. The `.checked` wr
 | `seed_bytes`, `prepare_us` | First packet size, receiver creation, full decoding and initial authorization. The first packet already exists |
 | `bytes`, `write_us` | Second packet size and encoding from the provided records or sorted changes |
 | `median_us`, `p95_us` | Checking the second packet, proposing the page, application approval and advancing the receiver |
+| `copy_us`, `copy_p95_us` | After approval, copy every row into a fresh mutable result. This local step has zero transfer bytes. The update and setup totals exclude it. |
 | `combined_us`, `with_setup_us` | Writing plus approval, then the same two stages including the first load. Each total uses the individual trial's times |
 | `vs_scan` | Approval speedup over scanning the same representation |
 | `vs_best`, `vs_checked`, `vs_fastest` | Approval vs controls with trusted source inputs, checked source inputs and the fastest of both. All receivers check their inputs. Ratios below 1 favor a control |
-| `write_`, `prepare_`, `combined_`, `with_setup_` | The same comparisons for each named stage. Each selects the fastest control for that entire stage |
+| `write_`, `prepare_`, `combined_`, `with_setup_`, `copy_` | The same comparisons for each named stage. Each selects the fastest control for that entire stage |
 
 The median and p95 comparisons choose their controls separately within each process. A 10× result needs both independent studies to meet the threshold. The raw samples also carry each packet's size and a 64-bit content fingerprint. The verifier checks agreement across policies, implementations and compatible wire layouts. Outside timing, both the original and the accepted page must match independent copies of the expected records and metadata. Python checks scalar types as well as equality. Preflight tests also block an oversized page before application approval. Preflight tests reject a wrong key with unchanged totals, incorrect values, revoked access and truncation, then retry from the previous revision.
 
 No network, database lookup, change discovery, external authorization call or display is timed here. A real integration must recheck live scope and freshness at publication and drop state on a scope change. Measure any copy the caller wants to keep. Use the [checked receiver example](../bindings/README.md#check-a-candidate-before-retaining-it) for the ownership contract.
+
+### Check retained memory
+
+Run each storage mode in a fresh Python process from the repository root.
+
+```console
+python tools/retained.py --rows 8192
+python tools/retained.py --rows 8192 --sparse
+```
+
+The optional storage path adds about 3.1 KB of Python source to the shared module on both backends, with no new dependency. This measures uncompressed source against `09357eb`. Wheel sizes also depend on the build and compression settings.
+
+The probe uses the checkout's Python source. Add `--native` with a matching installed native extension. Compare runs with identical packet hashes, row counts, backend and Python version. It keeps the initial page plus 64 approved single-row revisions, then verifies every saved page. Inputs and result slots already exist when tracing starts. `initial_bytes` is the live allocation after the first load. `history_bytes` is the additional live allocation after all updates. Both use Python's `tracemalloc` after collection. Measure total process memory separately if native allocations matter.
+
+In a local CPython 3.13 comparison, 8,192 rows took about 4.23 MB of extra traced allocations with flat storage and 0.135 MB with block sharing. The shared receiver needed roughly 6 KB more for the initial page. At 500 rows, extra history storage was 0.286 MB and 0.072 MB respectively. Both Python backends showed this pattern. A client keeping only the latest snapshot can release older revisions. Use the timed refresh report for latency.
 
 ## Isolate forwarding and reuse
 

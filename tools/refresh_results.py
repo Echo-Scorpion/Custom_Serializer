@@ -3,7 +3,8 @@
 from array import array
 from collections import defaultdict
 from fractions import Fraction
-from functools import partial
+from functools import lru_cache, partial
+from typing import NamedTuple
 
 if __package__:
     from .evidence import (
@@ -30,6 +31,7 @@ HEADER = (
     "run rows task route sample seed_bytes seed_fingerprint bytes fingerprint "
     "prepare_ns write_ns read_ns"
 ).split()
+SPARSE_HEADER = [*HEADER, "copy_ns"]
 JSON = ("json", "orjson", "msgspec")
 POLICIES = ("scan", "adjust")
 STAGES = ("prepare", "write", "read", "combined", "with_setup")
@@ -96,16 +98,57 @@ def checked_routes(native, fast):
     ]
 
 
-def cases(native, fast, *, checked=False):
-    names = (checked_routes if checked else routes)(native, fast)
+def sparse_routes(native, fast):
+    # Keep the original controls in the race. Do not infer an advantage from
+    # giving only the binary receivers a cheaper way to keep old revisions.
+    names = checked_routes(native, fast)
+    return [
+        *names,
+        *(
+            c.removesuffix(".checked")
+            + ".sparse"
+            + (".checked" if c.endswith(".checked") else "")
+            for c in names
+            if runtime(c) == "py"
+        ),
+    ]
+
+
+class Receiver(NamedTuple):
+    backend: str
+    format: str
+    checked: bool
+    sparse: bool
+    min_rows: int
+
+
+@lru_cache(maxsize=64)
+def receiver(name):
+    source = name.removesuffix(".checked")
+    backend, fmt = source.removesuffix(".sparse").split("-")
+    sparse = source.endswith(".sparse")
+    return Receiver(
+        backend, fmt, name.endswith(".checked"), sparse, 128 if sparse else 1
+    )
+
+
+def python_receivers(names):
+    return {name: receiver(name)._asdict() for name in names if runtime(name) == "py"}
+
+
+def cases(native, fast, *, checked=False, sparse=False):
+    select = sparse_routes if sparse else checked_routes if checked else routes
+    names = select(native, fast)
     for n, event, _ in scenarios():
         for route in names:
+            if n < receiver(route).min_rows:
+                continue
             for policy in POLICIES:
                 yield n, f"{event}.{policy}", route
 
 
 def encoding(route):
-    fmt = route.removesuffix(".checked").split("-")[1]
+    fmt = receiver(route).format
     return "json" if fmt in JSON else fmt
 
 
@@ -118,11 +161,23 @@ def packet(n, event, route):
 
 
 def summarize(
-    rows, *, runs, samples, native, fast, seen=None, checked=False, timings=None
+    rows,
+    *,
+    runs,
+    samples,
+    native,
+    fast,
+    seen=None,
+    checked=False,
+    sparse=False,
+    timings=None,
 ):
     check_design(runs, samples, native, fast)
-    expected = list(cases(native, fast, checked=checked))
+    expected = list(cases(native, fast, checked=checked, sparse=sparse))
     allowed, payloads = set(expected), {}
+    stamps = {}
+    stages = (*STAGES, "copy") if sparse else STAGES
+    width = 4 if sparse else 3
     series = {}
     for (
         run,
@@ -134,9 +189,7 @@ def summarize(
         stamp,
         amount,
         fingerprint,
-        prep,
-        write,
-        read,
+        *durations,
     ) in rows:
         case = n, task, route
         if (
@@ -147,7 +200,8 @@ def summarize(
             or not 0 < amount <= 64 << 20
             or not 0 <= stamp < 1 << 64
             or not 0 <= fingerprint < 1 << 64
-            or not all(0 < value < 1 << 63 for value in (prep, write, read))
+            or len(durations) != width
+            or not all(0 < value < 1 << 63 for value in durations)
         ):
             raise ValueError("invalid refresh sample")
         event = task.split(".")[0]
@@ -157,17 +211,21 @@ def summarize(
         ):
             if payloads.setdefault(key, value) != value:
                 raise ValueError("inconsistent refresh payload")
+            # Compatible routes share a packet key. Distinct streams,
+            # formats and events must not reuse the same wire observation.
+            if sparse and stamps.setdefault(value, key) != key:
+                raise ValueError("refresh payload reused across distinct packets")
         if event != "repeat" and (size, stamp) == (amount, fingerprint):
             raise ValueError("missing revision advance")
         key = run, case
         if key not in series:
-            series[key] = array("Q", [0]) * (3 * samples)
+            series[key] = array("Q", [0]) * (width * samples)
         values = series[key]
-        if values[3 * index]:
+        at = width * index
+        if values[at]:
             raise ValueError("duplicate sample")
-        values[3 * index] = prep
-        values[3 * index + 1] = write
-        values[3 * index + 2] = read
+        for offset, value in enumerate(durations):
+            values[at + offset] = value
 
     used = set() if seen is None else seen
     trials = range(1, runs + 1)
@@ -178,19 +236,18 @@ def summarize(
             values = series.pop((run, case), None)
             if values is None or 0 in values:
                 raise ValueError("incomplete refresh study")
-            prep, write, read = (values[i::3] for i in range(3))
+            prep, write, read = (values[i::width] for i in range(3))
             columns = list(zip(prep, write, read, strict=True))
-            for stage, durations in zip(
-                STAGES,
-                (
-                    prep,
-                    write,
-                    read,
-                    [b + c for _, b, c in columns],
-                    [sum(row) for row in columns],
-                ),
-                strict=True,
-            ):
+            clocks = (
+                prep,
+                write,
+                read,
+                [b + c for _, b, c in columns],
+                [sum(row) for row in columns],
+            )
+            if sparse:
+                clocks += (values[3::width],)
+            for stage, durations in zip(stages, clocks, strict=True):
                 ordered = sorted(durations)
                 stats[run, *case, stage] = (
                     typical(ordered),
@@ -200,19 +257,22 @@ def summarize(
         for process in processes.values():
             record_run(used, process)
 
+    eligible = defaultdict(list)
+    for n, task, route in expected:
+        if encoding(route) in ("json", "msgpack", "v8") and not route.endswith(
+            ".checked"
+        ):
+            eligible[n, task, runtime(route)].append(route)
+
     def describe(n, task, route):
         event = task.split(".")[0]
         scan = event + ".scan"
         if timings is not None:
             timings[n, task, route] = {
                 stage: [stats[r, n, task, route, stage] for r in trials]
-                for stage in STAGES
+                for stage in stages
             }
-        controls = [
-            c
-            for c in routes(native, fast)
-            if runtime(c) == runtime(route) and encoding(c) in ("json", "msgpack", "v8")
-        ]
+        controls = eligible[n, task, runtime(route)]
         json_only = [c for c in controls if encoding(c) == "json"]
 
         def ratio(stage, column, choices=controls, control_task=task):
@@ -251,7 +311,7 @@ def summarize(
         )
         if checked:
             result["writer_input"] = "trusted" if route in controls else "checked"
-        for stage in STAGES:
+        for stage in stages:
             prefix = "" if stage == "read" else stage + "_"
             best, tail = ratio(stage, 0), ratio(stage, 1)
             result[prefix + ("median_us" if not prefix else "us")] = time(stage, 0)
@@ -279,6 +339,7 @@ def summarize(
 
 
 summarize_checked = partial(summarize, checked=True)
+summarize_sparse = partial(summarize, checked=True, sparse=True)
 
 
 def compare(left, right):
@@ -313,3 +374,5 @@ def compare(left, right):
                 ("with_setup_", "including first page"),
             ):
                 compare_writers(f"{name} {policy} {phase}", group, prefix)
+            if "copy_us" in group[0][0]:
+                compare_writers(f"{name} {policy} copy rows", group, "copy_")

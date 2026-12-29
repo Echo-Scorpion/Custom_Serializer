@@ -385,6 +385,9 @@ for (let sample = -warmups; sample < samples; sample++) {
     const sent = now();
     const result = accept(message, verify, changes !== null);
     const done = now();
+    // The stock fixture has only scalar cells. Copy after publication.
+    const copied = result.rows.map((row) => ({ ...row }));
+    const copiedAt = now();
     assert.notEqual(seed, message);
     assert.equal(Buffer.compare(message, expected), 0);
     assert.equal(old.stream, stream);
@@ -393,6 +396,9 @@ for (let sample = -warmups; sample < samples; sample++) {
     assert.equal(result.stream, stream);
     assert.equal(result.revision, version);
     assert.deepEqual(result.rows, updated);
+    assert.deepEqual(copied, updated);
+    copied.at(-1).sku = "detached";
+    assert.equal(result.rows.at(-1).sku, updated.at(-1).sku);
     assert.equal(result === old, version === base);
     if (sample >= 0)
       output.push(
@@ -404,6 +410,7 @@ for (let sample = -warmups; sample < samples; sample++) {
           ready - begin,
           sent - ready,
           done - sent,
+          copiedAt - done,
         ].join(","),
       );
   }

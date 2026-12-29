@@ -6,7 +6,7 @@ from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from itertools import pairwise
+from itertools import chain, pairwise
 from math import isfinite
 from threading import Lock
 from typing import Generic, NamedTuple, TypeVar, cast
@@ -664,6 +664,10 @@ def _apply_delta(schema, stream, revision, rows, delta, keys, codec=None):
     if codec is not None and (changes == n or changes == 0):
         _require(len(replacements) == changes, "delta count")
         return new, rows if not changes else replacements, indices
+    if codec is not None and type(rows) is _RowBlocks and 0 < changes * 8 < n:
+        # Dense replacements are cheaper to fold into a flat list in one pass.
+        _require(len(replacements) == changes, "delta count")
+        return new, rows.replace(indices, replacements), indices
     result = list(rows)
     for i, row in zip(indices, replacements, strict=True):
         result[i] = row
@@ -721,7 +725,8 @@ class Snapshot(Generic[_Row]):
 
     def refresh(self, data: bytes) -> "Snapshot[_Row]":
         """Return a new snapshot only after validating the entire update."""
-        return self._codec._refresh(self, data)[0]
+        revision, rows, _ = self._codec._replacement_rows(self, self.rows, data)
+        return Snapshot(self.stream, revision, tuple(rows), self._codec)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1002,12 +1007,70 @@ class PreparedBatch:
             raise ValueError("invalid snapshot type or range") from exc
 
 
+# Retained pages use a two-level directory. A sparse revision owns its changed
+# blocks without keeping the old page or superseded row dictionaries alive.
+_BLOCK_ROWS = 64
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _RowBlocks:
+    count: int
+    blocks: tuple[tuple[dict, ...], ...]
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        return chain.from_iterable(self.blocks)
+
+    def replace(self, indices, replacements):
+        # The decoder has checked that indices are increasing and in bounds.
+        # Copy each touched block once, including the short last block.
+        blocks = list(self.blocks)
+        active = indices[0] // _BLOCK_ROWS
+        part = list(blocks[active])
+        for index, row in zip(indices, replacements, strict=True):
+            block, offset = divmod(index, _BLOCK_ROWS)
+            if block != active:
+                blocks[active] = tuple(part)
+                active = block
+                part = list(blocks[active])
+            part[offset] = row
+        blocks[active] = tuple(part)
+        return _RowBlocks(self.count, tuple(blocks))
+
+    def copy_rows(self, start, stop):
+        if stop == start + 1:
+            block, offset = divmod(start, _BLOCK_ROWS)
+            return [dict.copy(self.blocks[block][offset])]
+        if start == 0 and stop == self.count:
+            return list(map(dict.copy, self))
+        rows = []
+        while start < stop:
+            block, offset = divmod(start, _BLOCK_ROWS)
+            take = min(stop - start, _BLOCK_ROWS - offset)
+            rows.extend(map(dict.copy, self.blocks[block][offset : offset + take]))
+            start += take
+        return rows
+
+
+def _retain_rows(rows):
+    if type(rows) is _RowBlocks:
+        return rows
+    n = len(rows)
+    if n < 2 * _BLOCK_ROWS:
+        return tuple(rows)
+    return _RowBlocks(
+        n, tuple(tuple(rows[i : i + _BLOCK_ROWS]) for i in range(0, n, _BLOCK_ROWS))
+    )
+
+
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class ReceivedSnapshot(Generic[_Row]):
     """One verified revision. Each copy gives the caller independent dictionaries."""
 
     checkpoint: Checkpoint
-    __rows: tuple[dict, ...]
+    __rows: tuple[dict, ...] | _RowBlocks
 
     @property
     def stream(self) -> int:
@@ -1031,6 +1094,8 @@ class ReceivedSnapshot(Generic[_Row]):
             "page bounds",
         )
         # All decoded cells are immutable, including bytes.
+        if isinstance(self.__rows, _RowBlocks):
+            return cast(list[_Row], self.__rows.copy_rows(start, stop))
         if stop == start + 1:
             return cast(list[_Row], [dict.copy(self.__rows[start])])
         return cast(list[_Row], list(map(dict.copy, self.__rows[start:stop])))
@@ -1039,8 +1104,10 @@ class ReceivedSnapshot(Generic[_Row]):
 class SnapshotReceiver(Generic[_Row]):
     """Retain one decoded snapshot for a single authorized stream."""
 
-    def __init__(self, codec: "NamedCodec[_Row]", stream: int):
+    def __init__(self, codec: "NamedCodec[_Row]", stream: int, *, sparse: bool = False):
         _require(type(stream) is int and 0 <= stream <= _U64, "stream")
+        _require(type(sparse) is bool, "sparse must be a bool")
+        self.__sparse = sparse
         self.__codec = codec
         self.__stream = stream
         self.__lock = Lock()
@@ -1079,22 +1146,29 @@ class SnapshotReceiver(Generic[_Row]):
             prior = None
             positions = None
             if self.__state is None:
-                page = self.__codec.open(self.__stream, data)
+                first = self.__codec.open(self.__stream, data)
+                rows, checkpoint = first.rows, first.checkpoint
             else:
-                current, complete, prior = self.__state
-                if data == complete:
+                retained_rows, repeat_packet, prior = self.__state
+                if data == repeat_packet:
                     if verify is not None:
                         _require(verify(prior, prior, ()) is True, "snapshot rejected")
                     return prior
-                page, changed = self.__codec._refresh(current, data)
+                revision, rows, changed = self.__codec._replacement_rows(
+                    prior, retained_rows, data
+                )
                 if verify is not None and changed is not None:
                     positions = tuple(changed)
-            result: ReceivedSnapshot[_Row] = ReceivedSnapshot(
-                page.checkpoint, cast(tuple[dict, ...], page.rows)
-            )
+                checkpoint = Checkpoint(self.__stream, revision, len(rows))
+            retained = _retain_rows(rows) if self.__sparse else tuple(rows)
+            result: ReceivedSnapshot[_Row] = ReceivedSnapshot(checkpoint, retained)
             if verify is not None:
                 _require(verify(prior, result, positions) is True, "snapshot rejected")
-            self.__state = (page, data if data.startswith(b"CSS1") else None, result)
+            self.__state = (
+                retained,
+                data if data.startswith(b"CSS1") else None,
+                result,
+            )
             return result
         finally:
             self.__lock.release()
@@ -1353,13 +1427,19 @@ class NamedCodec(Generic[_Row]):
 
     def open(self, stream: int, data: bytes) -> Snapshot[_Row]:
         """Open a full snapshot for an independently authorized stream."""
-        return self._open(stream, data, None)
+        revision, rows = self._open_rows(stream, data, None)
+        return Snapshot(stream, revision, tuple(rows), self)
 
-    def receiver(self, stream: int) -> SnapshotReceiver[_Row]:
-        """Create an independent receiver. Discard it if the authorization scope changes."""
-        return SnapshotReceiver(self, stream)
+    def receiver(self, stream: int, *, sparse: bool = False) -> SnapshotReceiver[_Row]:
+        """Create a receiver for one stream. Discard it on any scope change.
 
-    def _open(self, stream, data, previous):
+        Set sparse=True for frequent small changes to large pages. Sharing
+        groups of unchanged rows can cost extra on initial or dense updates.
+        Both modes keep old revisions readable and validate the same bytes.
+        """
+        return SnapshotReceiver(self, stream, sparse=sparse)
+
+    def _open_rows(self, stream, data, previous):
         _integer(stream, 0, _U64)
         _require(len(data) <= _LIMIT, "byte limit")
         src = _Reader(data)
@@ -1375,24 +1455,23 @@ class NamedCodec(Generic[_Row]):
             )
         ):
             raise SnapshotMismatch("incompatible snapshot")
-        rows = self._read(data, src.pos)
-        return Snapshot(stream, revision, tuple(rows), self)
+        return revision, self._read(data, src.pos)
 
-    def _refresh(
-        self, current: Snapshot[_Row], data: bytes
-    ) -> tuple[Snapshot[_Row], list[int] | None]:
+    def _replacement_rows(self, current, rows, data):
         if data[:4] != b"CSD1":
-            return self._open(current.stream, data, current.checkpoint), None
-        revision, rows, indices = _apply_delta(
+            revision, replacement = self._open_rows(
+                current.stream, data, current.checkpoint
+            )
+            return revision, replacement, None
+        return _apply_delta(
             self._schema,
             current.stream,
             current.revision,
-            current.rows,
+            rows,
             data,
             self._names,
             self,
         )
-        return Snapshot(current.stream, revision, tuple(rows), self), indices
 
     def changes(
         self, base: Checkpoint, revision: int, replacements: Sequence[tuple[int, _Row]]

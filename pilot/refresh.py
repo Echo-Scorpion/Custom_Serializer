@@ -94,15 +94,16 @@ class Approval:
         return verify
 
 
-def refresh_adapter(route, stream, n):
-    checked = route.endswith(".checked")
-    backend, fmt = route.removesuffix(".checked").split("-")
+def refresh_adapter(receiver, stream, n):
+    checked = receiver["checked"]
+    sparse = receiver["sparse"]
+    backend, fmt = receiver["backend"], receiver["format"]
     if fmt in ("general", "compact"):
         codec = generated.with_backend("native" if backend == "native" else "portable")
         layout = Layout.GENERAL if fmt == "general" else Layout.COMPACT
 
         def new():
-            approve = codec.receiver(stream).accept_checked
+            approve = codec.receiver(stream, sparse=sparse).accept_checked
             return lambda message, verify, delta: approve(message, verify)
 
         def encode(revision, rows, edits):
@@ -123,7 +124,7 @@ def refresh_adapter(route, stream, n):
             dict(stream=stream, base=BASE, revision=revision, count=n, changes=edits)
         )
 
-    return lambda: Reference(stream, decode).accept, encode
+    return lambda: Reference(stream, decode, sparse=sparse).accept, encode
 
 
 def identify(data):
@@ -199,11 +200,11 @@ def check_writer(encode, rows):
         raise AssertionError("accepted malformed edits")
 
 
-def verify_page(page, stream, revision, expected):
+def verify_page(page, stream, revision, copied, expected):
     assert type(page.stream) is int and page.stream == stream
     assert type(page.revision) is int and page.revision == revision
     # Equality alone accepts a float or bool where an int was expected.
-    assert validate_rows("stock", page.copy_rows()) == expected
+    assert validate_rows("stock", copied) == expected
 
 
 @dataclass(slots=True, kw_only=True)
@@ -233,11 +234,16 @@ class Trial:
         sent = perf_counter_ns()
         result = accept(message, self.verify, self.edits is not None)
         done = perf_counter_ns()
+        copied = result.copy_rows()
+        copied_at = perf_counter_ns()
         assert message == self.expected and message is not self.seed
-        verify_page(old, self.stream, BASE, self.original)
-        verify_page(result, self.stream, self.revision, self.updated)
+        verify_page(old, self.stream, BASE, old.copy_rows(), self.original)
+        verify_page(result, self.stream, self.revision, copied, self.updated)
+        copied[-1].clear()
+        i = len(self.updated) - 1
+        assert result.copy_rows(i, i + 1) == self.updated[i:]
         assert (result is old) == (self.revision == BASE)
-        return ready - begin, sent - ready, done - sent
+        return ready - begin, sent - ready, done - sent, copied_at - done
 
 
 def jobs(plan):
@@ -259,13 +265,13 @@ def jobs(plan):
         updated = list(map(dict.copy, target))
         goal = totals(updated)
         initial = approval.initial()
-        for route in plan["routes"]:
-            if route.startswith("js-"):
+        for route, receiver in plan["python_receivers"].items():
+            if n < receiver["min_rows"]:
                 continue
-            new, encode = refresh_adapter(route, stream, n)
-            if n == 16 and event == "one":
+            new, encode = refresh_adapter(receiver, stream, n)
+            if n == (200 if receiver["sparse"] else 16) and event == "one":
                 preflight(new, encode, stream, rows)
-                if route.endswith(".checked"):
+                if receiver["checked"]:
                     check_writer(encode, rows)
             seed = encode(BASE, rows, None)
             changes = edits if delta else None

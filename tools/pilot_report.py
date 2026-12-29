@@ -39,6 +39,10 @@ NOTES = {
     ),
 }
 REFRESH = {
+    "copy": (
+        "Copy rows",
+        "Copy the entire approved page into independent mutable rows. No transfer or writer work. This clock is separate from both delivery totals.",
+    ),
     "prepare": (
         "First load",
         "Create the receiver, check the seed and authorize it. Bytes count the seed.",
@@ -143,6 +147,8 @@ def role(family, route):
 
 
 def size(row, stage):
+    if stage == "copy":
+        return 0
     if stage == "prepare":
         return row["seed_bytes"]
     if stage == "with_setup":
@@ -189,6 +195,8 @@ def panel(family, runtime, stage, info, routes):
     name, note = REFRESH[stage] if family == "refresh" else NOTES[family]
     if family == "refresh":
         name = "Refresh · " + name
+        if runtime == "py" and any(".sparse" in route for route in routes):
+            note += " Routes marked .sparse share blocks of rows on larger pages. Other Python routes use flat pages."
     if runtime:
         name += " · " + ("TypeScript" if runtime == "js" else "Python")
     if family in ("columns", "refresh"):
@@ -196,7 +204,7 @@ def panel(family, runtime, stage, info, routes):
             note += " Controls with .checked validate the writer input. Other controls trust it."
         else:
             note += " All control writers trust their input."
-        if stage in ("prepare", "read"):
+        if stage in ("prepare", "read", "copy"):
             note += " These times exclude writing. All receivers check their input."
     note += (
         " Fastest chooses the lowest time per process and percentile. "
@@ -266,12 +274,17 @@ def pilot_pairs(inputs):
         second, right, second_pipe = groups(b, family, seen, repeat)
         if first != second or left.keys() != right.keys():
             raise ValueError("different pilot workloads or payloads")
+        # The smallest pages can omit a storage variant present in the
+        # rest of the same panel.
+        routes = defaultdict(set)
+        for (runtime, stage, _, _), paths in left.items():
+            routes[runtime, stage].update(paths)
         built = {}
         for work, paths in left.items():
             runtime, stage, _, _ = work
             name = runtime, stage
             if name not in built:
-                built[name] = panel(family, runtime, stage, info, paths)
+                built[name] = panel(family, runtime, stage, info, routes[name])
                 if family == "inventory":
                     built[name]["pipe_ns"] = [first_pipe, second_pipe]
             built[name]["rows"].extend(rows(family, work, paths, right[work]))

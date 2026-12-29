@@ -160,6 +160,8 @@ newer = reader.accept(update)
 assert newer.revision == 8
 ```
 
+For a large page with frequent small changes, try `codec.receiver(884, sparse=True)` in Python. An update can share entire groups of unchanged rows. This is useful when the caller keeps several approved revisions or checks just the changed rows. Use the default when the first load or replacing most records dominates. The flag only changes private storage. It never requests a smaller response, relaxes validation or changes the packet. Both modes return fresh dictionaries from `copy_rows`.
+
 Use one receiver per authorized stream and serialize calls to `accept`. Overlapping calls fail. A receiver retains at most one full packet for comparison and one current decoded snapshot. Keeping earlier returned pages alive also keeps their rows alive. Discard the receiver and any retained pages on a change of scope. Freshness and authorization checks belong to the caller on every read.
 
 For a single frame, use `codec.encode(rows, layout)` and `codec.decode(frame)`. The default layout is General. Python takes a list or tuple of plain dictionaries. TypeScript takes an array of objects. Enable `exactOptionalPropertyTypes` when type-checking. Omit optional keys instead of supplying `undefined`. Both clients reject extra keys. Pass replacements as a list or tuple in Python and an array in TypeScript. Each entry is exactly one pair of an integer position and a complete row, in strictly increasing position order.
@@ -218,7 +220,7 @@ For larger pages check every key and recompute totals on a complete page. For a 
 
 Only a literal boolean true approves the proposal. A rejection, exception or nested call that fails leaves the prior page and repeat packet available. A malformed or incompatible message never invokes the callback. Do not publish a proposal or mutate application state inside the callback. Commit application changes only after the method returns successfully. The receiver cannot undo external side effects.
 
-A sparse delta still copies the row references. An empty delta can reuse the receiver's immutable row sequence and advance the revision. When every position changes, the checked replacements already form a complete page. Both cases still require approval. TypeScript freezes the replacement rows and shares the other frozen rows with the previous page. Python keeps the dictionaries private. A single-row `copy_rows` call still returns a fresh list and dictionary. Charge the full first page, repeat comparison, application checks, retained pages and any requested copies when comparing performance.
+A flat page copies references to unchanged records on a partial update. With `sparse=True`, Python divides pages of 128 rows or more into groups of 64. A small change copies the directory and affected groups. Smaller pages stay flat. At one eighth of the rows changed or more, the receiver rebuilds the groups. These thresholds are internal choices. An empty delta can reuse the receiver's immutable row sequence and advance the revision. When every position changes, the checked replacements already form a complete page. Both cases still require approval. TypeScript freezes the replacement rows and shares the other frozen rows with the previous page. Python keeps the dictionaries private. A single-row `copy_rows` call still returns a fresh list and dictionary. Charge the full first page, repeat comparison, application checks, retained pages and any requested copies when comparing performance.
 
 ## Export the schema once
 

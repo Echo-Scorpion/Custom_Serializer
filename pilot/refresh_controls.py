@@ -1,6 +1,8 @@
 """Independent JSON and MessagePack receivers for the fixed synthetic pilot only."""
 
 import json
+from dataclasses import dataclass
+from itertools import chain
 from threading import Lock
 
 from json_rows import typed_converters, typed_row, validate_rows
@@ -79,11 +81,15 @@ def codecs(fmt):
     return dumps, decode
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class Page:
-    __slots__ = ("stream", "revision", "_rows")
+    stream: int
+    revision: int
+    _rows: tuple[dict, ...]
 
-    def __init__(self, stream, revision, rows):
-        self.stream, self.revision, self._rows = stream, revision, tuple(rows)
+    @classmethod
+    def capture(cls, stream, revision, rows):
+        return cls(stream, revision, tuple(rows))
 
     def __len__(self):
         return len(self._rows)
@@ -95,11 +101,93 @@ class Page:
             return [dict.copy(self._rows[start])]
         return list(map(dict.copy, self._rows[start:stop]))
 
+    def replaced(self, version, changes):
+        rows, indices = patched(self._rows, changes, len(self._rows))
+        return Page(self.stream, version, tuple(rows)), indices
+
+
+def patched(previous, changes, n):
+    if not changes:
+        return previous, ()
+    rows = [None] * n if len(changes) == n else list(previous)
+    indices = []
+    last = -1
+    for i, value in changes:
+        require(type(i) is int and last < i < n)
+        rows[i] = value
+        indices.append(i)
+        last = i
+    return rows, tuple(indices)
+
+
+_GROUP_ROWS = 64
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class SharedPage:
+    """Independent control with the same opportunity to reuse untouched rows."""
+
+    stream: int
+    revision: int
+    _blocks: tuple[tuple[dict, ...], ...]
+    _count: int
+
+    @classmethod
+    def capture(cls, stream, revision, rows):
+        blocks = tuple(
+            tuple(rows[i : i + _GROUP_ROWS]) for i in range(0, len(rows), _GROUP_ROWS)
+        )
+        return cls(stream, revision, blocks, len(rows))
+
+    def __len__(self):
+        return self._count
+
+    def copy_rows(self, start=0, stop=None):
+        stop = self._count if stop is None else stop
+        require(type(start) is type(stop) is int and 0 <= start <= stop <= self._count)
+        if stop == start + 1:
+            return [dict.copy(self._blocks[start // _GROUP_ROWS][start % _GROUP_ROWS])]
+        if start == 0 and stop == self._count:
+            return list(map(dict.copy, chain.from_iterable(self._blocks)))
+        return [
+            dict.copy(self._blocks[i // _GROUP_ROWS][i % _GROUP_ROWS])
+            for i in range(start, stop)
+        ]
+
+    def replaced(self, version, changes):
+        if not changes:
+            return SharedPage(self.stream, version, self._blocks, self._count), ()
+        if len(changes) * 8 >= self._count:
+            rows, indices = patched(
+                chain.from_iterable(self._blocks), changes, self._count
+            )
+            return self.capture(self.stream, version, rows), indices
+        # Change each touched block only once. Mutations are private until
+        # approval, even if validation fails partway through the list.
+        blocks = list(self._blocks)
+        indices = []
+        last = -1
+        for i, value in changes:
+            require(type(i) is int and last < i < self._count)
+            group, offset = divmod(i, _GROUP_ROWS)
+            if group != last // _GROUP_ROWS:
+                if last != -1:
+                    blocks[last // _GROUP_ROWS] = tuple(blocks[last // _GROUP_ROWS])
+                blocks[group] = list(blocks[group])
+            blocks[group][offset] = value
+            last = i
+            indices.append(i)
+        blocks[last // _GROUP_ROWS] = tuple(blocks[last // _GROUP_ROWS])
+        return SharedPage(self.stream, version, tuple(blocks), self._count), tuple(
+            indices
+        )
+
 
 class Reference:
     """The trusted operation indicates whether to expect changes or a full page."""
 
-    def __init__(self, stream, decode):
+    def __init__(self, stream, decode, *, sparse=False):
+        self.page = SharedPage.capture if sparse else Page.capture
         self.stream = stream
         self.decode = decode
         self.lock = Lock()
@@ -133,22 +221,7 @@ class Reference:
                     and message["count"] == len(prior)
                     and len(message["changes"]) <= len(prior)
                 )
-                indices = []
-                # Give every reader the same private tuple reuse opportunities.
-                n = len(message["changes"])
-                if n == 0:
-                    rows = prior._rows
-                elif n == len(prior):
-                    rows = [None] * n
-                else:
-                    rows = list(prior._rows)
-                prev = -1
-                for i, value in message["changes"]:
-                    require(type(i) is int and prev < i < len(rows))
-                    rows[i] = value
-                    indices.append(i)
-                    prev = i
-                indices = tuple(indices)
+                page, indices = prior.replaced(version, message["changes"])
             else:
                 rows = message["rows"]
                 require(
@@ -158,7 +231,7 @@ class Reference:
                     and len(rows) * 13 <= 1000000
                     and (prior is None or len(rows) == len(prior))
                 )
-            page = Page(self.stream, version, rows)
+                page = self.page(self.stream, version, rows)
             require(verify(prior, page, indices) is True)
             self.current = page
             self.packet = None if delta else data
