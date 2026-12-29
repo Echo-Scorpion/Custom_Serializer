@@ -10,6 +10,7 @@ import { validateRefresh } from "./writer_checks.mjs";
 import { shuffler } from "./sampling.mjs";
 
 const BASE = 7;
+const noChanges = Object.freeze([]);
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const loadJson = (data) => JSON.parse(decoder.decode(data));
 const saveJson = (data) => Buffer.from(JSON.stringify(data));
@@ -28,7 +29,7 @@ function reference(stream, decode) {
     busy = true;
     try {
       if (!delta && packet && packet.equals(bytes)) {
-        requireValid(verify(prior, prior, Object.freeze([])) === true);
+        requireValid(verify(prior, prior, noChanges) === true);
         return prior;
       }
       const msg = decode(bytes);
@@ -50,19 +51,27 @@ function reference(stream, decode) {
             Array.isArray(msg.changes) &&
             msg.changes.length <= msg.count,
         );
-        rows = prior.rows.slice();
-        indices = [];
+        // Give every reader the same frozen-row reuse opportunities.
+        const n = msg.changes.length;
+        rows =
+          n === 0
+            ? prior.rows
+            : n === msg.count
+              ? new Array(n)
+              : [...prior.rows];
+        indices = n ? new Array(n) : noChanges;
         let prev = -1;
-        for (const pair of msg.changes) {
+        for (let j = 0; j < n; j++) {
+          const pair = msg.changes[j];
           requireValid(Array.isArray(pair) && pair.length === 2);
           const [i, row] = pair;
           requireValid(Number.isInteger(i) && i > prev && i < msg.count);
           validateRow(row);
           rows[i] = Object.freeze(row);
           prev = i;
-          indices.push(i);
+          indices[j] = i;
         }
-        Object.freeze(indices);
+        if (n) Object.freeze(indices);
       } else {
         rows = msg.rows;
         requireValid(

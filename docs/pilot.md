@@ -132,6 +132,8 @@ Every receiver uses the same synchronous approval rule. `scan` revisits the enti
 
 The Python controls include the standard library plus orjson, typed msgspec JSON and typed MessagePack when `--fast-json` is enabled. Node uses JSON and trusted local V8 packets. The controls know whether to expect a complete page or a delta. They validate the same row fields and limits, keep the prior page private or frozen and recognize exact repeats. JSON uses revisions within the exact integer range of both runtimes. V8 is local to Node. General and Compact are the initial layouts. Both use General in a delta.
 
+For an empty delta, every receiver can retain the original row sequence. For an all-row delta, each can use a new sequence without copying the previous references. A partial change still copies references to the unchanged records. Python readers can copy one approved row directly. All routes still check every supplied replacement, including positions and payload lengths where present. The study charges these checks and the approval callback to the second delivery.
+
 The original control writers trust the known synthetic source. The `.checked` writers also validate the fields and the supplied stream, revision and edit positions. They share the same wire form and receiver. The named binary writer always validates its input. These comparisons cover ordinary data objects on the shared numeric domain. They do not establish equivalent handling of arbitrary JavaScript accessors, nonstandard objects or large JSON integers.
 
 | Report field | What it charges |

@@ -645,7 +645,7 @@ export function schemaFromTemplate(template: Uint8Array): Schema {
 
 /** Read a complete frame. 64-bit integers use bigint. */
 export function decode(s: Schema, input: Uint8Array): Row[] {
-  return decodeRows(s, frameInput(input, false));
+  return decodeRows(s, new Reader(frameInput(input, false)));
 }
 
 interface NextCell {
@@ -817,9 +817,11 @@ function plannedRows(
   return rows;
 }
 
-function frameBody(s: Schema, input: Uint8Array, plan?: NamedPlan) {
-  check(input.length <= maxBytes, "byte limit");
-  const r = new Reader(input);
+function frameBody(s: Schema, r: Reader, plan?: NamedPlan) {
+  // Nested frames share the envelope's bounded view. Descriptor offsets
+  // are relative to this frame, even for an unaligned input.
+  const start = r.at;
+  check(r.limit <= maxBytes, "byte limit");
   check(r.word() === 0x31465343, "magic");
   const layout = r.byte();
   check(
@@ -835,16 +837,17 @@ function frameBody(s: Schema, input: Uint8Array, plan?: NamedPlan) {
     counts(s, n);
     const end = plan.template.byteLength;
     check(
-      end + len === input.length && len >= n * plan.minimum,
+      start + end + len === r.limit && len >= n * plan.minimum,
       "frame length",
     );
     for (let offset = 24; offset < end; offset += 4) {
       check(
-        r.dv.getUint32(offset, true) === plan.template.getUint32(offset, true),
+        r.dv.getUint32(start + offset, true) ===
+          plan.template.getUint32(offset, true),
         "descriptor",
       );
     }
-    r.at = end;
+    r.at = start + end;
   } else {
     const fixedSize = limits(s, n, layout);
     if (layout === Layout.Fixed)
@@ -864,17 +867,21 @@ function frameBody(s: Schema, input: Uint8Array, plan?: NamedPlan) {
       "cell count",
     );
   }
-  check(r.at + len === input.length, "frame length");
+  check(r.at + len === r.limit, "frame length");
   return { body: r, layout, n };
 }
 
 function decodeRows(
   s: Schema,
-  input: Uint8Array,
+  reader: Reader,
   names?: readonly string[],
   plan?: NamedPlan,
 ): Record<string, Cell>[] {
-  const { body, layout, n } = frameBody(s, input, plan);
+  const { body, layout, n } = frameBody(s, reader, plan);
+  if (n === 0 && layout === Layout.General) {
+    body.end();
+    return [];
+  }
   if (plan?.build && layout === Layout.General)
     return plannedGeneral(s, body, n, plan.build);
   const cols: Reader[] = [];
@@ -893,7 +900,7 @@ function decodeRows(
       if (!f.mode && f.kind <= Kind.Bool)
         check(span === required, "column length");
       const start = body.skip(span);
-      cols.push(new Reader(input, start, start + span, body.dv));
+      cols.push(new Reader(body.b, start, start + span, body.dv));
     });
     body.end();
   }
@@ -1253,13 +1260,26 @@ export function applyDelta(
   return readDelta(schema, snapshot, frameInput(bytes, false)).snapshot;
 }
 
+// Peek at CSD1 without allocating a second DataView. The reader
+// still checks the complete envelope and embedded frame.
+function isDelta(input: Uint8Array) {
+  return (
+    input.length >= 4 &&
+    input[0] === 0x43 &&
+    input[1] === 0x53 &&
+    input[2] === 0x44 &&
+    input[3] === 0x31
+  );
+}
+
 function readDelta<T extends object>(
   schema: Schema,
   snapshot: Snapshot<T>,
   bytes: Uint8Array,
   names?: readonly string[],
   plan?: NamedPlan,
-): { snapshot: Snapshot<T>; indices: number[] } {
+  retained = false,
+): { snapshot: Snapshot<T>; indices: number[]; changes: T[] } {
   check(bytes.length <= maxBytes, "byte limit");
   const r = new Reader(bytes);
   check(r.word() === 0x31445343, "delta magic");
@@ -1279,23 +1299,31 @@ function readDelta<T extends object>(
   check(n <= count, "delta count");
   if (plan) counts(schema, count);
   else limits(schema, count, 1);
-  const indices: number[] = [];
+  check(n * 4 + 24 <= r.limit - r.at, "delta length");
+  const indices: number[] = new Array(n);
   for (let i = 0; i < n; i++) {
-    const index = r.word();
+    const index = r.dv.getUint32(r.at, true);
+    r.at += 4;
     check(index < count && (i === 0 || index > indices[i - 1]), "delta index");
-    indices.push(index);
+    indices[i] = index;
   }
-  const frame = bytes.subarray(r.at);
   check(
-    frame.length >= 24 &&
-      frame[4] === 1 &&
-      view(frame).getUint32(16, true) === n,
+    r.limit - r.at >= 24 &&
+      bytes[r.at + 4] === 1 &&
+      r.dv.getUint32(r.at + 16, true) === n,
     "delta layout",
   );
-  const changes = decodeRows(schema, frame, names, plan) as T[];
-  const rows = snapshot.rows.slice();
-  for (const [i, index] of indices.entries()) rows[index] = changes[i];
-  return { snapshot: { stream, revision, rows }, indices };
+  const changes = decodeRows(schema, r, names, plan) as T[];
+  // Only the receiver owns a frozen row array. Strictly increasing
+  // positions covering the whole page must be exactly 0 through count-1.
+  if (retained && (n === 0 || n === count)) {
+    const rows = n === 0 ? snapshot.rows : changes;
+    return { snapshot: { stream, revision, rows }, indices, changes };
+  }
+  // Copy sparse updates once. Frozen arrays have a slow slice path in V8.
+  const rows = retained ? [...snapshot.rows] : snapshot.rows.slice();
+  for (let i = 0; i < n; i++) rows[indices[i]] = changes[i];
+  return { snapshot: { stream, revision, rows }, indices, changes };
 }
 
 // Include legacy Object properties even on hosts that disable them.
@@ -1416,6 +1444,22 @@ function rowLayout(layout: number) {
   check(layout === Layout.General || layout === Layout.Compact, "row layout");
 }
 
+// The intrinsic getters ignore subclass overrides and own properties.
+const tagOf = Object.getOwnPropertyDescriptor(
+  typedArray,
+  Symbol.toStringTag,
+)!.get!;
+const sizeOf = Object.getOwnPropertyDescriptor(typedArray, "byteLength")!.get!;
+const viewBuffer = Object.getOwnPropertyDescriptor(typedArray, "buffer")!.get!;
+const offsetOf = Object.getOwnPropertyDescriptor(
+  typedArray,
+  "byteOffset",
+)!.get!;
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "byteLength",
+)!.get!;
+
 function frameInput(frame: Uint8Array, retain: boolean, limit = maxBytes) {
   check(frame instanceof Uint8Array, "expected byte array");
   return byteView(frame, retain, limit);
@@ -1424,22 +1468,17 @@ function frameInput(frame: Uint8Array, retain: boolean, limit = maxBytes) {
 function byteView(frame: Uint8Array, retain: boolean, limit: number) {
   check(
     // A prototype walk could invoke a getter between column checks.
-    ArrayBuffer.isView(frame) &&
-      Reflect.get(typedArray, Symbol.toStringTag, frame) === "Uint8Array",
+    ArrayBuffer.isView(frame) && tagOf.call(frame) === "Uint8Array",
     "expected byte array",
   );
-  const length = Reflect.get(typedArray, "byteLength", frame);
+  const length = sizeOf.call(frame);
   check(length <= limit, "byte limit");
-  const buffer = Reflect.get(typedArray, "buffer", frame);
+  const buffer = viewBuffer.call(frame);
   // Fix the observed length even on a growable shared backing store.
-  const bytes = new Uint8Array(
-    buffer,
-    Reflect.get(typedArray, "byteOffset", frame),
-    length,
-  );
+  const bytes = new Uint8Array(buffer, offsetOf.call(frame), length);
   if (retain) return new Uint8Array(bytes);
   try {
-    Reflect.get(ArrayBuffer.prototype, "byteLength", buffer);
+    arrayBufferByteLength.call(buffer);
   } catch {
     return new Uint8Array(bytes);
   }
@@ -2045,7 +2084,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   }
 
   #rowFrame(bytes: Uint8Array, expected: number) {
-    const frame = frameBody(this.#schema, bytes, this.#plan);
+    const frame = frameBody(this.#schema, new Reader(bytes), this.#plan);
     check(frame.layout === expected, "unexpected row layout");
     return frame;
   }
@@ -2094,7 +2133,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
   decode(frame: Uint8Array): T[] {
     return decodeRows(
       this.#schema,
-      frameInput(frame, false),
+      new Reader(frameInput(frame, false)),
       this.#names,
       this.#plan,
     ) as T[];
@@ -2188,31 +2227,37 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
             );
           return current;
         }
-        const delta =
-          input.length >= 4 && view(input).getUint32(0, true) === 0x31445343;
+        let fresh: readonly T[];
         let packet: Uint8Array | undefined;
         let next: NamedSnapshot<T>;
         let positions: readonly number[] | null = null;
-        if (delta) {
+        if (isDelta(input)) {
           check(current !== undefined, "snapshot signature");
-          const { snapshot, indices } = readDelta(
+          const { snapshot, indices, changes } = readDelta(
             this.#schema,
             current,
             input,
             this.#names,
             this.#plan,
+            true,
           );
           next = this.#page(snapshot);
-          // The checked delta names every new row. Unchanged rows
-          // were already frozen before the previous publication.
-          for (const i of indices)
-            freezeRow(next.rows[i] as Record<string, Cell>, byteKeys);
-          if (verify) positions = Object.freeze(indices);
+          // Unchanged rows were frozen before the previous publication.
+          fresh = changes;
+          if (verify)
+            positions = indices.length
+              ? Object.freeze(indices)
+              : noReplacements;
         } else {
           packet = new Uint8Array(input);
           next = this.#full(stream, packet, current?.checkpoint);
-          for (const row of next.rows)
+          fresh = next.rows;
+        }
+        if (byteKeys.length) {
+          for (const row of fresh)
             freezeRow(row as Record<string, Cell>, byteKeys);
+        } else {
+          for (let i = 0; i < fresh.length; i++) Object.freeze(fresh[i]);
         }
         Object.freeze(next.rows);
         if (verify)
@@ -2243,22 +2288,16 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
     check(r.word() === 0x31535343, "snapshot signature");
     const actual = r.wide(),
       revision = r.wide();
-    const frame = data.subarray(r.at);
-    check(frame.length >= 24, "short frame");
+    check(r.limit - r.at >= 24, "short frame");
     if (
       stream !== actual ||
       (previous &&
         (revision <= previous.revision ||
-          view(frame).getUint32(16, true) !== previous.count))
+          r.dv.getUint32(r.at + 16, true) !== previous.count))
     ) {
       throw new SnapshotMismatch("incompatible snapshot");
     }
-    const rows = decodeRows(
-      this.#schema,
-      frame,
-      this.#names,
-      this.#plan,
-    ) as T[];
+    const rows = decodeRows(this.#schema, r, this.#names, this.#plan) as T[];
     return this.#page({ stream, revision, rows });
   }
 
@@ -2272,7 +2311,7 @@ export class NamedCodec<T extends object = Record<string, Cell>> {
       checkpoint,
       refresh: (message: Uint8Array) => {
         const data = frameInput(message, false);
-        if (data.length >= 4 && view(data).getUint32(0, true) === 0x31445343) {
+        if (isDelta(data)) {
           return this.#page(
             readDelta(this.#schema, snapshot, data, this.#names, this.#plan)
               .snapshot,

@@ -208,6 +208,47 @@ try {
     );
     if (next.rows[8] !== base.rows[8] || !Object.isFrozen(next.rows[7]))
       throw Error("changed row ownership");
+    const empty = codec.changes(next.checkpoint, 19n, []);
+    const newer = checked.acceptChecked(
+      empty,
+      (prior, page, positions) =>
+        prior === next &&
+        page.revision === 19n &&
+        page.rows === next.rows &&
+        Object.isFrozen(page.rows) &&
+        positions?.length === 0 &&
+        Object.isFrozen(positions),
+    );
+    const all = codec.changes(
+      newer.checkpoint,
+      20n,
+      source.rows.map((row, i) => [i, row]),
+    );
+    const corrupt = all.slice();
+    new DataView(corrupt.buffer).setUint32(40, 0, true);
+    let invalid = false;
+    try {
+      checked.acceptChecked(corrupt, () => {
+        throw Error("invalid table reached approval");
+      });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      invalid = true;
+    }
+    if (!invalid) throw Error("duplicate replacement position");
+    const restored = checked.acceptChecked(
+      all,
+      (prior, page, positions) =>
+        prior === newer &&
+        page.revision === 20n &&
+        positions?.length === source.rows.length &&
+        positions.every((p, i) => p === i) &&
+        Object.isFrozen(positions) &&
+        Object.isFrozen(page.rows) &&
+        page.rows.every(Object.isFrozen),
+    );
+    if (!bytesEqual(codec.encode(restored.rows), codec.encode(source.rows)))
+      throw Error("full replacement bytes");
     const updated = batch.replaced([7], patch);
     if (
       !bytesEqual(

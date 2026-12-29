@@ -476,6 +476,88 @@ class NamedClientTests(unittest.TestCase):
                     pages.changes(base, bad, ())
             self.assertEqual(pages.select(range(3)), codec.encode(ROWS))
 
+    def test_delta_checks_the_original_length_before_viewing_the_buffer(self):
+        from custom_serializer import apply_delta
+
+        class OverLimit(bytes):
+            def __len__(self):
+                return (64 << 20) + 1
+
+        codec = NamedCodec(TEMPLATE, NAMES)
+        page = codec.open(31, codec.snapshot(31, 7, ROWS))
+        data = OverLimit(codec.changes(page.checkpoint, 8, []))
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            page.refresh(data)
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            apply_delta(SCHEMA, 31, 7, list(ROWS), data)
+        self.assertEqual(page.revision, 7)
+
+    def test_low_level_empty_delta_returns_a_fresh_list(self):
+        from custom_serializer import Checkpoint, apply_delta
+
+        codec = NamedCodec(TEMPLATE, NAMES)
+        start = Checkpoint(31, 7, 1)
+        packet = codec.changes(start, 8, [])
+        original = [{2: "key", 4: 5, 8: True}]
+        for source in (packet, bytearray(packet), memoryview(packet)):
+            rev, rows = apply_delta(SCHEMA, 31, 7, original, source)
+            self.assertEqual((rev, rows), (8, original))
+            rows.clear()
+            self.assertEqual(len(original), 1)
+
+    def test_empty_and_complete_deltas_validate_before_reusing_rows(self):
+        for backend in ("portable", "auto"):
+            with self.subTest(backend=backend):
+                codec = NamedCodec(TEMPLATE, NAMES, backend=backend)
+                self._check_bulk_changes(codec)
+
+    def _check_bulk_changes(self, codec):
+        stream, revision = 31, 2**53 + 1
+        seed = codec.snapshot(stream, revision, ROWS, Layout.COMPACT)
+        page = codec.open(stream, seed)
+        empty = codec.changes(page.checkpoint, revision + 1, [])
+        self.assertTrue(empty.endswith(TEMPLATE))
+        # The tuple is immutable. Revision and approval still advance separately.
+        next_page = page.refresh(empty)
+        self.assertIs(next_page.rows, page.rows)
+        self.assertEqual(next_page.revision, revision + 1)
+        receiver = codec.receiver(stream)
+        first = receiver.accept(seed)
+        calls = []
+
+        def approve(before, after, positions):
+            calls.append((before, after, positions))
+            return True
+
+        # Every byte of the zero-row frame is fixed by the checked schema.
+        start = len(empty) - len(TEMPLATE)
+        for pos in range(start, len(empty)):
+            broken = bytearray(empty)
+            broken[pos] ^= 1
+            with self.assertRaises(ValueError):
+                receiver.accept_checked(bytes(broken), approve)
+        for bad in (empty + b"\0", empty[:-1], empty[:start]):
+            with self.assertRaises(ValueError):
+                receiver.accept_checked(bad, approve)
+        self.assertEqual(calls, [])
+        second = receiver.accept_checked(empty, approve)
+        self.assertEqual(calls, [(first, second, ())])
+
+        rows = [dict(row, stock=i) for i, row in enumerate(ROWS)]
+        full = codec.changes(second.checkpoint, revision + 2, list(enumerate(rows)))
+        # The table must address every row exactly once, even on replacement.
+        bad_positions = full[:start] + full[start + 4 : start + 8] + full[start + 4 :]
+        for bad in (bad_positions, full[:-1], full + b"\0", full[: start + 5]):
+            with self.assertRaises(ValueError):
+                receiver.accept_checked(bad, approve)
+        self.assertEqual(len(calls), 1)
+        final = receiver.accept_checked(full, approve)
+        self.assertEqual(calls[-1], (second, final, (0, 1, 2)))
+        final.copy_rows(1, 2)[0].clear()
+        self.assertEqual(final.copy_rows(), rows)
+        self.assertEqual(second.copy_rows(), ROWS)
+        self.assertEqual(first.copy_rows(), ROWS)
+
     def test_checked_receiver_keeps_the_last_approved_page_on_rejection(self):
         for backend in ("portable", "auto"):
             with self.subTest(backend=backend):

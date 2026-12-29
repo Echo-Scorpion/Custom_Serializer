@@ -218,7 +218,7 @@ For larger pages check every key and recompute totals on a complete page. For a 
 
 Only a literal boolean true approves the proposal. A rejection, exception or nested call that fails leaves the prior page and repeat packet available. A malformed or incompatible message never invokes the callback. Do not publish a proposal or mutate application state inside the callback. Commit application changes only after the method returns successfully. The receiver cannot undo external side effects.
 
-The client still copies the row reference array for a delta. TypeScript freezes the replacement rows and shares the other frozen rows with the previous page. Python keeps the dictionaries private. Charge the full first page, repeat comparison, application checks, retained pages and any requested copies when comparing performance.
+A sparse delta still copies the row references. An empty delta can reuse the receiver's immutable row sequence and advance the revision. When every position changes, the checked replacements already form a complete page. Both cases still require approval. TypeScript freezes the replacement rows and shares the other frozen rows with the previous page. Python keeps the dictionaries private. A single-row `copy_rows` call still returns a fresh list and dictionary. Charge the full first page, repeat comparison, application checks, retained pages and any requested copies when comparing performance.
 
 ## Export the schema once
 

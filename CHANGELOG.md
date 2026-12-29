@@ -6,7 +6,7 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 
 - Prepare General and Compact batches once in Rust, Python and TypeScript. Copy a bounded page or snapshot in caller-specified order, including repeated positions. A checked row index also supports forwarding a selection.
 - Use `template.compact()` in Rust to read, validate, index or write Compact using an existing schema. In Python, pass `layout=Layout.COMPACT` to `prepare`, `validate_frame` or `prepare_frame`. Install matching Python and optional native packages together. Native interface version 12 includes Compact reads, writes, snapshots and forwarding.
-- Write Columnar frames directly from checked Rust slices, runtime templates or packed Python buffers. Existing readers accept the same v1 bytes.
+- Write Columnar frames directly from checked Rust slices, runtime templates or packed Python and TypeScript buffers. Existing readers accept the same v1 bytes.
 - Pass `Layout.Compact` to TypeScript `prepare`, `validateFrame` or `prepareFrame` to use Compact explicitly. Forward selected rows from a checked frame without building JavaScript row objects.
 - Compare checked forwarding and repeated pages with equally indexed JSON in Python and TypeScript. Run the [forwarding study](docs/pilot.md#isolate-forwarding-and-reuse) twice to check median and tail gains.
 - Replace changed records in an immutable prepared batch. Determine the exact size of a selected frame or snapshot before writing it into a caller-owned slice.
@@ -17,6 +17,8 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 - Reduce conversion and allocation on checked TypeScript reads and writes. Generated row constructors now consume checked fields in every layout. Existing generated clients can still use the same schema templates.
 - Opt into a one-stream TypeScript receiver that recognizes an identical complete reply and protects retained rows and byte fields. Delta replay remains invalid.
 - Use a Python receiver to accept exact repeats and copy independent row dictionaries for all or part of a verified snapshot.
+- Approve named snapshots synchronously with `accept_checked` in Python or `acceptChecked` in TypeScript. Inspect the proposed replacements before advancing. Reuse the retained row sequence on an empty delta.
+- Compare checked and trusted writers, packed column input and application approval costs with the [pilot](docs/pilot.md). The refresh study checks ordered keys and eight totals on each delivery.
 - Send authorized page and snapshot selections to blocking Rust writers with bounded vectored I/O. Indexed reads now advance before running adapters, even when skipping backward.
 - Retain a Rust row directory after releasing a General or Compact frame. Rebuild a page or snapshot with one verified range read from an application-owned store. A store that writes to caller memory can fill the payload directly.
 - Compare pairs of Rust studies in an offline report. Check exact median and p95 gains against JSON, Postcard and matching ownership controls.

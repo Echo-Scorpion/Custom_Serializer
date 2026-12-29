@@ -1325,6 +1325,50 @@ const full = codec.snapshot(stream, 9n, second.rows);
   const last = receiver.acceptChecked(empty, approve);
   assert.deepEqual(calls.at(-1), [after, last, []]);
   assert.equal(last.revision, 9n);
+  // A verified empty delta can keep a previously frozen row array.
+  assert.equal(last.rows, after.rows);
+  assert(Object.isFrozen(last.rows));
+  // A full replacement must be separately validated before publication.
+  const all = codec.changes(
+    last.checkpoint,
+    10n,
+    records.map((r, i) => [i, r]),
+  );
+  const invalid = all.slice();
+  const view = new DataView(invalid.buffer);
+  view.setUint32(40, 0, true); // Duplicate the first position.
+  for (const bad of [invalid, all.subarray(0, 47), all.slice(0, -1)]) {
+    const count = calls.length;
+    assert.throws(() => receiver.acceptChecked(bad, approve));
+    assert.equal(calls.length, count);
+  }
+  const padded = new Uint8Array(all.length + 6);
+  padded.set(all, 3);
+  const packet = padded.subarray(3, all.length + 3);
+  assert.throws(
+    () => receiver.acceptChecked(packet, () => false),
+    /snapshot rejected/,
+  );
+  const complete = receiver.acceptChecked(packet, approve);
+  assert.deepEqual(calls.at(-1), [last, complete, [0, 1, 2]]);
+  padded.fill(0);
+  assert.deepEqual(complete.rows, records);
+  assert(
+    Object.isFrozen(complete.rows) && complete.rows.every(Object.isFrozen),
+  );
+  assert.notEqual(last.rows, complete.rows);
+  assert.equal(last.rows[1].stock, 42n);
+  complete.rows[2].raw.fill(5);
+  assert.deepEqual(complete.rows, records);
+}
+
+// A caller-owned, mutable page cannot share an empty delta's output array.
+{
+  const snapshot = codec.open(stream, firstBytes);
+  const fresh = snapshot.refresh(codec.changes(snapshot.checkpoint, 8n, []));
+  assert.notEqual(fresh.rows, snapshot.rows);
+  snapshot.rows.pop();
+  assert.deepEqual(fresh.rows, records);
 }
 
 {

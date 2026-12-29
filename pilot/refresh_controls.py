@@ -91,6 +91,8 @@ class Page:
     def copy_rows(self, start=0, stop=None):
         stop = len(self) if stop is None else stop
         require(type(start) is type(stop) is int and 0 <= start <= stop <= len(self))
+        if stop == start + 1:
+            return [dict.copy(self._rows[start])]
         return list(map(dict.copy, self._rows[start:stop]))
 
 
@@ -132,7 +134,14 @@ class Reference:
                     and len(message["changes"]) <= len(prior)
                 )
                 indices = []
-                rows = list(prior._rows)
+                # Give every reader the same private tuple reuse opportunities.
+                n = len(message["changes"])
+                if n == 0:
+                    rows = prior._rows
+                elif n == len(prior):
+                    rows = [None] * n
+                else:
+                    rows = list(prior._rows)
                 prev = -1
                 for i, value in message["changes"]:
                     require(type(i) is int and prev < i < len(rows))

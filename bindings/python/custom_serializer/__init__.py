@@ -611,32 +611,59 @@ class SnapshotMismatch(ValueError):
     """This update cannot advance the caller's current snapshot."""
 
 
-def _apply_delta(schema, stream, revision, rows, delta, keys, native=None):
+def _apply_delta(schema, stream, revision, rows, delta, keys, codec=None):
     _require(len(delta) <= _LIMIT, "byte limit")
-    src = _Reader(delta)
-    magic, s, b, new, n, changes = _DELTA.unpack(src.take(_DELTA.size))
+    if type(delta) is not bytes:
+        # A subclass can report a different size. Bound the actual buffer
+        # as well and keep the view alive while reading byte offsets.
+        delta = memoryview(delta)
+        _require(delta.nbytes <= _LIMIT, "byte limit")
+        _require(
+            delta.ndim == 1 and delta.itemsize == 1 and delta.c_contiguous,
+            "expected byte buffer",
+        )
+    _require(len(delta) >= _DELTA.size, "truncated frame")
+    magic, s, b, new, n, changes = _DELTA.unpack_from(delta)
     _require(magic == b"CSD1", "delta signature")
     if s != stream or b != revision or new <= b or n != len(rows):
         raise SnapshotMismatch("incompatible delta")
     schema.check(n, 1)
     _require(changes <= n, "delta count")
+    if changes == 0 and codec is not None and type(delta) is bytes:
+        # A General frame for zero rows must equal this exact schema
+        # template, including the descriptor table and zero payload size.
+        _require(
+            len(delta) == _DELTA.size + len(codec._template)
+            and delta.startswith(codec._template, _DELTA.size),
+            "empty frame",
+        )
+        return new, rows, []
+    at = _DELTA.size + _WORD.size * changes
+    _require(at + _HEADER.size <= len(delta), "truncated frame")
     indices = []
-    for _ in range(changes):
-        i = src.word()
-        _require(i < n and (not indices or indices[-1] < i), "delta index")
+    if changes == 1:
+        i = _WORD.unpack_from(delta, _DELTA.size)[0]
+        _require(i < n, "delta index")
         indices.append(i)
-    frame = src.buf[src.pos :]
+    elif changes:
+        for (i,) in _WORD.iter_unpack(memoryview(delta)[_DELTA.size : at]):
+            _require(i < n and (not indices or indices[-1] < i), "delta index")
+            indices.append(i)
     _require(
-        len(frame) >= 24
-        and frame[4] == 1
-        and _WORD.unpack_from(frame, 16)[0] == changes,
+        delta[at + 4] == Layout.GENERAL
+        and _WORD.unpack_from(delta, at + 16)[0] == changes,
         "delta layout",
     )
     replacements = (
-        native.decode(delta, src.pos)
-        if native is not None and type(delta) is bytes
-        else _decode(schema, frame, keys)
+        codec._read(delta, at)
+        if codec is not None
+        else _decode(schema, memoryview(delta)[at:], keys)
     )
+    # A full, strictly increasing set of positions covers the page in
+    # order. The low-level API still owes its caller a fresh mutable list.
+    if codec is not None and (changes == n or changes == 0):
+        _require(len(replacements) == changes, "delta count")
+        return new, rows if not changes else replacements, indices
     result = list(rows)
     for i, row in zip(indices, replacements, strict=True):
         result[i] = row
@@ -1004,6 +1031,8 @@ class ReceivedSnapshot(Generic[_Row]):
             "page bounds",
         )
         # All decoded cells are immutable, including bytes.
+        if stop == start + 1:
+            return cast(list[_Row], [dict.copy(self.__rows[start])])
         return cast(list[_Row], list(map(dict.copy, self.__rows[start:stop])))
 
 
@@ -1361,7 +1390,7 @@ class NamedCodec(Generic[_Row]):
             current.rows,
             data,
             self._names,
-            self._native,
+            self,
         )
         return Snapshot(current.stream, revision, tuple(rows), self), indices
 
