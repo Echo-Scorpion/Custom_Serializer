@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
 import {
   applyDelta,
   decode,
@@ -33,6 +34,27 @@ const numeric = [
   { 2: "", 4: 0n, 8: true, 22: new Uint8Array([0, 255]) },
 ];
 const codec = new NamedCodec(template, names);
+const OtherBytes = runInNewContext("Uint8Array");
+{
+  // Existing frame APIs require a local byte view. A receiving realm
+  // can opt in by making a local copy before passing a foreign frame.
+  const frame = new OtherBytes(codec.encode(records));
+  const snapshot = new OtherBytes(codec.snapshot(1n, 2n, records));
+  const otherTemplate = new OtherBytes(template);
+  for (const action of [
+    () => new NamedCodec(otherTemplate, names),
+    () => schemaFromTemplate(otherTemplate),
+    () => decode(schema, frame),
+    () => codec.validateFrame(frame),
+    () => codec.prepareFrame(frame),
+    () => codec.decode(frame),
+    () => codec.open(1n, snapshot),
+    () => codec.receiver(1n).accept(snapshot),
+    () => codec.receiver(1n).acceptChecked(snapshot, () => true),
+  ])
+    assert.throws(action, /expected byte array/);
+  assert.deepEqual(codec.decode(new Uint8Array(frame)), records);
+}
 // Packed inputs have a common row order. The three tag states consume
 // distinct amounts of source data. Offsets count UTF-8 bytes.
 {
@@ -212,6 +234,10 @@ const codec = new NamedCodec(template, names);
     24,
   );
   assert.deepEqual(pack(withField(1, { values: unaligned })), expected);
+  assert.deepEqual(
+    pack(withField(1, { values: new OtherBytes(stock) })),
+    expected,
+  );
   if (typeof SharedArrayBuffer !== "undefined") {
     const shared = new Uint8Array(new SharedArrayBuffer(24));
     shared.set(stock);

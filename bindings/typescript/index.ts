@@ -1417,6 +1417,11 @@ function rowLayout(layout: number) {
 }
 
 function frameInput(frame: Uint8Array, retain: boolean, limit = maxBytes) {
+  check(frame instanceof Uint8Array, "expected byte array");
+  return byteView(frame, retain, limit);
+}
+
+function byteView(frame: Uint8Array, retain: boolean, limit: number) {
   check(
     // A prototype walk could invoke a getter between column checks.
     ArrayBuffer.isView(frame) &&
@@ -1506,7 +1511,7 @@ function columnEnds(
   n: number,
 ) {
   check(offsets !== undefined, "column offsets");
-  const words = frameInput(offsets, false, 4 * (n + 1));
+  const words = byteView(offsets, false, 4 * (n + 1));
   check(words.length === 4 * (n + 1), "column offsets");
   const ends = view(words);
   check(
@@ -1551,7 +1556,7 @@ function encodeColumns(
     const f = s.fields[i],
       input = inputs[i];
     const tags =
-      input.tags === undefined ? undefined : frameInput(input.tags, false, n);
+      input.tags === undefined ? undefined : byteView(input.tags, false, n);
     let count = n;
     if (tags) {
       check(tags.length === n, "tag count");
@@ -1577,7 +1582,7 @@ function encodeColumns(
         )
       : width * count;
     check(capacity >= 0 && length + capacity <= maxBytes, "byte limit");
-    const values = frameInput(input.values, false, capacity);
+    const values = byteView(input.values, false, capacity);
     let ends;
     if (variable) ends = columnEnds(f, values, input.offsets, count);
     else {
