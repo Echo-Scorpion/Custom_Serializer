@@ -21,6 +21,7 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 - Compare checked and trusted writers, packed column input and application approval costs with the [pilot](docs/pilot.md). The refresh study checks ordered keys and eight totals on each delivery.
 - Send authorized page and snapshot selections to blocking Rust writers with bounded vectored I/O. Indexed reads now advance before running adapters, even when skipping backward.
 - Retain a Rust row directory after releasing a General or Compact frame. Rebuild a page or snapshot with one verified range read from an application-owned store. A store that writes to caller memory can fill the payload directly.
+- Compare the complete cost of accepting a known Rust delta with matched JSON and Postcard updates. Measure the effect of adjusting eight approved totals on each change.
 - Compare paired Rust and client studies in one [offline report](docs/pilot.md#inspect-saved-evidence). Check median and p95 gains against the selected controls before rounding. Inspect first use, reuse and the cost of both deliveries for a refresh.
 
 ## Private preview · 0.2.0

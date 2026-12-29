@@ -110,6 +110,16 @@ def exclusive_cases():
                         yield "exclusive", n, f"{op}_{fraction}_{width}", codec
 
 
+def approval_cases():
+    for count in ("1", "16", "200", "500", "4096"):
+        n = int(count)
+        for codec in ("json", "postcard", "general"):
+            yield "approval", count, "load", codec
+            for changes in sorted({0, 1, min(n, 4), n // 2, n}):
+                for stage in ("write", "scan", "adjust"):
+                    yield "approval", count, f"{stage}_{changes}", codec
+
+
 def revision_cases():
     for n in ("1", "200", "500", "4096"):
         changes = ("none", "all") if n == "1" else ("none", "sparse", "tenth", "all")
@@ -131,6 +141,11 @@ def fresh_page(operation):
 def calls(key):
     if key[0] == "transport":
         return 1
+    if key[0] == "approval" and key[1] != "1":
+        if key[2].endswith(("_0", "_1")):
+            return 96
+        if key[2].endswith("_4"):
+            return 24
     if key[0] == "validation" and key[1] != "1":
         if key[2] == "ledger":
             return 32
@@ -239,6 +254,8 @@ def load_samples(path):
         cases = page_cases()
     elif all(key[0] == "exclusive" for key in data):
         cases = exclusive_cases()
+    elif all(key[0] == "approval" for key in data):
+        cases = approval_cases()
     elif all(key[0] == "revisions" for key in data):
         cases = revision_cases()
     elif counts == {"1"}:
@@ -255,6 +272,13 @@ def load_samples(path):
         if key[0] == "columns" and key[3] not in ("json", "postcard", "general"):
             if sizes[key] != sizes[row_writer(key)]:
                 raise ValueError("column writer output length differs from row encoder")
+        if key[0] == "approval" and sizes[key] > 512 * 1024:
+            raise ValueError("approval packet over 512 KiB")
+        if key[0] == "approval" and key[2] != "load":
+            edits = key[2].split("_")[1]
+            written = ("approval", key[1], "write_" + edits, key[3])
+            if sizes[key] != sizes[written]:
+                raise ValueError("delta size differs between approval stages")
         if key[0] == "transport":
             order = key[2].split("_", 1)[1]
             base = (*key[:2], "packet_" + order, key[3].removesuffix("_vectored"))
@@ -439,6 +463,7 @@ def summarize_times(times):
 
 def run(folder, runs, workload, offline):
     name = {
+        "--approval": "serializer-pages",
         "--transport": "serializer-pages",
         "--validation": "serializer-index",
         "--columns": "serializer-index",
@@ -537,7 +562,14 @@ def compare(first, second):
         if codec in CONTROLS:
             continue
         group = model if model in ("update", "index", "validation") else "codec"
-        if model in ("pages", "revisions", "exclusive", "transport", "columns"):
+        if model in (
+            "pages",
+            "revisions",
+            "exclusive",
+            "transport",
+            "columns",
+            "approval",
+        ):
             group = model + "_" + operation.split("_")[0]
         if operation.startswith(("direct_", "vector_")):
             group = operation.split("_")[0]
@@ -573,6 +605,10 @@ def print_comparison(first, second):
         "pages_select",
         "pages_rebuild",
         "pages_replace",
+        "approval_load",
+        "approval_write",
+        "approval_scan",
+        "approval_adjust",
         "revisions_fresh",
         "revisions_select",
         "exclusive_copy",
@@ -589,6 +625,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--approval",
+        dest="workload",
+        action="store_const",
+        const="--approval",
+        help="Compare known Rust deltas with the same key, authority and total checks",
+    )
     workload.add_argument(
         "--transport",
         dest="workload",

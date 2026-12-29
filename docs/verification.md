@@ -6,6 +6,10 @@ The [first](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1), [secon
 
 Run `python -B -m unittest tools.test_tools` to check the benchmark and distribution tools. A synthetic comparison includes a ratio just below 10× that rounds to 10 at ordinary display precision. The [offline report](performance.md#inspect-two-studies-together) must retain the miss, check the summary against the raw samples, reject repeated processes and distinguish JSON from Postcard at both percentiles. CI also renders a checked study from the source tree.
 
+## Checked Rust refreshes
+
+Run `cargo test --locked -p serializer-bench --bin serializer-pages approval` for stale access, replay, reordered keys, malformed positions, incorrect totals, truncation and a successful retry. The [refresh study](performance.md#checking-a-rust-refresh) compares General, JSON and Postcard across 213 cases. CI runs `python tools/bench.py --approval --runs 1 --output target/approval-smoke` and `python tools/bench.py --verify target/approval-smoke`. The verifier requires a complete grid with identical packet lengths for the three stages of each change set and codec.
+
 ## Column inputs
 
 Run `cargo test --all-features --test column_input` for dense and little-endian inputs, malformed presence and offset buffers, limit failures and recovery. The generated Python consumer builds the complete v1 fixture from packed columns. It has to match the golden bytes and pass independent Rust and TypeScript reads. Run `python tools/bench.py --columns --runs 1 --output target/columns-smoke` and `python tools/bench.py --verify target/columns-smoke` to check the 150 cases, including every control. The release-mode harness checks complete frames against the row writer before timing.

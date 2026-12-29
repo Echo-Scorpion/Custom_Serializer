@@ -18,6 +18,7 @@ python tools/bench.py --index --runs 10
 python tools/bench.py --pages --runs 10
 python tools/bench.py --transport --runs 10
 python tools/bench.py --revisions --runs 10
+python tools/bench.py --approval --runs 10
 python tools/bench.py --exclusive --runs 10
 python tools/bench.py --validation --runs 10
 python tools/report.py --pair docs/measurements/pages-primary docs/measurements/pages-repeat --pilot-pair docs/measurements/pilot-primary docs/measurements/pilot-repeat --output target/pages.html
@@ -44,7 +45,7 @@ Use `--offline` after fetching Cargo dependencies. Type-checking uses the TypeSc
 
 Use `cargo build --locked --release` for an optimized library. The workspace requests thin link-time optimization and one code generation unit in release builds. Consumers control their own release profiles. Measure their actual compiler and target before changing their settings.
 
-The benchmarks live in a separate workspace package. The Python driver builds only the requested executable. The batch and update studies use `serializer-bench`. The `--single` study uses `serializer-single` and `--index` uses `serializer-index`. The page, revision, exclusive edit and loopback transport studies share `serializer-pages`. The transport study requires access to IPv4 loopback. They use the same [records, sample order and timer](../benchmarks/src/shared.rs).
+The benchmarks live in a separate workspace package. The Python driver builds only the requested executable. The batch and update studies use `serializer-bench`. The `--single` study uses `serializer-single` and `--index` uses `serializer-index`. The page, revision, checked refresh, exclusive edit and loopback transport studies share `serializer-pages`. The transport study requires access to IPv4 loopback. They use the same [sample order and timer](../benchmarks/src/shared.rs). The checked refresh uses its own [eight-field stock record](../benchmarks/src/approval/stock.rs).
 
 On a memory-constrained computer, start with the development tests. A short timed run still builds an optimized executable on first use. To compile before taking measurements, build each target separately with `cargo build --release --locked -j 1 -p serializer-bench --bin serializer-bench` and then `cargo build --release --locked -j 1 -p serializer-bench --bin serializer-single`. Let other builds finish before timing. Keep the same profile and target across comparisons. The [performance guide](performance.md) describes the full studies.
 

@@ -98,6 +98,7 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | Compare fresh writes, prepared pages and replacement | `python tools/bench.py --pages` |
 | [Compare contiguous and vectored writes over loopback](docs/performance.md#sending-a-prepared-page-over-tcp) | `python tools/bench.py --transport` |
 | Compare change packets with matching prepared controls | `python tools/bench.py --revisions` |
+| [Check and commit the same Rust changes in three formats](docs/performance.md#checking-a-rust-refresh) | `python tools/bench.py --approval` |
 | Compare exclusive and immutable batch updates | `python tools/bench.py --exclusive` |
 | [Compare writes from rows and existing columns](docs/performance.md#writing-from-rows-and-columns) | `python tools/bench.py --columns` |
 | Compare complete frame validation paths | `python tools/bench.py --validation` |

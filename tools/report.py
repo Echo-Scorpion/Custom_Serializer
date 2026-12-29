@@ -15,6 +15,7 @@ else:
     from pilot_report import pilot_pairs
 
 DESCRIPTIONS = {
+    "approval": "Each control sends the same known positions. Load checks a prebuilt snapshot. Write encodes the delta alone. Scan and adjust include writing, reception, checking eight totals and committing. Numbers count changed rows.",
     "columns": "Rows includes gathering. Ready starts with dense arrays. JSON and Postcard receive the same source as each group. The row writer reference always starts with rows.",
     "transport": "Loopback through a byte-checking receiver. Bytes include one reply byte. Capture prepares twice the returned rows. Send reuses preparation. Packet sends complete bytes.",
     "validation": "Consume the complete valid payload. Integer-only records can be checked by width. Offsets also builds an index.",
@@ -60,6 +61,11 @@ def controls(keys, key):
         yield "Postcard", (*key[:3], "postcard")
     if scope == "columns" and variant not in ("general", "columnar"):
         yield "Columnar from rows", bench.row_writer(key)
+    if scope == "approval" and task.startswith("adjust_"):
+        yield (
+            "Full scan · same codec",
+            (scope, n, task.replace("adjust_", "scan_"), variant),
+        )
     if scope == "transport":
         stage, order = task.split("_", 1)
         codec = variant.removesuffix("_vectored")

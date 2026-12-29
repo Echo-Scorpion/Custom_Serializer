@@ -18,6 +18,34 @@ For index tests, the size selector refers to source rows. A lookup returns one r
 
 Use another `--pair` for each nonoverlapping Rust study. Timings from different releases remain historical evidence. Run both sides on the same machine, compiler and revision to measure a new release. The report rejects mismatched trial counts, different payload sizes, edited summaries, repeated samples and overlapping workload groups. It cannot verify which compiler, machine or binary produced a CSV. The pilot uses a different measurement format and has [its own verifier](pilot.md).
 
+## Checking a Rust refresh
+
+The change sweep measures when sending fewer rows beats sending a full replacement. A stricter test gives every writer the same complete, sorted change list and every receiver the same approval policy. To run that comparison from the source workspace, choose two unused folders and a new report file.
+
+```sh
+python tools/bench.py --approval --runs 10 --output target/approval-a
+python tools/bench.py --approval --runs 10 --output target/approval-b
+python tools/bench.py --compare target/approval-a target/approval-b
+python tools/report.py --pair target/approval-a target/approval-b --output target/approval.html
+```
+
+The 71 operations cover 1, 16, 200, 500 and 4,096 rows. Each size has one load. The remaining operations change zero, one, up to four, half or all positions, omitting duplicates. The number after a stage counts changes. Every packet carries a stream ID, base and next revision, row count and each changed position and row. A complete initial snapshot needs just one revision.
+
+| Stage | Work inside the timer |
+| --- | --- |
+| Load | Decode an existing snapshot into owned rows, check live access, checkpoint, ordered keys and all totals, then release the client. |
+| Write | Encode the known changes into reusable storage. |
+| Scan | Write, read, check the proposed changes against the previous page, recompute all eight totals, approve and commit. |
+| Adjust | Do the same work using the prior approved totals and the old and new values at each changed position. |
+
+Select **JSON** and **Postcard** for comparisons within the same stage. **Full scan · same codec** compares the two policies for General. A gain there measures work saved by the application. Both policies use the same batch size at each change count. With more than one row, each sample times 96 calls for zero or one change and 24 calls for four changes. The other samples follow the workspace rule of 96 calls at one row, eight at 16 and one at larger sizes. The p95 describes a batch average. The command-line comparison counts gains over JSON.
+
+The fixture alternates two sets of stock values. Every revision advances by one, even if nothing changes. Keys include non-ASCII text. Counts cover active rows, absent count dates, missing notes and null notes. The other totals sum on-hand, allocated, incoming and integer monetary values using 128-bit accumulators. A present note may contain zero. Both Serde controls use positional fields and an explicit tag for the three note states. This Rust-to-Rust JSON carries exact unsigned integers above the safe range for JavaScript numbers.
+
+The sender already has the edits. Each receiver has its own trusted approval for a stream, revision, actor, role, generation, business date and totals. It checks the live context at acceptance. Load establishes the key order and changes must keep the key at each position. All routes bound a packet to 512 KiB and a page to 4,096 rows. Before timing, the harness independently discovers changes from the two pages, compares the exact bytes with the allocating writers and checks complete rows in both directions. After timing, the harness checks the final packet and any committed state. Totals alone cannot detect every substitution of equal value.
+
+Obtaining access and computing the expected totals happen in advance. Scan and Adjust assemble the grant and pass it to the receiver inside the clock. The timed paths exclude discovering changes, building the initial packet, transport, compression and rendering. Staging capacity and output buffers are reused after warmup. Use the [client study](pilot.md) for cross-runtime checks and end-to-end costs.
+
 ## Writing from rows and columns
 
 Run the column study twice on an otherwise idle machine. Keep both raw directories.

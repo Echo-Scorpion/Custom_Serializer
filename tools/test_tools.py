@@ -1470,6 +1470,66 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prepared"):
             self.report(records)
 
+    def test_approval_report_uses_equal_batches_for_both_policies(self):
+        from tools import report
+
+        adjust = ("approval", "500", "adjust_1", "general")
+        scan = ("approval", "500", "scan_1", "general")
+        keys = set(bench.approval_cases())
+        self.assertEqual(bench.calls(adjust), 96)
+        for key in keys:
+            if key[2].startswith("adjust_"):
+                other = (*key[:2], key[2].replace("adjust_", "scan_"), key[3])
+                self.assertEqual(bench.calls(key), bench.calls(other))
+        controls = dict(report.controls(keys, adjust))
+        self.assertEqual(controls["Full scan · same codec"], scan)
+        self.assertEqual(controls["Postcard"], (*adjust[:3], "postcard"))
+        self.assertNotIn("Full scan · same codec", dict(report.controls(keys, scan)))
+        data = bench.ProcessTimes(
+            {adjust: 213, scan: 213},
+            {adjust: {1: 9600}, scan: {1: 96000}},
+            {adjust: {1: 19200}, scan: {1: 191904}},
+            {adjust: 101, scan: 101},
+        )
+        ratio = report.reference(data, adjust, scan)
+        self.assertEqual(ratio["gain"], [10.0, 9.995])
+        self.assertEqual(ratio["pass"], [True, False])
+
+    def test_approval_evidence_pairs_both_policies_with_the_identical_delta(self):
+        keys = list(bench.approval_cases())
+        self.assertEqual(len(keys), 213)
+        self.assertIn(("approval", "500", "adjust_4", "general"), keys)
+        self.assertNotIn(("approval", "1", "scan_4", "json"), keys)
+        records = []
+        for key in keys:
+            _, count, task, codec = key
+            size = 200 if task == "load" else 156 + 40 * int(task.split("_")[1])
+            ns = {"json": 100, "postcard": 20, "general": 10}[codec]
+            for i in range(51 if count == "4096" else 101):
+                records.append([1, *key, size, bench.calls(key), i, ns])
+        rows = self.report(records)
+        pairs = bench.compare(rows, rows)
+        self.assertEqual(pairs["approval_load", "all"], (5, 5, 5, 5))
+        for stage in ("write", "adjust", "scan"):
+            self.assertEqual(pairs["approval_" + stage, "all"], (22, 22, 22, 22))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.report(records[:-1])
+        with self.assertRaisesRegex(ValueError, "missing or unexpected"):
+            self.report([r for r in records if r[3] != "scan_4"])
+        oversized = [
+            [*row[:5], 524_289, *row[6:]]
+            if row[2] == "500" and row[3].endswith("_1") and row[4] == "general"
+            else row
+            for row in records
+        ]
+        with self.assertRaisesRegex(ValueError, "packet"):
+            self.report(oversized)
+        for row in records:
+            if row[3] == "adjust_1" and row[4] == "postcard":
+                row[5] += 1
+        with self.assertRaisesRegex(ValueError, "delta size"):
+            self.report(records)
+
     def test_revision_evidence_requires_all_matching_delta_writers(self):
         records = []
         for key in bench.revision_cases():

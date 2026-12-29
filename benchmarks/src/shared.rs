@@ -79,6 +79,10 @@ impl Study {
     pub(super) fn time(&self, count: usize, ownership: &str, op: &str, mut cases: Vec<Timed<'_>>) {
         let batch = match count {
             _ if ownership == "transport" => 1,
+            // The tail of an average of 96 calls differs from a single-call tail.
+            // Keep write, scan and adjust on the same clock for each edit count.
+            2.. if ownership == "approval" && op.ends_with("_4") => 24,
+            2.. if ownership == "approval" && (op.ends_with("_0") || op.ends_with("_1")) => 96,
             2.. if ownership == "validation" && op == "ledger" => 32,
             2..=500 if ownership == "validation" => 8,
             _ if ownership == "exclusive" && op.contains("_sparse_") => 8,

@@ -1,5 +1,6 @@
 //! Preparing, selecting and replacing rows with equally prepared controls.
 //! All frames are compared to the corresponding ordinary writer before timing.
+mod approval;
 mod exclusive;
 mod revisions;
 mod shared;
@@ -292,6 +293,12 @@ fn main() {
     let exclusive = std::env::args().skip(1).any(|s| s == "--exclusive");
     let transport = std::env::args().skip(1).any(|s| s == "--transport");
     let study = Study::new(false, raw);
+    if std::env::args().skip(1).any(|s| s == "--approval") {
+        for n in [1, 16, 200, 500, 4096] {
+            approval::exercise(&study, n);
+        }
+        return;
+    }
     for n in [1, 200, 500, 4096] {
         if transport {
             transport::exercise(&study, n);
