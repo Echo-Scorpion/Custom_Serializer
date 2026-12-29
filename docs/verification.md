@@ -16,6 +16,8 @@ Run `cargo test --all-features --test column_input` for dense and little-endian 
 
 ## Prepared pages
 
+Run `python tools/bench.py --index --runs 1 --output target/index-smoke` and `python tools/bench.py --verify target/index-smoke` for all 125 index cases. The Postcard control checks the count, row boundaries and trailing bytes. Tests cover selection lengths on both sides of the 127-row count prefix boundary. The batch benchmark checks that streaming JSON and Postcard totals agree with the original JSON projection, Columnar view and input records. Fresh measurements require every control. Verification can also replay the two complete historical grids with their original summaries.
+
 Run `python tools/bench.py --pages --runs 1 --output target/pages-smoke` and `python tools/bench.py --verify target/pages-smoke` for the same check as CI. Use an unused destination. The executable compares each output with its ordinary encoder before timing. It checks sorted, shuffled and repeated positions and verifies the original and updated bytes after a replacement. Timings on shared runners have no speed threshold.
 
 Run `cargo test --locked --all-features --test directory` for storage-backed pages. The tests release the original frame, verify the requested offsets for every page, compare ordinary General and Compact encodings and reject oversized snapshots before any I/O. Denial, invalid lengths and interrupted reads must clear the output and permit a later successful read.
@@ -96,6 +98,6 @@ The [CI workflow](../.github/workflows/ci.yml) runs on public branch pushes and 
 | Portable on Linux | Python 3.13, Node 24, Ruff, `python -B -m unittest tools.test_tools`, cross-language vectors, types, benchmark checks, offline report, extracted source, seven archived study pairs, installed packages and the Chrome replay. |
 | Native on Linux and Windows | Native formatting and Clippy, client installation, pilot checks and browser replay with Python 3.13 and Chrome on Linux or Python 3.14 and Edge on Windows. |
 
-Choose **Actions → CI → Run workflow** on the revision to check for an extended run. This adds an eighth job for Windows with Python 3.13. It also exercises the stress corpus and installed consumers, verifies quick, index, single-record and change-budget smoke results, and rebuilds all three native wheels from extracted source. Each runner verifies its own bundle without uploading it. The version argument selects the local rebuild checks and creates no Git tag.
+Choose **Actions → CI → Run workflow** on the revision to check for an extended run. This adds an eighth job for Windows with Python 3.13. It also exercises the stress corpus and installed consumers, verifies quick, single-record and change-budget smoke results, and rebuilds all three native wheels from extracted source. Each runner verifies its own bundle without uploading it. The version argument selects the local rebuild checks and creates no Git tag.
 
 Record the commit and the jobs that actually ran. Skipped jobs provide no test result. Timings on shared runners have no speed threshold. See [cross-platform assembly](development.md#verify-the-release-across-platforms) for comparing complete bundles separately.

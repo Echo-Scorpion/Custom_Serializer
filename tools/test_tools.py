@@ -1957,7 +1957,8 @@ class Evidence(unittest.TestCase):
             self.assertEqual(reference["Postcard"][1]["pass"], [True, False])
             self.assertEqual(reference["Postcard"][1]["gain"], [10, 9.999995])
             scan = next(r for r in rows if r["task"] == "quantity")
-            self.assertNotIn("Postcard", scan["controls"])
+            self.assertEqual(scan["controls"]["Postcard"][0]["pass"], [True, True])
+            self.assertEqual(scan["controls"]["Streaming JSON"][0]["gain"], [1, 1])
             with self.assertRaisesRegex(ValueError, "same samples"):
                 report.pairs([(a, a)])
             (b / "summary.csv").write_text("changed", encoding="ascii")
@@ -2063,9 +2064,53 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "single-record"):
             self.report(records(True))
 
+    def test_projection_controls_check_source_bytes_and_complete_grids(self):
+        rows = list(self.samples())
+        scans = [r for r in rows if r[1] == "scan"]
+        self.assertEqual(
+            {r[4] for r in scans}, {"json", "json_stream", "postcard", "columnar"}
+        )
+        for codec in ("postcard", "json_stream", "columnar"):
+            with self.subTest(codec=codec):
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    self.report(
+                        r for r in rows if not (r[1] == "scan" and r[4] == codec)
+                    )
+                with self.assertRaisesRegex(ValueError, "scan"):
+                    self.report(
+                        [*r[:5], r[5] + 1, *r[6:]]
+                        if r[1] == "scan" and r[4] == codec
+                        else r
+                        for r in rows
+                    )
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.report(
+                r for r in rows if r[1] != "scan" or r[4] in ("json", "columnar")
+            )
+
+    def test_previous_archives_retain_their_actual_controls(self):
+        from tools import report
+
+        for path, scope in (("primary", "scan"), ("index-primary", "index")):
+            with self.subTest(scope=scope):
+                folder = package.ROOT / "docs" / "measurements" / path
+                _, samples = bench.verified_study(folder)
+                keys = samples.sizes.keys()
+                self.assertTrue(any(key[0] == scope for key in keys))
+                for key in keys:
+                    if key[0] == scope and key[3] not in bench.CONTROLS:
+                        self.assertEqual(
+                            list(report.controls(keys, key)),
+                            [("JSON", (*key[:3], "json"))],
+                        )
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    list(bench.summarize(folder / "samples.csv.gz"))
+
     def test_index_audit_matches_wire_sizes_and_does_not_count_a_cached_vector(self):
         cases = list(bench.index_cases())
-        self.assertEqual(len(cases), 76)
+        self.assertEqual(len(cases), 125)
+        self.assertEqual(sum(key[3] == "postcard" for key in cases), 30)
+        self.assertIn(("index", "500", "page", "postcard"), cases)
 
         def records(bad=False):
             for key in cases:
@@ -2078,16 +2123,33 @@ class Evidence(unittest.TestCase):
                     else 1
                 )
                 size = 500 if op in ("page", "serialize_page") and int(n) > 16 else 1000
-                if bad and op == "serialize_page":
+                if bad and op == "serialize_page" and codec == "postcard":
                     size += 1
                 for i in range(51 if n == "4096" else 101):
                     yield [1, *key, size, batch, i, 100 if codec == "json" else 10]
 
         rows = self.report(records())
         paired = bench.compare(rows, rows)
-        self.assertEqual(paired["index", "all"], (48, 48, 48, 48))
+        self.assertEqual(paired["index", "all"], (60, 60, 60, 60))
+        self.assertTrue(
+            all(r["postcard_x"] == 1 for r in rows if r["codec"] == "general")
+        )
+        for omit in (
+            lambda row: row[4] == "postcard",
+            lambda row: row[2] == "500",
+            lambda row: row[3] == "scan" and row[4] == "postcard",
+        ):
+            with self.assertRaisesRegex(ValueError, "missing"):
+                self.report(r for r in records() if not omit(r))
         with self.assertRaisesRegex(ValueError, "index"):
             self.report(records(True))
+        # Two matching but incorrect lengths must not pass as a valid selection.
+        whole = list(records())
+        for row in whole:
+            if row[2] == "500" and row[4] == "postcard":
+                row[5] = 1000
+        with self.assertRaisesRegex(ValueError, "index"):
+            self.report(whole)
 
         from tools import report
 
@@ -2101,6 +2163,7 @@ class Evidence(unittest.TestCase):
             self.assertFalse(panel["quick"])
             self.assertEqual(panel["unit"], "source rows")
             for row in panel["rows"]:
+                self.assertIn("Postcard", row["controls"])
                 n = row["n"]
                 self.assertEqual(row["samples"], 51 if n == 4096 else 101)
                 if row["task"] in ("page", "serialize_page"):

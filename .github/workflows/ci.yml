@@ -107,6 +107,8 @@ jobs:
         run: |
           python tools/bench.py --validation --runs 1 --output target/validation-smoke
           python tools/bench.py --verify target/validation-smoke
+          python tools/bench.py --index --runs 1 --output target/index-smoke
+          python tools/bench.py --verify target/index-smoke
       - name: Check row and column producers against the same frame
         run: |
           python tools/bench.py --columns --runs 1 --output target/columns-smoke
@@ -121,7 +123,7 @@ jobs:
       - name: Check optimized benchmarks on manual verification
         if: github.event_name == 'workflow_dispatch'
         run: |
-          for mode in quick index single sweep; do
+          for mode in quick single sweep; do
             python tools/bench.py "--$mode" --runs 1 --output "target/$mode-smoke"
             python tools/bench.py --verify "target/$mode-smoke"
           done

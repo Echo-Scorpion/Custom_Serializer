@@ -23,7 +23,9 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 CALLS_PER_SAMPLE = {"1": 96, "16": 8}
 CODECS = ("json", "postcard", "general", "compact", "columnar", "fixed")
-CONTROLS = frozenset(("json", "postcard", "copy_frame", "clone_rows", "decoded"))
+CONTROLS = frozenset(
+    ("json", "json_stream", "postcard", "copy_frame", "clone_rows", "decoded")
+)
 OWNERS = ("borrow", "owned", "inline")
 TRANSFERS = (
     "json",
@@ -37,10 +39,14 @@ TRANSFERS = (
 )
 
 
-def index_cases():
-    for count in ("1", "16", "200", "4096"):
+def index_cases(*, legacy=False):
+    counts = ("1", "16", "200", "4096") if legacy else ("1", "16", "200", "500", "4096")
+    codecs = ("json", "general", "compact")
+    if not legacy:
+        codecs += ("postcard",)
+    for count in counts:
         for op in ("build", "vector", "scan", "lookup", "page", "serialize_page"):
-            for codec in ("json", "general", "compact"):
+            for codec in codecs:
                 yield "index", count, op, codec
         yield "index", count, "lookup", "decoded"
 
@@ -197,7 +203,7 @@ def single_cases():
                     yield ownership, "1", f"{mode}_{index}", codec
 
 
-def expected_cases(sizes):
+def expected_cases(sizes, *, legacy=False):
     for rows in sizes:
         for codec in CODECS:
             for ownership in OWNERS:
@@ -209,6 +215,9 @@ def expected_cases(sizes):
         yield "borrow", rows, "write", "copy_frame"
         yield "owned", rows, "read", "clone_rows"
         yield "scan", rows, "quantity", "json"
+        if not legacy:
+            yield "scan", rows, "quantity", "json_stream"
+            yield "scan", rows, "quantity", "postcard"
         yield "scan", rows, "quantity", "columnar"
         for action in ("unchanged", "one_changed", "all_changed"):
             if action == "all_changed" and rows == "1":
@@ -217,7 +226,7 @@ def expected_cases(sizes):
                 yield "update", rows, action, codec
 
 
-def load_samples(path):
+def load_samples(path, *, allow_legacy=False):
     data = defaultdict(lambda: defaultdict(list))
     sizes = {}
     with gzip.open(path, "rt", encoding="ascii", newline="") as f:
@@ -242,6 +251,7 @@ def load_samples(path):
     counts = {key[1] for key in data}
     sweep = all(key[0] == "update" for key in data)
     quick = counts == {"200"} and not sweep
+    legacy = ()
     if all(key[0] == "columns" for key in data):
         cases = column_cases()
     elif all(key[0] == "validation" for key in data):
@@ -250,6 +260,7 @@ def load_samples(path):
         cases = transport_cases()
     elif all(key[0] == "index" for key in data):
         cases = index_cases()
+        legacy = index_cases(legacy=True)
     elif all(key[0] == "pages" for key in data):
         cases = page_cases()
     elif all(key[0] == "exclusive" for key in data):
@@ -264,9 +275,12 @@ def load_samples(path):
         cases = sweep_cases()
     elif quick or counts == {"1", "16", "200", "4096"}:
         cases = expected_cases(counts)
+        legacy = expected_cases(counts, legacy=True)
     else:
         raise ValueError("unexpected page sizes")
-    if set(data) != set(cases):
+    # Only complete historical grids can be replayed. A new run always
+    # requires all current controls, even if all of one codec went missing.
+    if data.keys() != set(cases) and not (allow_legacy and data.keys() == set(legacy)):
         raise ValueError("missing or unexpected case")
     for key, trials in data.items():
         if key[0] == "columns" and key[3] not in ("json", "postcard", "general"):
@@ -304,6 +318,10 @@ def load_samples(path):
         if key[0] == "validation" and key[3] not in ("json", "postcard"):
             if sizes[key] != sizes[(*key[:3], "general")]:
                 raise ValueError("validation paths read different General frames")
+        if key[0] == "scan":
+            codec = key[3].removesuffix("_stream")
+            if sizes[key] != sizes[("borrow", key[1], "read", codec)]:
+                raise ValueError("scan input size differs from the full batch")
         if key[0] == "index" and key[3] != "decoded":
             page = key[2] in ("page", "serialize_page")
             full = sizes[("index", key[1], "build", key[3])]
@@ -311,7 +329,7 @@ def load_samples(path):
             if (
                 sizes[key] != target
                 or target > full
-                or (int(key[1]) <= 16 and full != target)
+                or (page and (int(key[1]) <= 16) != (full == target))
             ):
                 raise ValueError("inconsistent index frame size")
         if key[2].startswith("direct_"):
@@ -350,9 +368,9 @@ class ProcessTimes:
     counts: dict
 
 
-def process_times(path, *, seen=None):
+def process_times(path, *, seen=None, allow_legacy=False):
     """Check raw samples and retain each process's integer batch timings."""
-    data, sizes = load_samples(path)
+    data, sizes = load_samples(path, allow_legacy=allow_legacy)
     trials = set(next(iter(data.values())))
     if trials != set(range(1, len(trials) + 1)):
         raise ValueError("missing run")
@@ -528,7 +546,9 @@ def csv_text(rows):
 
 def verified_study(folder, *, seen=None):
     times = process_times(
-        folder / "samples.csv.gz", seen=set() if seen is None else seen
+        folder / "samples.csv.gz",
+        seen=set() if seen is None else seen,
+        allow_legacy=True,
     )
     rows = list(summarize_times(times))
     if csv_text(rows) != (folder / "summary.csv").read_text(encoding="ascii"):

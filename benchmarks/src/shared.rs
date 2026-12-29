@@ -14,7 +14,7 @@ macro_rules! item {
             #[field(id=4,max_len=8)] location:$location,
             #[field(id=5)] on_hand:f64,
             #[field(id=6)] ordered:Option<f64>,
-            #[field(id=7)] quantity:i32,
+            #[field(id=7)] pub(super) quantity:i32,
             #[field(id=8)] reserved:f64,
             #[field(id=9)] pub(super) secondary:f64,
             #[field(id=10)] lead_days:u16,

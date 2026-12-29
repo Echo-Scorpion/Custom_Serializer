@@ -24,7 +24,7 @@ DESCRIPTIONS = {
     "revisions": "Compare revision messages from ordinary records and prepared inputs with the same changed positions.",
     "index": "Lookup reads one record from the indexed input. Page and serialize page return the last 16 records or fewer. Bytes show the input for lookup and the output for pages.",
     "update": "JSON and Postcard send full replacements. Known deltas begin with a list of changed positions.",
-    "scan": "Aggregate quantities without materializing all rows. This test has no Postcard control.",
+    "scan": "Sum quantities from the full input. JSON projects one field. Streaming JSON avoids a vector. Postcard walks borrowed records. Columnar validates every column. Older studies only include the original JSON control.",
     "inline": "Inline strings use a fixed capacity. Keep these results separate from heap-owned and borrowed text.",
     "owned": "Read allocates owned strings. Refresh can reuse existing storage.",
     "borrow": "Decoded text borrows from the original frame. Write and reuse have different allocation costs.",
@@ -59,6 +59,8 @@ def controls(keys, key):
     yield "JSON", (*key[:3], "json")
     if (*key[:3], "postcard") in keys:
         yield "Postcard", (*key[:3], "postcard")
+    if scope == "scan" and (*key[:3], "json_stream") in keys:
+        yield "Streaming JSON", (*key[:3], "json_stream")
     if scope == "columns" and variant not in ("general", "columnar"):
         yield "Columnar from rows", bench.row_writer(key)
     if scope == "approval" and task.startswith("adjust_"):

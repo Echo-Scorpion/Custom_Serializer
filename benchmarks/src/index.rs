@@ -1,6 +1,7 @@
 //! Matched repeated reads from an immutable, already-authorized batch.
 //! This JSON index is a benchmark control over the generated compact array.
 mod columns;
+mod postcard_rows;
 mod shared;
 mod validation;
 use custom_serializer::{Compact, General};
@@ -59,6 +60,51 @@ impl<'a> JsonIndex<'a> {
     }
 }
 
+fn decode_postcard_exact<'a, T: serde::Deserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<T, &'static str> {
+    let (value, rest) = postcard::take_from_bytes(bytes).map_err(|_| "invalid value")?;
+    rest.is_empty().then_some(value).ok_or("trailing bytes")
+}
+
+struct PostIndex<'a> {
+    input: &'a [u8],
+    start: u32,
+    ends: Vec<u32>,
+}
+
+impl<'a> PostIndex<'a> {
+    fn open(input: &'a [u8], n: usize) -> Result<Self, &'static str> {
+        // As for JSON, reserve only the known fixture count.
+        let mut ends = Vec::with_capacity(n);
+        let (start, _) = postcard_rows::walk(input, n, |end, _| ends.push(end))?;
+        Ok(Self { input, start, ends })
+    }
+
+    fn span(&self, range: Range<usize>) -> &'a [u8] {
+        assert!(!range.is_empty());
+        let begin = if range.start == 0 {
+            self.start
+        } else {
+            self.ends[range.start - 1]
+        };
+        &self.input[begin as usize..self.ends[range.end - 1] as usize]
+    }
+
+    fn get(&self, i: usize) -> Item<'a> {
+        decode_postcard_exact(self.span(i..i + 1)).unwrap()
+    }
+
+    fn page(&self, range: Range<usize>, out: &mut Vec<u8>) {
+        // A new sequence count can take fewer bytes than the source count.
+        let mut prefix = [0; 10];
+        let count = postcard::to_slice(&range.len(), &mut prefix).unwrap();
+        out.clear();
+        out.extend_from_slice(count);
+        out.extend_from_slice(self.span(range));
+    }
+}
+
 fn positions(n: usize) -> impl FnMut() -> usize {
     let mut i = 0;
     move || {
@@ -90,6 +136,29 @@ fn measure(study: &Study, n: usize) {
     for (i, expected) in rows.iter().enumerate() {
         assert_eq!(j.get(i), *expected);
     }
+    let post = postcard::to_allocvec(&rows).unwrap();
+    let raw = post.as_slice();
+    let post_index = PostIndex::open(raw, n).unwrap();
+    assert_eq!(postcard_rows::walk(raw, n, |_, _| {}).unwrap().1, *last);
+    assert_eq!(decode_postcard_exact::<Vec<Item>>(raw).unwrap(), rows);
+    for (i, expected) in rows.iter().enumerate() {
+        assert_eq!(post_index.get(i), *expected);
+    }
+    let mut next_post = positions(n);
+    let post_expected = postcard::to_allocvec(&rows[page.clone()]).unwrap();
+    let mut post_copy = Vec::with_capacity(post_expected.len());
+    let mut post_write = vec![0; post_expected.len()];
+    post_index.page(page.clone(), &mut post_copy);
+    assert_eq!(post_copy, post_expected);
+    assert_eq!(
+        postcard::to_slice(&rows[page.clone()], &mut post_write).unwrap(),
+        post_expected
+    );
+    assert_eq!(
+        decode_postcard_exact::<Vec<Item>>(&post_copy).unwrap(),
+        rows[page.clone()]
+    );
+
     let mut cached = positions(n);
     let mut next = positions(n);
     let mut build = vec![case("json", bytes.len(), || {
@@ -119,6 +188,25 @@ fn measure(study: &Study, n: usize) {
         serde_json::to_writer(&mut serialized, black_box(&rows[page.clone()])).unwrap();
         black_box(serialized.as_slice());
     })];
+
+    build.push(case("postcard", raw.len(), || {
+        PostIndex::open(black_box(raw), n).unwrap()
+    }));
+    vector.push(case("postcard", raw.len(), || {
+        decode_postcard_exact::<Vec<Item>>(black_box(raw)).unwrap()
+    }));
+    scan.push(case("postcard", raw.len(), || {
+        postcard_rows::walk(black_box(raw), n, |_, _| {}).unwrap().1
+    }));
+    lookup.push(case("postcard", raw.len(), || post_index.get(next_post())));
+    copy.push(case("postcard", post_expected.len(), || {
+        post_index.page(black_box(page.clone()), &mut post_copy);
+        black_box(post_copy.as_slice());
+    }));
+    write.push(case("postcard", post_expected.len(), || {
+        let bytes = postcard::to_slice(black_box(&rows[page.clone()]), &mut post_write).unwrap();
+        black_box(bytes);
+    }));
 
     macro_rules! add {
         ($name:literal,$codec:ident,$frame:ident,$index:ident) => {
@@ -200,7 +288,7 @@ fn main() {
         }
         return;
     }
-    for n in [1, 16, 200, 4096] {
+    for n in [1, 16, 200, 500, 4096] {
         measure(&study, n);
     }
 }
@@ -210,4 +298,34 @@ fn checked_indices_and_decoded_rows_agree() {
     for n in [1, 16, 200] {
         measure(&Study::new(true, false), n);
     }
+}
+
+#[test]
+fn postcard_pages_keep_the_count_prefix_and_order() {
+    let input = source(257);
+    let rows = project(&input);
+    let bytes = postcard::to_allocvec(&rows).unwrap();
+    let index = PostIndex::open(&bytes, rows.len()).unwrap();
+    let mut out = Vec::new();
+    for range in [0..1, 1..128, 1..129, 129..257, 256..257, 0..257] {
+        index.page(range.clone(), &mut out);
+        assert_eq!(out, postcard::to_allocvec(&rows[range]).unwrap());
+    }
+    for i in [0, 1, 127, 128, 256] {
+        assert_eq!(index.get(i), rows[i]);
+    }
+}
+
+#[test]
+fn postcard_index_requires_complete_rows_and_exact_eof() {
+    let input = source(4);
+    let rows = project(&input);
+    let mut bytes = postcard::to_allocvec(&rows).unwrap();
+    assert!(PostIndex::open(&bytes, 3).is_err());
+    for i in 0..bytes.len() {
+        assert!(PostIndex::open(&bytes[..i], 4).is_err());
+    }
+    bytes.push(0);
+    assert!(PostIndex::open(&bytes, 4).is_err());
+    assert!(decode_postcard_exact::<Vec<Item>>(&bytes).is_err());
 }

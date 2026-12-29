@@ -1,4 +1,5 @@
 //! Batch, scan and update timings. Use the release profile.
+mod postcard_rows;
 #[cfg(test)]
 mod serde_tests;
 mod shared;
@@ -11,6 +12,43 @@ use std::hint::black_box;
 #[derive(Deserialize)]
 struct Quantity {
     quantity: i32,
+}
+
+// Keep the original projected Vec as a control. This visitor requests
+// the same field and folds it without retaining a second copy of the page.
+fn json_total(input: &[u8], expected: usize) -> Result<i64, &'static str> {
+    use serde::de::{Deserializer, SeqAccess, Visitor};
+    struct Total;
+    impl<'de> Visitor<'de> for Total {
+        type Value = (usize, i64);
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("an array of inventory rows")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
+            let mut count = 0;
+            let mut total = 0;
+            while let Some(row) = rows.next_element::<Quantity>()? {
+                total += i64::from(row.quantity);
+                count += 1;
+            }
+            Ok((count, total))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(input);
+    let (count, total) = de.deserialize_seq(Total).map_err(|_| "invalid sequence")?;
+    de.end().map_err(|_| "trailing input")?;
+    (count == expected)
+        .then_some(total)
+        .ok_or("unexpected count")
+}
+
+fn post_total(input: &[u8], expected: usize) -> Result<i64, &'static str> {
+    let mut total = 0;
+    postcard_rows::walk(input, expected, |_, row| total += i64::from(row.quantity))?;
+    Ok(total)
 }
 
 fn buffer<'a>(
@@ -219,13 +257,24 @@ fn measure(study: &Study, n: usize) {
             })
             .sum::<i64>()
     };
-    assert_eq!(sum_json(), sum_column());
+    let post = postcard::to_allocvec(&rows).unwrap();
+    let sum_stream = || json_total(black_box(&json), n).unwrap();
+    let sum_post = || post_total(black_box(&post), n).unwrap();
+    let expected = rows
+        .iter()
+        .map(|item| i64::from(item.quantity))
+        .sum::<i64>();
+    for result in [sum_json(), sum_stream(), sum_post(), sum_column()] {
+        assert_eq!(result, expected);
+    }
     study.time(
         n,
         "scan",
         "quantity",
         vec![
             case("json", json.len(), sum_json),
+            case("json_stream", json.len(), sum_stream),
+            case("postcard", post.len(), sum_post),
             case("columnar", col.len(), sum_column),
         ],
     );
@@ -257,4 +306,25 @@ fn main() {
 fn all_batch_paths_agree_on_a_small_page() {
     // Exercise every setup assertion in normal CI without an optimized link.
     measure(&Study::new(true, false), 16);
+}
+
+#[test]
+fn projections_require_complete_sequences() {
+    let input = source(16);
+    let rows = project(&input);
+    let mut post = postcard::to_allocvec(&rows).unwrap();
+    let mut json = serde_json::to_vec(&rows).unwrap();
+    let expected = (0..16_i64).map(|n| n - 100).sum::<i64>();
+    assert_eq!(post_total(&post, 16).unwrap(), expected);
+    assert_eq!(json_total(&json, 16).unwrap(), expected);
+    assert!(post_total(&post, 15).is_err());
+    assert!(json_total(&json, 15).is_err());
+    assert!(post_total(&post[..post.len() - 1], 16).is_err());
+    assert!(json_total(&json[..json.len() - 1], 16).is_err());
+    post.push(0);
+    json.extend_from_slice(b"{}");
+    assert!(post_total(&post, 16).is_err());
+    assert!(json_total(&json, 16).is_err());
+    assert!(json_total(br#"[{"quantity":null}]"#, 1).is_err());
+    assert!(json_total(br#"[{"amount":10}]"#, 1).is_err());
 }
