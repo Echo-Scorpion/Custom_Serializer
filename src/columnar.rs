@@ -143,13 +143,25 @@ impl<'a> Directory<'a> {
     }
 
     #[inline]
-    fn next(&mut self) -> Result<&'a [u8]> {
+    fn next_checked(&mut self, field: Field, count: usize) -> Result<&'a [u8]> {
         let end = word(&mut self.offsets)? as usize;
         let col = self
             .data
             .get(self.start..end)
             .ok_or(Error::Invalid("column offset"))?;
         self.start = end;
+        let minimum = crate::wire::minimum_cell::<COLUMNAR>(field)
+            .checked_mul(count)
+            .ok_or(Error::Capacity)?;
+        if col.len() < minimum {
+            return Err(Error::Truncated);
+        }
+        if field.mode == crate::Mode::Required
+            && field.kind.width().is_some()
+            && col.len() != minimum
+        {
+            return Err(Error::Invalid("column length"));
+        }
         Ok(col)
     }
 }
@@ -172,20 +184,7 @@ pub(crate) fn split(data: &[u8], schema: Schema, count: usize) -> Result<Vec<&[u
     let mut directory = Directory::new(data, fields.len())?;
     let mut out = Vec::with_capacity(fields.len());
     for field in fields {
-        let col = directory.next()?;
-        let minimum = crate::wire::minimum_cell::<COLUMNAR>(*field)
-            .checked_mul(count)
-            .ok_or(Error::Capacity)?;
-        if col.len() < minimum {
-            return Err(Error::Truncated);
-        }
-        if field.mode == crate::Mode::Required
-            && field.kind.width().is_some()
-            && col.len() != minimum
-        {
-            return Err(Error::Invalid("column length"));
-        }
-        out.push(col);
+        out.push(directory.next_checked(*field, count)?);
     }
     Ok(out)
 }
@@ -197,12 +196,26 @@ pub(crate) fn decode<'a, R: Record<'a>, const REUSE: bool>(
     source: Schema,
     rows: &mut Vec<R>,
 ) -> Result<()> {
-    let mut cols = split(data, source, count)?;
+    // Check every column before charging row storage or invoking a reader.
+    // Keep up to 16 cursors (256 bytes on a 64-bit target) on the stack.
+    let fields = source.fields;
+    let mut local = [&[][..]; 16];
+    let mut wide;
+    let cols = if let Some(slots) = local.get_mut(..fields.len()) {
+        let mut directory = Directory::new(data, fields.len())?;
+        for (slot, field) in slots.iter_mut().zip(fields) {
+            *slot = directory.next_checked(*field, count)?;
+        }
+        slots
+    } else {
+        wide = split(data, source, count)?;
+        wide.as_mut_slice()
+    };
     let mut unused = &[][..];
     let mut reader = crate::RowReader::<COLUMNAR> {
         row: &mut unused,
-        columns: &mut cols,
-        present: source.fields.len(),
+        columns: cols,
+        present: fields.len(),
         limits,
         index: 0,
     };

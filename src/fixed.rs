@@ -26,7 +26,7 @@ impl Fixed {
     ) -> Result<FixedIndex<'a, R>> {
         limits.frame(data.len())?;
         let width = const { R::SCHEMA.fixed_width() }?;
-        let count = wire::parse::<FIXED>(&mut data, R::SCHEMA, R::FIELD_BYTES, limits)?;
+        let count = wire::fixed_count(&mut data, R::SCHEMA, R::FIELD_BYTES, limits)?;
         if width.checked_mul(count) != Some(data.len()) {
             return Err(Error::Invalid("fixed payload length"));
         }

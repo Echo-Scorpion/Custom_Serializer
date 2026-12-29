@@ -13,6 +13,7 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 - Borrow checked header fragments and row runs for vectored output. Select consecutive rows in constant time in Rust and retain a unit-step Python range without expanding its positions.
 - Allow selected Python F64 fields to accept exactly representable integers in the interoperable range. The default remains strict. Use matching 0.3 packages for the optional native backend.
 - Generate a single TypeScript object literal when every property is required or nullable. Regenerate the TypeScript module to use it. Records with optional fields still omit absent keys.
+- Avoid allocating a temporary vector of column cursors for typed Rust batches up to 16 fields. Retained views still own their directories. General, Compact and Columnar reads can also use constant schema widths in the optimized header check.
 - Decode dynamic General and Compact records of up to 16 fields with inline scratch storage in Rust. The row storage limit still applies to every nonempty frame.
 - Reduce conversion and allocation on checked TypeScript reads and writes. Generated row constructors now consume checked fields in every layout. Existing generated clients can still use the same schema templates.
 - Opt into a one-stream TypeScript receiver that recognizes an identical complete reply and protects retained rows and byte fields. Delta replay remains invalid.

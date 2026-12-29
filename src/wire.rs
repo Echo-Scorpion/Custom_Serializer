@@ -422,6 +422,20 @@ pub(crate) fn flag([b]: [u8; 1]) -> Result<Value<'static>> {
     }
 }
 
+// Inlining the header regressed fresh Fixed batches in both studies.
+// Share the same checks through one out-of-line call for this layout.
+#[cfg_attr(not(debug_assertions), inline(never))]
+pub(crate) fn fixed_count(
+    data: &mut &[u8],
+    schema: Schema,
+    cached: &[[u8; 12]],
+    limits: Limits,
+) -> Result<usize> {
+    parse::<FIXED>(data, schema, cached, limits)
+}
+
+// In a typed reader the field count and descriptor prefix can be constants.
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn parse<const L: u8>(
     data: &mut &[u8],
     schema: Schema,
@@ -485,7 +499,11 @@ pub(crate) fn payload<'a, R: Record<'a>, const L: u8>(
 ) -> Result<(usize, &'a [u8])> {
     limits.frame(data.len())?;
     R::VALIDATION?;
-    let count = parse::<L>(&mut data, source, R::FIELD_BYTES, limits)?;
+    let count = if L == FIXED {
+        fixed_count(&mut data, source, R::FIELD_BYTES, limits)?
+    } else {
+        parse::<L>(&mut data, source, R::FIELD_BYTES, limits)?
+    };
     limits.check(count, R::SCHEMA.fields.len())?;
     // Compatible reads may have a shorter descriptor prefix. Exact reads
     // can use a compile-time constant for the width or minimum.

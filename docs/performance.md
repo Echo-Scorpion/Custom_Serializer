@@ -18,6 +18,26 @@ For index tests, the size selector refers to source rows. A lookup returns one r
 
 Use another `--pair` for each nonoverlapping Rust study. Timings from different releases remain historical evidence. Run both sides on the same machine, compiler and revision to measure a new release. The report rejects mismatched trial counts, different payload sizes, edited summaries, repeated samples and overlapping workload groups. It cannot verify which compiler, machine or binary produced a CSV. The pilot uses a different measurement format and has [its own verifier](pilot.md).
 
+## Reading small batches
+
+The typed readers check the same frame header, schema descriptors and limits on every call. In release builds the header check can use the record's compile-time field count. A Columnar batch keeps up to 16 column cursors in a local array, which occupies 256 bytes on a 64-bit target. Wider batches and retained column views still use a vector. Before converting the first record, the reader checks all directory entries, minimum column lengths and exact lengths for required scalars. Owned fields can still allocate. The row storage and field limits are unchanged.
+
+Two private experiments compared the same readers with the earlier implementation on synthetic records with 15 fields. Each study used ten processes and 31 timed batches per case after six warmups. The batch clock covered 96 calls at one row, eight at 16 rows and one at larger sizes. One-row Columnar batches improved by 1.54× and 1.52× at the median across fresh and reused destinations and three text ownership models. With 500 rows the gains were 1.04× and 1.05×. The improvement shrank as decoding fields accounted for more of the work.
+
+The combined experiment improved paired medians in 29 of 30 Columnar cases across both studies, and improved both the median and p95 in 25. A 4,096-row borrowed refresh measured 1.04× in the first study and 0.98× in the second. Four cases cleared 10× for both measures against JSON and none did so against Postcard. These measurements compare isolated candidate code in the same executable. Code generation and the size of each consumer can change after integration. Inlining may increase executable size, especially for programs with many record types. For release numbers, build each consumer with its normal feature set and run the `--single` and batch studies twice. Compare like ownership, batch size and allocation policy in the [paired report](#inspect-two-studies-together).
+
+For a borrowed Columnar refresh, the same input bytes were used by both implementations. Each pair below gives the first and second study. Latencies are microseconds per call in the combined candidate. Gains are relative to the earlier Columnar implementation.
+
+| Rows | Frame bytes | Median µs | p95 µs | Median gain | p95 gain |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 357 | 0.293 / 0.189 | 0.346 / 0.306 | 1.64× / 1.70× | 1.60× / 1.61× |
+| 16 | 1,958 | 2.46 / 1.98 | 3.44 / 2.41 | 1.09× / 1.09× | 1.09× / 1.17× |
+| 200 | 21,427 | 33.8 / 25.4 | 49.15 / 38.6 | 1.04× / 1.03× | 0.97× / 1.04× |
+| 500 | 53,178 | 91.1 / 66.05 | 116.2 / 97.25 | 1.01× / 1.03× | 1.03× / 1.03× |
+| 4,096 | 433,730 | 664.6 / 502.35 | 880.35 / 642.85 | 1.04× / 0.98× | 0.99× / 0.98× |
+
+Forcing the header check into every typed reader had mixed results. On its own, it improved both measures in both studies on 15 of 30 General, 10 of 30 Compact, 11 of 30 Columnar and 8 of 30 Fixed cases. Fresh Fixed reads with inline text lost every paired median at 200 rows (33,804 bytes) in both studies. At 500 rows (84,204 bytes), the ratios were 0.940× / 0.950× at the median and 0.968× / 0.965× at p95. Fixed therefore keeps a separate call to the same check. This experiment isolates the compilation choice, without identifying a specific processor-level cause.
+
 ## Checking a Rust refresh
 
 The change sweep measures when sending fewer rows beats sending a full replacement. A stricter test gives every writer the same complete, sorted change list and every receiver the same approval policy. To run that comparison from the source workspace, choose two unused folders and a new report file.
