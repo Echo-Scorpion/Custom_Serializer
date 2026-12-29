@@ -5,6 +5,7 @@ import gzip
 import io
 import json
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -160,6 +161,36 @@ def repack(root, header, records):
     return folders
 
 
+def save_pilot_archive(path, info, header, rows, compute):
+    path.mkdir()
+    data = path / "samples.csv.gz"
+    with gzip.open(data, "wt", encoding="ascii", newline="") as out:
+        csv.writer(out).writerows([header, *rows])
+    design = info["design"]
+    info = dict(
+        dict(
+            arch="x86_64",
+            platform="Test",
+            version="0.3.0",
+            python="3.13",
+            rustc="1.93",
+            node="v24",
+            profile="release",
+            warmups=4,
+            packages=design["native"],
+            clients="a" * 64 if design["native"] else None,
+            extra={"orjson": "3", "msgspec": "1"} if design["fast"] else {},
+        ),
+        **info,
+        sample_sha256=pilot_results.checksum(data),
+    )
+    (path / "study.json").write_text(json.dumps(info), encoding="ascii")
+    (path / "summary.csv").write_bytes(
+        pilot_results.summary_bytes(compute(rows, **info["design"]))
+    )
+    return path
+
+
 class PilotEvidence(unittest.TestCase):
     def test_paired_gain_rejects_repeated_samples_or_a_different_machine(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,6 +246,55 @@ class PilotEvidence(unittest.TestCase):
             (1, 0, "empty", 0, "pipe", i, 0, 0, 0, 2, 0, 0, 5) for i in range(3)
         )
         return rows
+
+    def test_pilot_report_uses_unrounded_paired_samples_and_exact_controls(self):
+        from tools import report
+
+        design = dict(runs=1, samples=3, native=False, fast=False)
+
+        def archive(folder, ns):
+            rows = []
+            for row in self.samples():
+                if row[4] == "json":
+                    row = (*row[:-1], ns)
+                elif row[4] == "general":
+                    row = (*row[:-1], 100000 if row[5] < 2 else 200000)
+                elif row[4] == "json-basic":
+                    row = (*row[:-1], 50000)
+                rows.append(row)
+            return save_pilot_archive(
+                folder,
+                dict(design=design),
+                pilot_results.HEADER,
+                rows,
+                pilot_results.summarize,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a = archive(Path(tmp) / "a", 1000000)
+            b = archive(Path(tmp) / "b", 999999)
+            (panel,) = report.pilot_pairs([(a, b)])
+            self.assertEqual(len(panel["rows"]), len(pilot_results.scenarios()))
+            self.assertEqual(panel["runs"], 1)
+            self.assertEqual(panel["samples"], 3)
+            row = panel["rows"][0]
+            self.assertEqual(row["values"], [[100000, 200000, 200]] * 2)
+            best = row["controls"]["Fastest checked JSON"]
+            self.assertEqual(best[0]["pass"], [True, False])
+            self.assertEqual(best[1]["pass"], [False, False])
+            self.assertEqual(best[1]["gain"], [9.99999, 4.999995])
+            self.assertEqual(best[0]["runs"], [1, 0])
+            self.assertEqual(best[0]["residual_ns"], 99996)
+            self.assertEqual(best[1]["within_budget"], 1)
+            self.assertEqual(row["controls"]["json-basic"][0]["within_budget"], 0)
+            self.assertEqual(panel["pipe_ns"], [5, 5])
+            self.assertIn("portable", panel["note"])
+            self.assertEqual(row["controls"]["json-basic"][0]["gain"], [0.5, 0.25])
+            with self.assertRaisesRegex(ValueError, "same samples"):
+                report.pilot_pairs([(a, a)])
+            (b / "summary.csv").write_text("bad", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "summary does not match"):
+                report.pilot_pairs([(a, b)])
 
     def test_repacked_pilot_cannot_count_twice(self):
         design = dict(runs=1, samples=3, native=False, fast=False)
@@ -352,16 +432,23 @@ class RefreshEvidence(unittest.TestCase):
             self.assertEqual(by_case[500, task, "js-json"]["changes"], 0)
         self.assertEqual(by_case[500, "all.scan", "py-json"]["changes"], 500)
 
-    def test_trusted_and_checked_writers_keep_the_same_wire_and_separate_scores(self):
+    @classmethod
+    def checked_observations(cls):
         from tools import refresh_results as study
 
-        rows = self.observations()
+        rows = cls.observations()
         for row in rows.copy():
             if study.encoding(row[3]) in ("json", "msgpack", "v8"):
                 other = row.copy()
                 other[3] += ".checked"
                 other[10] *= 20
                 rows.append(other)
+        return rows
+
+    def test_trusted_and_checked_writers_keep_the_same_wire_and_separate_scores(self):
+        from tools import refresh_results as study
+
+        rows = self.checked_observations()
 
         def report():
             return study.summarize_checked(
@@ -593,7 +680,8 @@ class ColumnEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same samples"):
             report(records)
 
-    def test_checked_columns_require_both_controls_on_both_hosts(self):
+    @staticmethod
+    def checked_observations():
         from tools import column_results as study
 
         rows = []
@@ -603,6 +691,12 @@ class ColumnEvidence(unittest.TestCase):
             rows.append([1, n, task, route, 0, size, 123, 800, 9 if control else 1])
             if control:
                 rows.append([1, n, task, route + ".checked", 0, size, 123, 800, 10])
+        return rows
+
+    def test_checked_columns_require_both_controls_on_both_hosts(self):
+        from tools import column_results as study
+
+        rows = self.checked_observations()
 
         def report():
             return study.summarize_checked(
@@ -801,9 +895,8 @@ class ForwardingEvidence(unittest.TestCase):
 
 
 class BatchingEvidence(unittest.TestCase):
-    def test_comparisons_separate_batching_and_codec_effects(self):
-        from tools import batch_results
-
+    @staticmethod
+    def observations():
         rows = []
         for count, initial, width in (
             (1, 1, 1),
@@ -835,6 +928,13 @@ class BatchingEvidence(unittest.TestCase):
                             total,
                         )
                     )
+
+        return rows
+
+    def test_comparisons_separate_batching_and_codec_effects(self):
+        from tools import batch_results
+
+        rows = self.observations()
 
         def report(data):
             return batch_results.summarize(
@@ -872,6 +972,256 @@ class BatchingEvidence(unittest.TestCase):
             changed[index] = value
             with self.subTest(index=index), self.assertRaises(ValueError):
                 report([tuple(changed), *rows[1:]])
+
+
+class ClientReport(unittest.TestCase):
+    @staticmethod
+    def archive(path, study, rows, scale):
+        from tools import batch_results
+
+        if study == "batch":
+            header, compute = batch_results.HEADER, batch_results.summarize
+            design = dict(native=True, fast=False, runs=1, samples=3)
+            info = dict(study=study, design=design)
+        else:
+            results, files, compute = pilot_results.ARCHIVES[study]
+            header = results.HEADER
+            single = study == "columns-v3"
+            design = dict(
+                native=True,
+                fast=True,
+                runs=1 if single else 2,
+                samples=1 if single else 3,
+            )
+            info = dict(
+                study=study,
+                design=design,
+                inputs={key: "a" * 64 for key in files(True)},
+            )
+        scaled = [
+            tuple(
+                value * scale if field == "ns" or field.endswith("_ns") else value
+                for value, field in zip(row, header, strict=True)
+            )
+            for row in rows
+        ]
+        return save_pilot_archive(path, info, header, scaled, compute)
+
+    def pair(self, root, study, records):
+        return tuple(
+            self.archive(root / f"{study}-{i}", study, records, i) for i in (1, 3)
+        )
+
+    def test_pilot_command_validates_the_pair_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b = self.pair(root, "batch", BatchingEvidence.observations())
+            output = root / "pass.html"
+            args = [
+                sys.executable,
+                "-B",
+                "-S",
+                package.ROOT / "tools/report.py",
+                "--pilot-pair",
+                a,
+                b,
+                "--output",
+            ]
+            subprocess.run([*args, output], cwd=root, check=True, capture_output=True)
+            body = output.read_text(encoding="utf8")
+            self.assertIn('"title":"Paging"', body)
+            self.assertNotIn(root.name, body)
+            self.assertNotIn("sample_sha256", body)
+            info = pilot_results.metadata(b)
+            info["design"]["runs"] += 1
+            (b / "study.json").write_text(json.dumps(info), encoding="ascii")
+            failure = root / "invalid.html"
+            run = subprocess.run([*args, failure], cwd=root, capture_output=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(b"different designs", run.stderr)
+            self.assertFalse(failure.exists())
+
+    def test_batch_forwarding_and_columns_share_no_unmatched_control(self):
+        from tools import report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            groups = report.pilot_pairs(
+                [
+                    self.pair(root, "batch", BatchingEvidence.observations()),
+                    self.pair(root, "forward", ForwardingEvidence().fixture()),
+                    self.pair(
+                        root, "columns-v3", ColumnEvidence.checked_observations()
+                    ),
+                ]
+            )
+        panels = {group["title"]: group for group in groups}
+        self.assertEqual(len(panels), 5)
+        self.assertIn("trust", panels["Forwarding · Python"]["note"])
+        self.assertIn(".checked", panels["Column writers · Python"]["note"])
+        self.assertTrue(all(group["quick"] for group in groups))
+        split = next(
+            r for r in panels["Paging"]["rows"] if r["task"] == "First 16, then 184"
+        )
+        self.assertIn("native", panels["Paging"]["note"])
+        self.assertEqual(split["values"][0], [10, 10, 20472])
+        item = next(
+            r
+            for r in panels["Forwarding · Python"]["rows"]
+            if r["variant"] == "native-compact" and r["task"] == "stock.window"
+        )
+        self.assertEqual(item["controls"]["Fastest matched"][0]["gain"], [12, 6])
+        self.assertNotIn("js-json", item["controls"])
+        for group in ("Python", "TypeScript"):
+            for r in panels["Column writers · " + group]["rows"]:
+                self.assertFalse(r["variant"].endswith("copy"))
+                controls = r["controls"]
+                self.assertEqual(controls["Fastest matched"][1]["gain"], [9, 9])
+                self.assertEqual(controls["Checked writers"][1]["gain"], [10, 10])
+                self.assertEqual("js-v8" in controls, group == "TypeScript")
+
+    def test_unscored_clocks_cannot_hide_replayed_processes(self):
+        from tools import batch_results, column_results, refresh_results
+
+        def duplicated(summarize, records, modified, **design):
+            seen = set()
+            summarize(records, seen=seen, **design)
+            with (
+                self.subTest(study=summarize),
+                self.assertRaisesRegex(ValueError, "same samples"),
+            ):
+                summarize(modified, seen=seen, **design)
+
+        rows = PilotEvidence().samples()
+        duplicated(
+            pilot_results.summarize,
+            rows,
+            [(*row[:-1], 8 if row[4] == "pipe" else row[-1]) for row in rows],
+            native=False,
+            fast=False,
+            runs=1,
+            samples=3,
+        )
+        rows = BatchingEvidence.observations()
+        duplicated(
+            batch_results.summarize,
+            rows,
+            [(*row[:-3], 5, *row[-2:]) for row in rows],
+            native=True,
+            fast=False,
+            runs=1,
+            samples=3,
+        )
+        rows = ColumnEvidence.checked_observations()
+        duplicated(
+            column_results.summarize_checked,
+            rows,
+            [(*r[:-1], r[-1] + int(r[3].endswith("copy"))) for r in rows],
+            native=True,
+            fast=True,
+            runs=1,
+            samples=1,
+        )
+        rows = RefreshEvidence.observations()
+        # Every combined update replays, even though the components changed.
+        duplicated(
+            refresh_results.summarize,
+            rows,
+            [(*r[:-3], r[-3] + 1, r[-2] - 1, r[-1] + 1) for r in rows],
+            native=True,
+            fast=True,
+            runs=2,
+            samples=3,
+        )
+
+    def test_matching_profiles_must_still_identify_the_measured_build(self):
+        from tools import report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = self.pair(Path(tmp), "batch", BatchingEvidence.observations())
+            metadata = [pilot_results.metadata(p) for p in pair]
+            for field in (
+                "arch",
+                "python",
+                "node",
+                "rustc",
+                "platform",
+                "profile",
+                "version",
+                "packages",
+                "clients",
+                "extra",
+                "warmups",
+            ):
+                with self.subTest(field=field):
+                    for path, info in zip(pair, metadata, strict=True):
+                        partial = {k: v for k, v in info.items() if k != field}
+                        (path / "study.json").write_text(
+                            json.dumps(partial), encoding="ascii"
+                        )
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        report.pilot_pairs([pair])
+
+    def test_legacy_archives_identify_the_source_policy_without_checked_writers(self):
+        from tools import report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            groups = report.pilot_pairs(
+                [
+                    self.pair(root, "columns", ColumnEvidence.fixture()),
+                    self.pair(root, "refresh", RefreshEvidence.observations()),
+                ]
+            )
+        self.assertEqual(len(groups), 11)
+        for panel in groups:
+            self.assertIn("trust", panel["note"])
+            self.assertNotIn(".checked", panel["note"])
+            self.assertNotIn("Checked writers", panel["rows"][0]["controls"])
+            if "First load" in panel["title"] or "Approval" in panel["title"]:
+                self.assertIn("exclude", panel["note"])
+
+    def test_refresh_stages_use_their_own_bytes_clocks_and_policy(self):
+        from tools import report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self.pair(
+                Path(tmp), "refresh-v2", RefreshEvidence.checked_observations()
+            )
+            panels = report.pilot_pairs([paths])
+        self.assertEqual(len(panels), 10)
+
+        def row(name):
+            p = next(g for g in panels if g["title"] == f"Refresh · {name} · Python")
+            return next(
+                r
+                for r in p["rows"]
+                if r["task"] == "one.adjust"
+                and r["n"] == 500
+                and r["variant"] == "native-general"
+            )
+
+        self.assertEqual(row("First load")["values"][0], [300, 300, 60040])
+        item = row("Approval")
+        self.assertEqual(item["values"][0], [3, 6, 128])
+        self.assertEqual(item["controls"]["Fastest matched"][0]["pass"], [True, False])
+        self.assertEqual(
+            row("Update writer")["controls"]["Checked writers"][1]["gain"], [20, 20]
+        )
+        self.assertEqual(row("Two deliveries")["values"][0], [453, 456, 60168])
+
+    def test_pilot_pair_rejects_a_different_but_internally_valid_payload(self):
+        from tools import report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = ColumnEvidence.checked_observations()
+            a = self.archive(root / "a", "columns-v3", records, 1)
+            for record in records:
+                record[6] += 1
+            b = self.archive(root / "b", "columns-v3", records, 3)
+            with self.assertRaisesRegex(ValueError, "different pilot"):
+                report.pilot_pairs([(a, b)])
 
 
 class ClientDistribution(unittest.TestCase):
@@ -1558,6 +1908,8 @@ class Distribution(unittest.TestCase):
         for name in ("batch.mjs", "sampling.mjs", "ranges.mjs"):
             self.assertIn(f"pilot/{name}", included)
         self.assertIn("docs/batching.md", included)
+        for name in ("report.py", "report.html", "pilot_report.py"):
+            self.assertIn(f"tools/{name}", included)
         for study in (
             "primary",
             "repeat",

@@ -189,10 +189,21 @@ Use only the Python standard library to verify both complete archives.
 
 ```sh
 python tools/pilot.py --compare docs/measurements/pilot-primary docs/measurements/pilot-repeat
+python tools/report.py --pilot-pair docs/measurements/pilot-primary docs/measurements/pilot-repeat --pilot-pair docs/measurements/batch-primary docs/measurements/batch-repeat --output target/clients.html
 ```
+
+Open the new HTML file locally. Choose **Inventory** to see the full request or **Paging** to include all requests for a range. Expand a row to inspect time, bytes and process counts for both studies. The report never overwrites a file.
+
+Use one `--pilot-pair A B` per study, including forwarding, Columnar or refresh. Add `--pair A B` for each Rust study. Both folders in a pair must have the same design, clients and runtime versions and contain independent samples. The report requires recorded runtime versions, build profile and client settings. It verifies the compressed samples, checks for reused process timings and rebuilds each summary. Changing an empty exchange or first-page time cannot make reused totals count twice. It includes only comparison data in the HTML. The bundled archives represent the releases in their own `study.json`. For current timings, run the corresponding commands twice with fresh output directories.
+
+The default control is the fastest matched path in each process, selected separately for median and p95. Basic JSON readers are available individually and skip record validation. Inventory, paging and forwarding JSON writers trust the source. Older Columnar and refresh archives include only trusted control writers. For newer archives, choose **Checked writers** or **Trusted writers** to isolate source validation. The first load and approval clocks exclude writing. Receivers still check their inputs. A dash for bytes means that eligible controls use different packet sizes. Select an individual control to see its bytes.
+
+Each gain uses the median of within-process ratios. The chart shows the smaller gain across studies. A row passes only if both studies reach 10× for both median and p95 before rounding. Debug profiles, single-process pilots and pilots with fewer than 20 samples per process are marked as quick checks.
 
 [Primary summary](measurements/pilot-primary/summary.csv) · [Primary setup](measurements/pilot-primary/study.json) · [Primary samples](measurements/pilot-primary/samples.csv.gz)
 
 [Repeat summary](measurements/pilot-repeat/summary.csv) · [Repeat setup](measurements/pilot-repeat/study.json) · [Repeat samples](measurements/pilot-repeat/samples.csv.gz)
+
+Expand an Inventory row for a sensitivity check. For each response, subtract only its writer and reader time. The report compares the median of what remains in each process with one tenth of the selected control’s median. This estimates whether changing only the codec could suffice if everything else stayed fixed. The empty exchange is a separate measurement. These figures cannot isolate a cause on their own.
 
 The reports include per-stage medians, paired gains over each JSON receiver mode and complete path p95. `vs_json` compares the same task. `vs_json_full` compares a patch against resending the page. The latter measures an update strategy. It is separate from the matched-format comparison.

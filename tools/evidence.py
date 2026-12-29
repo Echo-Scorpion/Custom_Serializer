@@ -37,6 +37,17 @@ def record_run(seen, series):
     seen.add(key)
 
 
+def paired_score(values, ratios):
+    """Judge exact process ratios before converting the display values to floats."""
+    gains = [typical(samples) for samples in ratios]
+    return {
+        "values": values,
+        "gain": list(map(float, gains)),
+        "pass": [x >= 10 for x in gains],
+        "runs": [sum(x >= 10 for x in result) for result in ratios],
+    }
+
+
 def writer_scores(result, ratio, controls, *, prefix="", score=True):
     """Keep trusted-source timing. Score validation and the fastest of either too."""
     checked = [c + ".checked" for c in controls]

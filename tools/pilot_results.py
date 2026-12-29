@@ -115,7 +115,7 @@ def size_key(n, task, k, name):
     return n, k, binary, patch
 
 
-def summarize(rows, *, runs, samples, native, fast, seen=None):
+def summarize(rows, *, runs, samples, native, fast, seen=None, timings=None):
     check_design(runs, samples, native, fast)
     choices = routes(native, fast)
     cases = scenarios()
@@ -164,7 +164,16 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
         raise ValueError("incomplete study")
     if seen is not None:
         for run in range(1, runs + 1):
-            record_run(seen, ((case, groups[run, *case].values()) for case in expected))
+            # Neither a fresh empty exchange nor a different stage breakdown
+            # makes a replay of the measured response times independent.
+            record_run(
+                seen,
+                (
+                    (case, [s[-1] for s in groups[run, *case].values()])
+                    for case in expected
+                    if case != PIPE and not case[-1].endswith("-basic")
+                ),
+            )
     stats = {}
     for key, group in groups.items():
         columns = tuple(zip(*group.values(), strict=True))
@@ -184,6 +193,11 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
     for n, task, k, name in sorted(expected):
         trial = [stats[(run, n, task, k, name)] for run in range(1, runs + 1)]
         size = sizes[size_key(n, task, k, name)]
+        if timings is not None:
+            timings[n, task, k, name] = {
+                "total": [v[-2:] for v in trial],
+                "residual": [v[-3] for v in trial],
+            }
 
         times = {
             label: f"{float(typical(column) / 1000):.4f}"
@@ -274,15 +288,22 @@ def metadata(folder):
     return json.loads((folder / "study.json").read_text(encoding="utf8"))
 
 
-def compare(first, second):
+def paired_metadata(first, second):
     a, b = metadata(first), metadata(second)
-    if a.pop("sample_sha256") == b.pop("sample_sha256"):
+    first_digest = a.pop("sample_sha256")
+    second_digest = b.pop("sample_sha256")
+    if first_digest == second_digest:
         raise ValueError("same samples cannot count twice")
     if a != b:
         raise ValueError("different designs, clients or runtime versions")
+    return dict(a, sample_sha256=first_digest), dict(b, sample_sha256=second_digest)
+
+
+def compare(first, second):
+    a, b = paired_metadata(first, second)
     seen = set()
-    left = verify(first, seen=seen)
-    right = verify(second, seen=seen)
+    left = verify(first, seen=seen, info=a)
+    right = verify(second, seen=seen, info=b)
     if a.get("study") == "batch":
         return batch_results.compare(left, right)
     if a.get("study") in ARCHIVES:
@@ -310,7 +331,7 @@ def compare(first, second):
     )
 
 
-def analyze(samples, info, seen=None):
+def analyze(samples, info, seen=None, *, timings=None):
     name = info.get("study", "inventory")
     design = info.get("design")
     if not isinstance(design, dict) or set(design) != {
@@ -334,17 +355,19 @@ def analyze(samples, info, seen=None):
         read_rows(samples, header),
         **design,
         seen=set() if seen is None else seen,
+        timings=timings,
     )
 
 
-def verify(directory, *, seen=None):
-    info = metadata(directory)
+def verify(directory, *, seen=None, timings=None, info=None):
+    if info is None:
+        info = metadata(directory)
     if checksum(directory / "samples.csv.gz") != info["sample_sha256"]:
         raise ValueError("inventory sample digest does not match")
     with gzip.open(
         directory / "samples.csv.gz", "rt", encoding="ascii", newline=""
     ) as f:
-        summary = analyze(f, info, seen)
+        summary = analyze(f, info, seen, timings=timings)
     if summary_bytes(summary) != (directory / "summary.csv").read_bytes():
         raise ValueError("summary does not match saved samples")
     n = len(summary) * info["design"]["runs"] * info["design"]["samples"]

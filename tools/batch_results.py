@@ -35,7 +35,7 @@ def routes(native, fast):
     return choices
 
 
-def summarize(rows, *, runs, samples, native, fast, seen=None):
+def summarize(rows, *, runs, samples, native, fast, seen=None, timings=None):
     check_design(runs, samples, native, fast)
     writers = routes(native, fast)
     expected = {(*case, name) for case in scenarios() for name in writers}
@@ -80,7 +80,12 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
     stats = {}
     for run in trials:
         if seen is not None:
-            record_run(seen, ((key, series[run, key].values()) for key in expected))
+            # Total is the scored clock. A different first-page timestamp
+            # cannot turn identical end-to-end observations into a repeat.
+            record_run(
+                seen,
+                ((key, [s[-1] for s in series[run, key].values()]) for key in expected),
+            )
         for key in expected:
             group = series[run, key]
             columns = tuple(zip(*group.values(), strict=True))
@@ -95,6 +100,8 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
         if calls < n and size >= sizes[n, n, name == "general"]:
             raise ValueError("grouped ranges should remove repeated headers")
         observed = [stats[run, key] for run in trials]
+        if timings is not None:
+            timings[key] = {"total": [v[-2:] for v in observed]}
         times = {
             label: f"{float(typical(values) / 1000):.4f}"
             for label, values in zip(

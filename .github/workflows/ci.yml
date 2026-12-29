@@ -107,7 +107,12 @@ jobs:
           python tools/bench.py --columns --runs 1 --output target/columns-smoke
           python tools/bench.py --verify target/columns-smoke
       - name: Render the offline comparison from verified samples
-        run: python tools/report.py --pair docs/measurements/pages-primary docs/measurements/pages-repeat --output target/pages.html
+        run: >-
+          python tools/report.py
+          --pair docs/measurements/pages-primary docs/measurements/pages-repeat
+          --pilot-pair docs/measurements/pilot-primary docs/measurements/pilot-repeat
+          --pilot-pair docs/measurements/batch-primary docs/measurements/batch-repeat
+          --output target/pages.html
       - run: python tools/interop.py --typecheck
       - name: Rehearse a portable distribution
         run: python tools/build.py --fast-json --browser chrome --output target/portable

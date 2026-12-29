@@ -119,7 +119,16 @@ def identity(n, task, route):
 
 
 def summarize(
-    rows, *, runs, samples, native, fast, seen=None, include_js=False, checked=False
+    rows,
+    *,
+    runs,
+    samples,
+    native,
+    fast,
+    seen=None,
+    include_js=False,
+    checked=False,
+    timings=None,
 ):
     check_design(runs, samples, native, fast)
     expected = list(cases(native, fast, include_js=include_js, checked=checked))
@@ -165,7 +174,8 @@ def summarize(
             times = sorted(series[run, case].values())
             if len(times) != samples:
                 raise ValueError("incomplete column study")
-            processes[runtime(case[-1])].append((case, times))
+            if case[-1] not in ("copy", "js-copy"):
+                processes[runtime(case[-1])].append((case, times))
             stats[run, *case] = typical(times), times[(95 * samples - 1) // 100]
         for process in processes.values():
             record_run(used, process)
@@ -177,6 +187,8 @@ def summarize(
         json_controls = ("js-json",) if js else JSON if fast else ("json",)
         ordinary = "js-columnar" if js else "py-columnar"
         times = [stats[i, n, task, route] for i in trials]
+        if timings is not None:
+            timings[n, task, route] = {"total": times}
 
         def ratios(names, part, operation=task):
             return [
@@ -241,7 +253,7 @@ def summarize(
     return [describe(*case) for case in expected]
 
 
-def summarize_clients(rows, *, runs, samples, native, fast, seen=None):
+def summarize_clients(rows, *, runs, samples, native, fast, seen=None, timings=None):
     return summarize(
         rows,
         runs=runs,
@@ -250,6 +262,7 @@ def summarize_clients(rows, *, runs, samples, native, fast, seen=None):
         fast=fast,
         seen=seen,
         include_js=True,
+        timings=timings,
     )
 
 

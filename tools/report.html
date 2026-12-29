@@ -159,7 +159,8 @@ function summary(row) {
   const met = [0, 1].map(i => refs.every(d => d.pass[i]));
   return { row, refs, gain, met, floor: Math.min(...gain) };
 }
-function inspector(values, ref, index, runs, samples) {
+function inspector(values, ref, index, panel, samples) {
+  const runs = panel.runs;
   const part = node("div");
   part.append(node("h3", index === 0 ? "Study A" : "Study B"));
   const table = node("table");
@@ -180,6 +181,13 @@ function inspector(values, ref, index, runs, samples) {
   part.append(table);
   if (samples) part.append(node("p", samples + " samples per process"));
   if (ref.runs) part.append(node("p", "Runs at 10× · median " + ref.runs[0] + "/" + runs + " · p95 " + ref.runs[1] + "/" + runs));
+  if (ref.residual_ns != null) {
+    part.append(node("p", "Removing write and read time from each response leaves " +
+      duration(ref.residual_ns) + " at the median. That would fit the 10× budget in " +
+      ref.within_budget + "/" + runs + " processes with all other costs fixed."));
+    part.append(node("p", "An empty exchange took " + duration(panel.pipe_ns[index]) +
+      " at the median. This separate measurement stays out of the calculation."));
+  }
   return part;
 }
 function draw() {
@@ -195,7 +203,9 @@ function draw() {
     " · p95 ≥ 10× in " + list.filter(x => x.met[1]).length;
   if (panel.quick) {
     byId("headline").textContent = "Quick check";
-    byId("subtitle").textContent = "11 samples per process · p95 is the maximum. Use full runs to assess the 10× target.";
+    byId("subtitle").textContent = panel.samples
+      ? panel.runs + " processes · " + panel.samples + " samples per process. Use full release runs to assess the 10× target."
+      : "11 samples per process · p95 is the maximum. Use full runs to assess the 10× target.";
   }
   const xs = list.flatMap(x => x.gain);
   const lo = Math.min(-.35, Math.floor(Math.min(...xs.map(x => Math.log10(x)))));
@@ -233,7 +243,7 @@ function draw() {
     group.addEventListener("toggle", () => {
       if (group.open && group.children.length === 1) {
         const detail = node("div", null, "bench samples");
-        row.values.forEach((values, i) => detail.append(inspector(values, refs[i], i, panel.runs, row.samples || panel.samples)));
+        row.values.forEach((values, i) => detail.append(inspector(values, refs[i], i, panel, row.samples || panel.samples)));
         group.append(detail);
       }
     });

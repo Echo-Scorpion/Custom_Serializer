@@ -1,4 +1,4 @@
-"""Build a standalone comparison from two or more verified Rust studies."""
+"""Build a standalone comparison from verified Rust and pilot study pairs."""
 
 import argparse
 import json
@@ -7,10 +7,12 @@ from pathlib import Path
 
 if __package__:
     from . import bench
-    from .evidence import typical
+    from .evidence import paired_score, typical
+    from .pilot_report import pilot_pairs
 else:
     import bench
-    from evidence import typical
+    from evidence import paired_score, typical
+    from pilot_report import pilot_pairs
 
 DESCRIPTIONS = {
     "columns": "Rows includes gathering. Ready starts with dense arrays. JSON and Postcard receive the same source as each group. The row writer reference always starts with rows.",
@@ -48,13 +50,7 @@ def reference(times, key, control):
         ]
         for data in (times.medians, times.highs)
     ]
-    gains = [typical(samples) for samples in ratios]
-    return {
-        "values": values(times, control),
-        "gain": list(map(float, gains)),
-        "pass": [x >= 10 for x in gains],
-        "runs": [sum(x >= 10 for x in result) for result in ratios],
-    }
+    return paired_score(values(times, control), ratios)
 
 
 def controls(keys, key):
@@ -167,19 +163,25 @@ def write(output, panels):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        "--pair",
-        type=Path,
-        nargs=2,
-        action="append",
-        required=True,
-        metavar=("PRIMARY", "REPEAT"),
-    )
+    for flag, kind in (("--pair", "Rust"), ("--pilot-pair", "pilot")):
+        p.add_argument(
+            flag,
+            type=Path,
+            nargs=2,
+            action="append",
+            default=[],
+            metavar=("PRIMARY", "REPEAT"),
+            help=f"Compare two independent {kind} studies. May be repeated.",
+        )
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
     if args.output.suffix.lower() != ".html":
         p.error("choose a new .html file")
-    data = pairs(args.pair)
+    if not args.pair and not args.pilot_pair:
+        p.error("provide --pair or --pilot-pair")
+    data = pairs(args.pair) if args.pair else []
+    if args.pilot_pair:
+        data.extend(pilot_pairs(args.pilot_pair))
     write(args.output, data)
     print(f"Wrote {sum(len(x['rows']) for x in data)} paired cases to {args.output}")
 

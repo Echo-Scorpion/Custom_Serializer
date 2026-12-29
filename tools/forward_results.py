@@ -50,9 +50,14 @@ def validate_metadata(info, *, files=inputs):
             if packages
             else info.get("clients") is not None
         )
-        or not isinstance(checks, dict)
-        or checks.keys() != set(files(packages))
-        or not all(map(digest, checks.values()))
+        or (
+            files is not None
+            and (
+                not isinstance(checks, dict)
+                or checks.keys() != set(files(packages))
+                or not all(map(digest, checks.values()))
+            )
+        )
         or not isinstance(extra, dict)
         or extra.keys() != ({"orjson", "msgspec"} if info["design"]["fast"] else set())
         or not all(isinstance(v, str) and v for v in extra.values())
@@ -115,7 +120,7 @@ def content_key(n, task, route):
     return shape, n, operation, format_name(route)
 
 
-def summarize(rows, *, runs, samples, native, fast, seen=None):
+def summarize(rows, *, runs, samples, native, fast, seen=None, timings=None):
     check_design(runs, samples, native, fast)
     choices = routes(native, fast)
     expected = [
@@ -174,6 +179,8 @@ def summarize(rows, *, runs, samples, native, fast, seen=None):
         shape, operation = task.split(".")
         trials = range(1, runs + 1)
         times = [stats[i, n, task, route] for i in trials]
+        if timings is not None:
+            timings[n, task, route] = {"total": times}
 
         def ratio(control, column):
             return typical(

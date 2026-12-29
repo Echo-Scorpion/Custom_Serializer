@@ -117,7 +117,9 @@ def packet(n, event, route):
     return n, event, fmt
 
 
-def summarize(rows, *, runs, samples, native, fast, seen=None, checked=False):
+def summarize(
+    rows, *, runs, samples, native, fast, seen=None, checked=False, timings=None
+):
     check_design(runs, samples, native, fast)
     expected = list(cases(native, fast, checked=checked))
     allowed, payloads = set(expected), {}
@@ -194,14 +196,18 @@ def summarize(rows, *, runs, samples, native, fast, seen=None, checked=False):
                     typical(ordered),
                     ordered[(95 * samples - 1) // 100],
                 )
-                if stage in ("prepare", "write", "read"):
-                    processes[runtime(case[-1]), stage].append(((stage, case), ordered))
+                processes[runtime(case[-1]), stage].append(((stage, case), ordered))
         for process in processes.values():
             record_run(used, process)
 
     def describe(n, task, route):
         event = task.split(".")[0]
         scan = event + ".scan"
+        if timings is not None:
+            timings[n, task, route] = {
+                stage: [stats[r, n, task, route, stage] for r in trials]
+                for stage in STAGES
+            }
         controls = [
             c
             for c in routes(native, fast)

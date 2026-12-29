@@ -35,9 +35,10 @@ COMPARISONS = (
     ("docs/measurements/pages-primary", "docs/measurements/pages-repeat"),
 )
 STUDIES = tuple(study for pair in COMPARISONS for study in pair)
+PAGING = ("docs/measurements/batch-primary", "docs/measurements/batch-repeat")
 PILOT_COMPARISONS = (
     ("docs/measurements/pilot-primary", "docs/measurements/pilot-repeat"),
-    ("docs/measurements/batch-primary", "docs/measurements/batch-repeat"),
+    PAGING,
 )
 PILOTS = tuple(study for pair in PILOT_COMPARISONS for study in pair)
 TIMINGS = {study + "/samples.csv.gz" for study in (*STUDIES, *PILOTS)}
@@ -345,6 +346,23 @@ def build(temp, offline, dirty, native_clients=None):
             env=env,
             check=True,
         )
+    # Use a small saved pair from the extracted ZIP to exercise the template,
+    # pilot verifier and script imports outside the working tree.
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-S",
+            "tools/report.py",
+            "--pilot-pair",
+            *PAGING,
+            "--output",
+            str((temp / "paging.html").resolve()),
+        ],
+        cwd=source,
+        env=env,
+        check=True,
+    )
     for command in (
         "bench",
         "build",
@@ -355,7 +373,6 @@ def build(temp, offline, dirty, native_clients=None):
         "interop",
         "package",
         "pilot",
-        "report",
     ):
         subprocess.run(
             [sys.executable, "-B", f"tools/{command}.py", "--help"],
