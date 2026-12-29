@@ -35,3 +35,33 @@ def record_run(seen, series):
     if key in seen:
         raise ValueError("same samples cannot count twice")
     seen.add(key)
+
+
+def writer_scores(result, ratio, controls, *, prefix="", score=True):
+    """Keep trusted-source timing. Score validation and the fastest of either too."""
+    checked = [c + ".checked" for c in controls]
+    for key, names in (("checked", checked), ("fastest", [*controls, *checked])):
+        median, tail = (ratio(names, k) for k in (0, 1))
+        result[prefix + "vs_" + key] = f"{float(median):.4f}"
+        result[prefix + "p95_vs_" + key] = f"{float(tail):.4f}"
+        result[prefix + key + "_median_ge10"] = int(median >= 10) if score else ""
+        result[prefix + key + "_p95_ge10"] = int(tail >= 10) if score else ""
+
+
+def compare_writers(label, pairs, prefix=""):
+    """A hit must survive both studies. Test thresholds before rounding."""
+    choices = [("", "trusted source")]
+    if prefix + "checked_median_ge10" in pairs[0][0]:
+        choices.extend(
+            (("checked_", "checked source"), ("fastest_", "fastest of both"))
+        )
+    scores = []
+    for mode, name in choices:
+        med = prefix + mode + "median_ge10"
+        tail = prefix + mode + "p95_ge10"
+        count = sum(all(r[med] for r in pair) for pair in pairs)
+        both = sum(all(r[med] and r[tail] for r in pair) for pair in pairs)
+        scores.append(
+            f"{name} {count}/{len(pairs)} median and {both}/{len(pairs)} including p95"
+        )
+    print(label + " vs " + ", ".join(scores))

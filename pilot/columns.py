@@ -12,8 +12,10 @@ from pathlib import Path
 from time import perf_counter_ns
 
 from custom_serializer import ColumnInput, Kind, Layout
+from json_rows import validate_rows
 from key import codec as lookup
 from producer import generated, records
+from writer_checks import validate_columns
 
 
 def strings(field, values, tags=None):
@@ -122,15 +124,33 @@ def job(shape, n, rows, columns, source, route, codec, frame):
         if layout == "packed":
             if source == "ready":
                 return lambda: selected.encode_columns(n, columns), frame
-            return lambda: selected.encode_columns(n, packed(shape, rows)), frame
+
+            def stage():
+                # Reject bad source values before converting them into untyped buffers.
+                validate_rows(shape, rows)
+                return selected.encode_columns(n, packed(shape, rows))
+
+            return stage, frame
         assert source == "rows"
         kind = Layout[layout.upper()]
         return lambda: selected.encode(rows, kind), codec.encode(rows, kind)
-    write, decode = control(route, source, rows if source == "rows" else (n, columns))
+    checked = route.endswith(".checked")
+    route = route.removesuffix(".checked")
+    emit, decode = control(route, source, rows if source == "rows" else (n, columns))
+    if checked:
+
+        def write():
+            if source == "rows":
+                validate_rows(shape, rows)
+            else:
+                validate_columns(shape, n, columns)
+            return emit()
+    else:
+        write = emit
     payload = write()
     actual = decode(payload)
     if source == "rows":
-        assert actual == rows
+        assert validate_rows(shape, actual) == rows
     else:
         count, parts = actual
 
@@ -148,6 +168,45 @@ def job(shape, n, rows, columns, source, route, codec, frame):
     return write, payload
 
 
+def preflight(rows, columns, codec, frame):
+    n = len(rows)
+    row_call, _ = job("stock", n, rows, columns, "rows", "json.checked", codec, frame)
+    for patch in ({"active": 1}, {"on_hand": -1}, {"note": "Ω" * 25}, {"extra": 1}):
+        first = rows[0]
+        rows[0] = dict(first, **patch)
+        try:
+            row_call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted an invalid row")
+        finally:
+            rows[0] = first
+
+    for i, edit in (
+        (
+            0,
+            dict(
+                values=b"\xc3\xa9",
+                offsets=struct.pack(f"<{n + 1}I", 0, 1, *([2] * (n - 1))),
+            ),
+        ),
+        (1, dict(values=b"\xff" + columns[1].values[1:])),
+        (2, dict(field_id=2)),
+        (4, dict(values=columns[4].values[:-1])),
+        (10, dict(values=b"\2" * n)),
+        (11, dict(tags=bytes(n))),
+        (12, dict(tags=b"\3" * n)),
+    ):
+        bad = list(columns)
+        bad[i] = columns[i]._replace(**edit)
+        try:
+            validate_columns("stock", n, bad)
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid columns")
+
+
 def cases(plan):
     for shape, n in plan["scenarios"]:
         rows = records(n)
@@ -157,6 +216,8 @@ def cases(plan):
         frame = codec.encode(rows, Layout.COLUMNAR)
         assert codec.decode(frame) == rows
         columns = packed(shape, rows)
+        if shape == "stock" and n == 16:
+            preflight(rows, columns, codec, frame)
         size = sum(len(b) for c in columns for b in c[2:] if b is not None)
         for source, routes in plan["routes"].items():
             for route in routes:

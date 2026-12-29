@@ -275,6 +275,179 @@ class PilotEvidence(unittest.TestCase):
                 )
 
 
+class RefreshEvidence(unittest.TestCase):
+    @staticmethod
+    def observations():
+        from tools import refresh_results as study
+
+        rows = []
+        for run in (1, 2):
+            for n, task, route in study.cases(native=True, fast=True):
+                event, policy = task.split(".")
+                # Same bytes on both hosts. Deltas use the same row layout
+                # regardless of the layout of the retained full page.
+                fmt = route.split("-")[-1]
+                size = n * (77 if fmt == "compact" else 120) + 40
+                origin = 900000 + size
+                if event in ("repeat", "replace"):
+                    data = size
+                    stamp = origin + int(event == "replace")
+                else:
+                    data = 96 + 32 * study.changes(n, event)
+                    stamp = 2000 + data
+                for sample in range(3):
+                    read = {
+                        "json": 60,
+                        "orjson": 40,
+                        "msgspec": 30,
+                        "msgpack": 20,
+                        "v8": 10,
+                    }.get(fmt, 2 if sample < 2 else 4)
+                    if policy == "scan":
+                        read *= 16
+                    rows.append(
+                        [
+                            run,
+                            n,
+                            task,
+                            route,
+                            sample,
+                            size,
+                            origin,
+                            data,
+                            stamp,
+                            200 * run,
+                            100 * run,
+                            read * run,
+                        ]
+                    )
+        return rows
+
+    @staticmethod
+    def summarize(rows):
+        from tools import refresh_results as study
+
+        return study.summarize(rows, runs=2, samples=3, native=True, fast=True)
+
+    def test_reports_control_preparation_and_rescan_separately(self):
+        rows = self.observations()
+        summary = self.summarize(rows)
+        self.assertEqual(len(summary) * 6, len(rows))
+        by_case = {(r["rows"], r["task"], r["route"]): r for r in summary}
+        item = by_case[500, "one.adjust", "native-general"]
+        self.assertEqual(item["changes"], 1)
+        self.assertEqual(item["bytes"], 128)
+        self.assertEqual(float(item["vs_scan"]), 16)
+        self.assertEqual(float(item["vs_best"]), 10)
+        self.assertEqual(float(item["vs_best_json"]), 15)
+        self.assertEqual(float(item["p95_vs_best"]), 5)
+        self.assertEqual(item["median_ge10"], 1)
+        self.assertEqual(item["p95_ge10"], 0)
+        self.assertEqual(float(item["prepare_us"]), 0.3)
+        self.assertEqual(float(item["write_us"]), 0.15)
+        self.assertEqual(float(item["median_us"]), 0.003)
+        self.assertLess(float(item["combined_vs_best"]), 1.2)
+        self.assertEqual(float(by_case[500, "one.adjust", "js-general"]["vs_best"]), 5)
+        for task in ("repeat.adjust", "empty.adjust"):
+            self.assertEqual(by_case[500, task, "js-json"]["changes"], 0)
+        self.assertEqual(by_case[500, "all.scan", "py-json"]["changes"], 500)
+
+    def test_trusted_and_checked_writers_keep_the_same_wire_and_separate_scores(self):
+        from tools import refresh_results as study
+
+        rows = self.observations()
+        for row in rows.copy():
+            if study.encoding(row[3]) in ("json", "msgpack", "v8"):
+                other = row.copy()
+                other[3] += ".checked"
+                other[10] *= 20
+                rows.append(other)
+
+        def report():
+            return study.summarize_checked(
+                rows, runs=2, samples=3, native=True, fast=True
+            )
+
+        summary = report()
+        item = next(
+            r
+            for r in summary
+            if r["route"] == "native-general" and r["task"] == "one.adjust"
+        )
+        self.assertEqual(item["write_median_ge10"], 0)
+        self.assertEqual(item["write_checked_median_ge10"], 1)
+        self.assertEqual(float(item["write_vs_checked"]), 20)
+        self.assertEqual(float(item["vs_checked"]), 10)
+        self.assertEqual(float(item["p95_vs_checked"]), 5)
+        self.assertEqual(item["combined_checked_median_ge10"], 1)
+        self.assertEqual(item["with_setup_checked_median_ge10"], 0)
+        self.assertEqual(item["writer_input"], "checked")
+        rows[-1][8] += 1
+        with self.assertRaisesRegex(ValueError, "payload"):
+            report()
+        rows.pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            report()
+
+    def test_rejects_missing_cells_disagreement_and_substituted_samples(self):
+        from tools import refresh_results as study
+
+        rows = self.observations()
+        for field in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
+            damaged = rows[0].copy()
+            damaged[field] = (
+                "wrong"
+                if field in (2, 3)
+                else (damaged[field] + 1 if 5 <= field <= 8 else 0)
+            )
+            if field == 4:
+                damaged[field] = 1
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.summarize([damaged, *rows[1:]])
+        with self.assertRaises(ValueError):
+            self.summarize(rows[:-1])
+        with self.assertRaises(ValueError):
+            self.summarize([*rows, rows[0]])
+        summary = self.summarize(rows)
+        with self.assertRaisesRegex(ValueError, "differ"):
+            study.compare(summary, [dict(summary[0], fingerprint="1"), *summary[1:]])
+        for r in rows:
+            if r[0] == 2 and r[3].startswith("js-"):
+                for i in (9, 10, 11):
+                    r[i] //= 2
+        with self.assertRaisesRegex(ValueError, "same samples"):
+            self.summarize(rows)
+
+    def test_refresh_archive_requires_its_inputs_and_distinct_timings(self):
+        from tools import refresh_results as study
+
+        records = self.observations()
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = repack(tmp, study.HEADER, records)
+            for folder in folders:
+                info = dict(
+                    study="refresh",
+                    packages=True,
+                    clients="a" * 64,
+                    warmups=4,
+                    design=dict(runs=2, samples=3, native=True, fast=True),
+                    inputs={n: "a" * 64 for n in study.inputs(True)},
+                    extra={"orjson": "3", "msgspec": "1"},
+                    sample_sha256=pilot_results.checksum(folder / "samples.csv.gz"),
+                )
+                (folder / "study.json").write_text(json.dumps(info))
+                (folder / "summary.csv").write_bytes(
+                    pilot_results.summary_bytes(self.summarize(records))
+                )
+                pilot_results.verify(folder)
+            with self.assertRaisesRegex(ValueError, "same samples"):
+                pilot_results.compare(*folders)
+            del info["inputs"]["refresh.mjs"]
+            (folder / "study.json").write_text(json.dumps(info))
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                pilot_results.verify(folder)
+
+
 class ColumnEvidence(unittest.TestCase):
     @staticmethod
     def fixture():
@@ -419,6 +592,45 @@ class ColumnEvidence(unittest.TestCase):
                 row[-1] //= row[0]
         with self.assertRaisesRegex(ValueError, "same samples"):
             report(records)
+
+    def test_checked_columns_require_both_controls_on_both_hosts(self):
+        from tools import column_results as study
+
+        rows = []
+        for n, task, route in study.cases(True, True, include_js=True):
+            size = 840 if task.startswith("key.") else 1016
+            control = route in (*study.CONTROLS, *study.JS_CONTROLS)
+            rows.append([1, n, task, route, 0, size, 123, 800, 9 if control else 1])
+            if control:
+                rows.append([1, n, task, route + ".checked", 0, size, 123, 800, 10])
+
+        def report():
+            return study.summarize_checked(
+                rows, runs=1, samples=1, native=True, fast=True
+            )
+
+        summary = report()
+        self.assertEqual(len(summary), 400)
+        for item in summary:
+            route = item["route"]
+            if route.endswith("-packed"):
+                self.assertEqual(item["writer_input"], "checked")
+                self.assertEqual(item["median_ge10"], 0)
+                self.assertEqual(item["checked_median_ge10"], 1)
+                self.assertEqual(item["checked_p95_ge10"], 1)
+                self.assertEqual(float(item["vs_checked"]), 10)
+            elif route.endswith(".checked"):
+                self.assertEqual(item["checked_median_ge10"], "")
+                self.assertEqual(item["median_ge10"], "")
+            elif route in (*study.CONTROLS, *study.JS_CONTROLS):
+                self.assertEqual(item["writer_input"], "trusted")
+        i = next(i for i, row in enumerate(rows) if row[3] == "js-v8.checked")
+        rows[i][6] += 1
+        with self.assertRaisesRegex(ValueError, "payload"):
+            report()
+        rows.pop(i)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            report()
 
     def test_archives_bind_readers_and_require_every_producer_input(self):
         from tools import column_results

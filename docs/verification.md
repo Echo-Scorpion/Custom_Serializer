@@ -33,7 +33,7 @@ For a paired study collect two separate destinations with the same run count. `p
 | Named bindings and generated declarations | Mapping drift, integer precision, nulls, missing keys and unknown fields | Application-specific meanings |
 | Inventory pilot | Agreed final state after refresh, rejection and recovery across processes | Live queries, access decisions and production latency |
 
-Performance comparisons use the same source values, destination ownership and validation. Report payload size alongside time. An improvement in one stage does not establish a gain for a complete application.
+Match source values, destination ownership and validation for performance claims. Distinguish controls that trust their source. For column writers and checked refreshes, measure those controls again with input validation enabled. Require the original and checked control to emit identical bytes. Report payload size alongside time. An improvement in one stage does not establish a gain for a complete application.
 
 ## Independent readers
 
@@ -58,6 +58,8 @@ The [pilot](pilot.md) opens pages, applies known and discovered replacements, re
 A range reader assembles each complete selection and verifies its first and last visible rows. The tests include a short final chunk, an incorrect range, a wrong count, a stale revision and a truncated final reply. The batching report checks stage order, request counts, payload sizes and transport overhead. It tests grouping within the same writer separately from comparing writers at the same batch size.
 
 The [column producer study](pilot.md#measure-python-and-typescript-column-producers) checks conversion from Python and JavaScript rows, reusable input buffers and independent output bytes. The same synthetic inputs must produce byte-identical JSON, General, Compact and Columnar values across both runtimes. The archive rejects mismatched offsets and frame byte totals, changed payload identities across producers, missing input inventories, missing samples and repeated process measurements. Each local build exercises the packaged writers.
+
+The [checked refresh study](pilot.md#measure-checked-refreshes) measures the cost of the first authorized page, the next packet and acceptance in the same runtime. A key substitution must fail even when totals agree. A rejected update must preserve the old page and the ability to retry. The trial verifies the original and published pages after the clock stops, including Python scalar types. Comparison readers must block oversized first pages before approval. Run `python -m unittest tools.test_tools.RefreshEvidence` to check independent samples, byte agreement and the separate stage comparisons.
 
 The [forwarding study](pilot.md#isolate-forwarding-and-reuse) checks a common generated source in Node and Python, verifies repeated positions and changed records, and rejects late invalid inputs. It tests exact retention of JSON escapes and independence from mutable inputs. Its archive verifier checks complete samples, input inventories, payload identities across backends, charged buffers and fresh processes in each runtime. A repeat of only the JavaScript measurements also invalidates a pair.
 

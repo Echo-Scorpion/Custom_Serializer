@@ -24,6 +24,8 @@ python tools/report.py --pair docs/measurements/pages-primary docs/measurements/
 python tools/pilot.py --debug --demo target/inventory.html
 python tools/pilot.py --batch-output target/grouped-reads
 python tools/pilot.py --forward-output target/forwarding
+python tools/pilot.py --columns-output target/columns
+python tools/pilot.py --refresh-output target/refresh
 ```
 
 ## Choose a check
@@ -92,9 +94,9 @@ python tools/build.py --offline --output target/local-release --native --stress 
 
 Select `--browser chrome` for installed Chrome. The browser uses a new headless, offline profile. Omit the flag to skip only the real-browser check. The optional native build uses the running CPython interpreter and its local platform. On Linux, install a C linker and Python development files. On Windows, use the matching MSVC build tools. Installations of the staged packages are temporary. The TypeScript compiler, formatter and Playwright driver are development-only dependencies.
 
-The command tests the full and incremental pilot, the [grouped range reader](batching.md) and [forwarding](pilot.md#isolate-forwarding-and-reuse) in the same isolated consumer. All three short studies check the reports and final values. It uses a debug relay for untagged builds and a release relay for tagged builds. Use the [pilot commands](pilot.md) to measure release performance. `--clients-only` exercises the client paths without assembling a source distribution. `--native` adds the native wheel. `--fast-json` expects orjson and msgspec in the build environment.
+One isolated consumer tests five paths. The full and incremental pilot, [grouped range reader](batching.md), [forwarding](pilot.md#isolate-forwarding-and-reuse), [column writers](pilot.md#measure-python-and-typescript-column-producers) and [checked refreshes](pilot.md#measure-checked-refreshes) each verify reports and final values. It uses a debug relay for untagged builds and a release relay for tagged builds. Use the [pilot commands](pilot.md) to measure release performance. `--clients-only` exercises the client paths without assembling a source distribution. `--native` adds the native wheel. `--fast-json` expects orjson and msgspec in the build environment.
 
-The output has `clients/`, `source/`, `smoke/`, `batch-smoke/`, `forward-smoke/`, `inventory.html` and `candidate/`. The candidate directory holds one platform-specific or portable ZIP and an outer SHA256SUMS. Compare that digest against the file from a trusted release location. Then check the embedded inventory and hashes from a trusted checkout with `python tools/candidate.py --verify PATH_TO_ZIP`. The source and client directories retain separate checksum lists. Do not reuse an existing output directory.
+The output has `clients/`, `source/`, `smoke/`, `batch-smoke/`, `forward-smoke/`, `columns-smoke/`, `refresh-smoke/`, `inventory.html` and `candidate/`. The candidate directory holds one platform-specific or portable ZIP and an outer SHA256SUMS. Compare that digest against the file from a trusted release location. Then check the embedded inventory and hashes from a trusted checkout with `python tools/candidate.py --verify PATH_TO_ZIP`. The source and client directories retain separate checksum lists. Do not reuse an existing output directory.
 
 For a byte-for-byte check of the portable ZIP, use the same commit, Rust toolchain, pinned Python packaging tools and npm version. The portable wheel builder checks the backend's file hashes, uses LF for package metadata, fixes ZIP modes and timestamps, and rebuilds the RECORD checksums. The portable wheel contains the same Python code on Windows and Linux.
 

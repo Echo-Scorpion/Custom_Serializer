@@ -102,6 +102,7 @@ Use Rust 1.85 or newer. General is always available. Default features are `deriv
 | [Compare writes from rows and existing columns](docs/performance.md#writing-from-rows-and-columns) | `python tools/bench.py --columns` |
 | Compare complete frame validation paths | `python tools/bench.py --validation` |
 | [Inspect matched Rust timings offline](docs/performance.md#inspect-two-studies-together) | `python tools/report.py --pair docs/measurements/pages-primary docs/measurements/pages-repeat --output target/pages.html` |
+| [Compare full and incremental approval](docs/pilot.md#measure-checked-refreshes) | `python tools/pilot.py --debug --runs 1 --samples 1 --refresh-output target/refresh-smoke` |
 | Check a saved application study | `python tools/pilot.py --verify docs/measurements/pilot-primary` |
 | Check the published comparison | `python tools/bench.py --compare docs/measurements/primary docs/measurements/repeat` |
 | Create the Rust archives and source ZIP | `python tools/package.py` |

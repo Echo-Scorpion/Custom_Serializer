@@ -19,8 +19,15 @@ def uint(n):
 
 
 def checked(shape, decode, data):
-    values = decode(data)
-    if type(values) is not list:
+    return validate_rows(shape, decode(data))
+
+
+def validate_rows(shape, values):
+    if (
+        type(values) is not list
+        or len(values) > 100000
+        or (shape == "stock" and len(values) * 13 > 1000000)
+    ):
         raise ValueError("expected rows")
     for row in values:
         if type(row) is not dict or not text(row.get("sku"), 12):
@@ -52,9 +59,8 @@ def checked(shape, decode, data):
     return values
 
 
-def typed_readers(shape):
-    # Compile the JSON schema once. The typed validator can leave the values
-    # in structs. For a full decode the caller requires dictionaries.
+def typed_row(shape):
+    """Compile one strict message schema for the fixed synthetic workload."""
     import msgspec
 
     unsigned = Annotated[int, msgspec.Meta(ge=0, le=4294967295)]
@@ -76,35 +82,52 @@ def typed_readers(shape):
         counted_day: unsigned | None
         note: str | None | msgspec.UnsetType = msgspec.UNSET
 
-    item = Key if shape == "key" else Stock
+    return Key if shape == "key" else Stock
+
+
+def typed_converters(shape):
+    """Check byte lengths left by the typed decoder and preserve omitted fields."""
+    import msgspec
+
+    def bounded(row):
+        if not text(row.sku, 12) or (
+            shape == "stock"
+            and not (
+                text(row.description, 72)
+                and text(row.bin, 12)
+                and text(row.family, 20)
+                and (
+                    row.note is None or row.note is msgspec.UNSET or text(row.note, 48)
+                )
+            )
+        ):
+            raise ValueError("text byte bound")
+
+    def dictionary(value):
+        bounded(value)
+        data = msgspec.structs.asdict(value)
+        if shape == "stock" and value.note is msgspec.UNSET:
+            del data["note"]
+        return data
+
+    return bounded, dictionary
+
+
+def typed_readers(shape):
+    import msgspec
+
+    item = typed_row(shape)
     raw = msgspec.json.Decoder(list[item]).decode
+    bounded, dictionary = typed_converters(shape)
 
     def read(data):
         values = raw(data)
         for row in values:
-            if not text(row.sku, 12) or (
-                shape == "stock"
-                and not (
-                    text(row.description, 72)
-                    and text(row.bin, 12)
-                    and text(row.family, 20)
-                    and (
-                        row.note is None
-                        or row.note is msgspec.UNSET
-                        or text(row.note, 48)
-                    )
-                )
-            ):
-                raise ValueError("JSON byte bound")
+            bounded(row)
         return values
 
     def decode(data):
-        rows = [msgspec.structs.asdict(value) for value in read(data)]
-        if shape == "stock":
-            for row in rows:
-                if row.get("note") is msgspec.UNSET:
-                    del row["note"]
-        return rows
+        return [dictionary(value) for value in raw(data)]
 
     return read, decode
 

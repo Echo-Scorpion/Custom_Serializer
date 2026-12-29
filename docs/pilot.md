@@ -99,14 +99,54 @@ This is a producer-only study. The Rust generator supplies a trusted schema for 
 
 | Source | What the producer receives | Work included |
 | --- | --- | --- |
-| `rows` | Ordinary dictionaries or objects | General and Compact encode records. The standard Columnar writer visits records by column. All packed paths must first gather all fields, build presence tags and offsets, encode text and pack integers |
+| `rows` | Ordinary dictionaries or objects | General and Compact encode records. The standard Columnar writer visits records by column. Packed paths first validate the rows, gather all fields, build presence tags and offsets, encode text and pack integers |
 | `ready` | Dense little-endian byte buffers | The column writers bind, check and write the existing columns. The source has already supplied row order and presence |
 
-The controls receive the original rows or the same packed values, offsets and tags. JSON includes UTF-8 output and, for ready buffers, base64 conversion. Python MessagePack and Node's built-in `v8.serialize` consume binary data. On ready inputs each control includes the count, field IDs and kinds with the buffers. The checks recover every buffer and reproduce the original records. These controls trust the supplied values. The Columnar writer also checks field domains. V8 is a Node performance control for a binary object representation. The interoperable frames use CSF1. The `copy` and `js-copy` measurements each copy an existing frame into independent storage and have no target score.
+The controls receive the original rows or the same packed values, offsets and tags. JSON includes UTF-8 output and, for ready buffers, base64 conversion. Python MessagePack and Node's built-in `v8.serialize` consume binary data. On ready inputs each control includes the count, field IDs and kinds with the buffers. The checks recover every buffer and reproduce the original records. Each control runs twice. The original trusts the supplied values. Its `.checked` companion validates row or buffer contents on every invocation, including types, byte limits, offsets, presence states and UTF-8 boundaries where applicable. Both must produce identical bytes. The Columnar writer always checks its inputs. Staging from rows checks the source values before a conversion can truncate integers or replace text. V8 is a Node performance control for a binary object representation. The interoperable frames use CSF1. The `copy` and `js-copy` measurements each copy an existing frame into independent storage and have no target score.
 
-`--fast-json` adds orjson, msgspec JSON and msgspec MessagePack to the default Python JSON control. Node always uses JSON and V8. The paired gate uses the fastest control **in the same runtime** within each process, separately for median and p95. The JSON-only, MessagePack and V8 ratios are available separately. All packed writers must agree byte for byte with ordinary Columnar for both sources. The verifier also matches General, Compact and JSON output across runtimes. It accepts earlier Python-only archives for replay. Compare two archives from the same design and client build.
+`--fast-json` adds orjson, msgspec JSON and msgspec MessagePack to the default Python JSON control. Node always uses JSON and V8. The reporter selects the fastest control **in the same runtime** within each process, separately for median and p95. `vs_best` preserves the trusted-input comparison. `vs_checked` compares writers that check the source. `vs_fastest` uses whichever of those controls was fastest in each process. Require the last comparison for a gain across both sets of controls. The JSON-only, MessagePack and V8 ratios are available separately. All packed writers must agree byte for byte with ordinary Columnar for both sources. The verifier also matches General, Compact and JSON output across runtimes. It accepts both earlier Python-only and two-runtime archives for replay. Those archives scored only the trusted controls. Compare two archives from the same design and client build.
 
 The `buffers` column counts packed input bytes, excluding backing-store slack, object and allocator overhead. `vs_staged` compares the cost of supplying rows and gathering columns with the cost of invoking the same writer from ready buffers. Only a producer that already supplies columns can take that saving. Include query, ordering, transfer, recovery and reader costs separately before choosing a path.
+
+## Measure checked refreshes
+
+```console
+python tools/pilot.py --native --packages target/clients --fast-json --refresh-output target/refresh-a
+python tools/pilot.py --native --packages target/clients --fast-json --refresh-output target/refresh-b
+python tools/pilot.py --verify target/refresh-a
+python tools/pilot.py --compare target/refresh-a target/refresh-b
+```
+
+For a portable smoke test, run `python tools/pilot.py --debug --runs 1 --samples 1 --refresh-output target/refresh-smoke`. Use independent output directories. The default study runs ten fresh processes in each language, with four warmups and 51 timed observations per case. Within each process the scheduled order changes on every pass.
+
+This study asks how much work an application can safely reuse after accepting one complete page. The producer already knows the changed positions. Each trial starts from a new receiver and a complete, previously encoded page of 1, 16, 200, 500 or 2,048 records. It checks stable ordered keys and eight aggregates on first load. The second packet is independently encoded each time, including on an exact repeat. The source holds the same scope and ordering across the two deliveries.
+
+| Delivery | Second packet |
+| --- | --- |
+| `repeat` | Identical full bytes at the original revision |
+| `empty` | A newer revision with zero replacements |
+| `one`, `few`, `half`, `all` | One, four, half or all records replaced in a delta. The one-record case uses only `one` |
+| `replace` | A newer full snapshot of the changed page |
+
+Every receiver uses the same synchronous approval rule. `scan` revisits the entire proposal. `adjust` retains the previously checked totals, subtracts the old contributions at the supplied positions and adds the replacements. It still checks the full proposal on a complete replacement. Both policies check the active authorization, stream, count, revision and keys before approving the page. The eight quantities are on hand, allocated, incoming, on-hand value in cents, active count, missing count date, absent note and null note. The fixture changes both values and optional state. The target totals come from the source records independently of the decoder.
+
+The Python controls include the standard library plus orjson, typed msgspec JSON and typed MessagePack when `--fast-json` is enabled. Node uses JSON and trusted local V8 packets. The controls know whether to expect a complete page or a delta. They validate the same row fields and limits, keep the prior page private or frozen and recognize exact repeats. JSON uses revisions within the exact integer range of both runtimes. V8 is local to Node. General and Compact are the initial layouts. Both use General in a delta.
+
+The original control writers trust the known synthetic source. The `.checked` writers also validate the fields and the supplied stream, revision and edit positions. They share the same wire form and receiver. The named binary writer always validates its input. These comparisons cover ordinary data objects on the shared numeric domain. They do not establish equivalent handling of arbitrary JavaScript accessors, nonstandard objects or large JSON integers.
+
+| Report field | What it charges |
+| --- | --- |
+| `seed_bytes`, `prepare_us` | First packet size, receiver creation, full decoding and initial authorization. The first packet already exists |
+| `bytes`, `write_us` | Second packet size and encoding from the provided records or sorted changes |
+| `median_us`, `p95_us` | Checking the second packet, proposing the page, application approval and advancing the receiver |
+| `combined_us`, `with_setup_us` | Writing plus approval, then the same two stages including the first load. Each total uses the individual trial's times |
+| `vs_scan` | Approval speedup over scanning the same representation |
+| `vs_best`, `vs_checked`, `vs_fastest` | Approval vs controls with trusted source inputs, checked source inputs and the fastest of both. All receivers check their inputs. Ratios below 1 favor a control |
+| `write_`, `prepare_`, `combined_`, `with_setup_` | The same comparisons for each named stage. Each selects the fastest control for that entire stage |
+
+The median and p95 comparisons choose their controls separately within each process. A 10× result needs both independent studies to meet the threshold. The raw samples also carry each packet's size and a 64-bit content fingerprint. The verifier checks agreement across policies, implementations and compatible wire layouts. Outside timing, both the original and the accepted page must match independent copies of the expected records and metadata. Python checks scalar types as well as equality. Preflight tests also block an oversized page before application approval. Preflight tests reject a wrong key with unchanged totals, incorrect values, revoked access and truncation, then retry from the previous revision.
+
+No network, database lookup, change discovery, external authorization call or display is timed here. A real integration must recheck live scope and freshness at publication and drop state on a scope change. Measure any copy the caller wants to keep. Use the [checked receiver example](../bindings/README.md#check-a-candidate-before-retaining-it) for the ownership contract.
 
 ## Isolate forwarding and reuse
 

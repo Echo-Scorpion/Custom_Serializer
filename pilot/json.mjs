@@ -12,7 +12,7 @@ function object(value) {
 function unsigned(n, max = 4294967295) {
   return Number.isInteger(n) && n >= 0 && n <= max;
 }
-function text(s, max) {
+export function text(s, max) {
   return (
     typeof s === "string" &&
     s.length <= max &&

@@ -2,13 +2,26 @@
 
 from collections import defaultdict
 from fractions import Fraction
+from functools import partial
 
 if __package__:
     from . import forward_results
-    from .evidence import check_design, record_run, typical
+    from .evidence import (
+        check_design,
+        compare_writers,
+        record_run,
+        typical,
+        writer_scores,
+    )
 else:
     import forward_results
-    from evidence import check_design, record_run, typical
+    from evidence import (
+        check_design,
+        compare_writers,
+        record_run,
+        typical,
+        writer_scores,
+    )
 
 HEADER = "run rows task route sample bytes fingerprint buffers ns".split()
 JSON = ("json", "orjson", "msgspec")
@@ -32,11 +45,27 @@ def routes(native, fast):
     return dict(rows=rows, ready=ready)
 
 
-def cases(native, fast, *, include_js=False):
+def checked_routes(paths):
+    return {
+        task: [
+            *names,
+            *(c + ".checked" for c in names if c in (*CONTROLS, *JS_CONTROLS)),
+        ]
+        for task, names in paths.items()
+    }
+
+
+def checked_python_routes(native, fast):
+    return checked_routes(routes(native, fast))
+
+
+def cases(native, fast, *, include_js=False, checked=False):
     paths = routes(native, fast)
     if include_js:
         for key, names in JS_ROUTES.items():
             paths[key].extend(names)
+    if checked:
+        paths = checked_routes(paths)
     for shape, n in scenarios():
         for source, names in paths.items():
             for name in names:
@@ -67,7 +96,19 @@ def client_inputs(packages):
     return files
 
 
+def checked_inputs(packages):
+    return [
+        *client_inputs(packages),
+        "json_rows.py",
+        "json.mjs",
+        "protocol.mjs",
+        "writer_checks.py",
+        "writer_checks.mjs",
+    ]
+
+
 def identity(n, task, route):
+    route = route.removesuffix(".checked")
     shape = task.split(".")[0]
     if route in (*JSON, "js-json"):
         return n, task, "json"
@@ -77,9 +118,11 @@ def identity(n, task, route):
     return n, shape, kind if kind in ("general", "compact") else "columnar"
 
 
-def summarize(rows, *, runs, samples, native, fast, seen=None, include_js=False):
+def summarize(
+    rows, *, runs, samples, native, fast, seen=None, include_js=False, checked=False
+):
     check_design(runs, samples, native, fast)
-    expected = list(cases(native, fast, include_js=include_js))
+    expected = list(cases(native, fast, include_js=include_js, checked=checked))
     names = set(expected)
     series = defaultdict(dict)
     payloads = {}
@@ -148,7 +191,8 @@ def summarize(rows, *, runs, samples, native, fast, seen=None, include_js=False)
         checks = [ratios(controls, k) for k in (0, 1)]
         median, tail = map(typical, checks)
         row_key = shape + ".rows"
-        is_writer = route not in (*controls, "copy", "js-copy")
+        copy = route in ("copy", "js-copy")
+        is_writer = route.removesuffix(".checked") not in controls and not copy
         packed = route.endswith("-packed")
         result = dict(
             rows=n,
@@ -179,6 +223,16 @@ def summarize(rows, *, runs, samples, native, fast, seen=None, include_js=False)
             tails_ge10=sum(x >= 10 for x in checks[1]) if is_writer else "",
         )
 
+        if checked:
+            result["writer_input"] = (
+                "copy" if copy else "trusted" if route in controls else "checked"
+            )
+            writer_scores(
+                result,
+                lambda names, k: typical(ratios(names, k)),
+                controls,
+                score=is_writer,
+            )
         if include_js:
             result["vs_v8"] = fmt(typical(ratios(["js-v8"], 0))) if js else ""
             result["p95_vs_v8"] = fmt(typical(ratios(["js-v8"], 1))) if js else ""
@@ -197,6 +251,9 @@ def summarize_clients(rows, *, runs, samples, native, fast, seen=None):
         seen=seen,
         include_js=True,
     )
+
+
+summarize_checked = partial(summarize, include_js=True, checked=True)
 
 
 def compare(left, right):
@@ -218,11 +275,4 @@ def compare(left, right):
             ]
             if not writers:
                 continue
-            med = sum(all(r["median_ge10"] for r in pair) for pair in writers)
-            both = sum(
-                all(r["median_ge10"] and r["p95_ge10"] for r in pair)
-                for pair in writers
-            )
-            print(
-                f"{label} {group} vs fastest matched control, {med}/{len(writers)} medians and {both}/{len(writers)} including p95"
-            )
+            compare_writers(f"{label} {group}", writers)

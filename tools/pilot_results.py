@@ -6,21 +6,80 @@ import hashlib
 import io
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from fractions import Fraction
+from types import ModuleType
+from typing import NamedTuple
 
 if __package__:
-    from . import batch_results, column_results, forward_results
+    from . import batch_results, column_results, forward_results, refresh_results
     from .evidence import check_design, record_run, typical
     from .pilot_protocol import STREAMS, Writer
 else:
     import batch_results
     import column_results
     import forward_results
+    import refresh_results
     from evidence import check_design, record_run, typical
     from pilot_protocol import STREAMS, Writer
 
 HEADER = "run rows task changed route sample bytes prepare_ns write_ns relay_ns read_ns html_ns total_ns".split()
 PIPE = (0, "empty", 0, "pipe")
+
+
+class WriterStudy(NamedTuple):
+    version: str
+    results: ModuleType
+    inputs: Callable
+    compute: Callable
+    routes: Callable
+    helpers: tuple[str, ...]
+    javascript: dict | None = None
+
+
+# New runs and archive replay use the same manifest. Old archives retain
+# their original input lists, route sets and report columns.
+CHECKS = ("json_rows.py", "writer_checks.py", "writer_checks.mjs")
+WRITERS = {
+    "forward": WriterStudy(
+        "forward",
+        forward_results,
+        forward_results.inputs,
+        forward_results.summarize,
+        forward_results.routes,
+        ("json_rows.py",),
+    ),
+    "columns": WriterStudy(
+        "columns-v3",
+        column_results,
+        column_results.checked_inputs,
+        column_results.summarize_checked,
+        column_results.checked_python_routes,
+        CHECKS,
+        column_results.checked_routes(column_results.JS_ROUTES),
+    ),
+    "refresh": WriterStudy(
+        "refresh-v2",
+        refresh_results,
+        refresh_results.checked_inputs,
+        refresh_results.summarize_checked,
+        refresh_results.checked_routes,
+        (*CHECKS, "refresh_controls.py"),
+    ),
+}
+ARCHIVES = {
+    **{
+        study.version: (study.results, study.inputs, study.compute)
+        for study in WRITERS.values()
+    },
+    "columns": (column_results, column_results.inputs, column_results.summarize),
+    "columns-v2": (
+        column_results,
+        column_results.client_inputs,
+        column_results.summarize_clients,
+    ),
+    "refresh": (refresh_results, refresh_results.inputs, refresh_results.summarize),
+}
 
 
 def scenarios():
@@ -226,10 +285,8 @@ def compare(first, second):
     right = verify(second, seen=seen)
     if a.get("study") == "batch":
         return batch_results.compare(left, right)
-    if a.get("study") in ("columns", "columns-v2"):
-        return column_results.compare(left, right)
-    if a.get("study") == "forward":
-        return forward_results.compare(left, right)
+    if a.get("study") in ARCHIVES:
+        return ARCHIVES[a["study"]][0].compare(left, right)
     # Summaries are in canonical case order. Count just General with
     # its matched control, then report the separate strategy comparison.
     pairs = []
@@ -265,15 +322,10 @@ def analyze(samples, info, seen=None):
         raise ValueError("invalid pilot design")
     if name == "batch":
         header, compute = batch_results.HEADER, batch_results.summarize
-    elif name == "columns-v2":
-        forward_results.validate_metadata(info, files=column_results.client_inputs)
-        header, compute = column_results.HEADER, column_results.summarize_clients
-    elif name == "columns":
-        forward_results.validate_metadata(info, files=column_results.inputs)
-        header, compute = column_results.HEADER, column_results.summarize
-    elif name == "forward":
-        forward_results.validate_metadata(info)
-        header, compute = forward_results.HEADER, forward_results.summarize
+    elif isinstance(name, str) and name in ARCHIVES:
+        results, files, compute = ARCHIVES[name]
+        forward_results.validate_metadata(info, files=files)
+        header = results.HEADER
     elif name == "inventory":
         header, compute = HEADER, summarize
     else:

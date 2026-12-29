@@ -7,6 +7,7 @@ import { Kind, Layout } from "custom-serializer-reference";
 import { codec as stock } from "./stock.ts";
 import { codec as lookup } from "./key.ts";
 import { shuffler } from "./sampling.mjs";
+import { validateColumns, validateRows } from "./writer_checks.mjs";
 
 const encoder = new TextEncoder();
 // Staging assumes only the known deterministic inventory fixtures. Charge
@@ -124,19 +125,32 @@ function job(shape, rows, columns, source, route, codec, frame) {
     return [
       ready
         ? () => codec.encodeColumns(n, columns)
-        : () => codec.encodeColumns(n, packed(shape, rows)),
+        : () => {
+            // DataView truncates out-of-domain integers. Check before staging.
+            validateRows(shape, rows);
+            return codec.encodeColumns(n, packed(shape, rows));
+          },
       frame,
     ];
   }
+  const checked = route.endsWith(".checked");
+  if (checked) route = route.slice(0, -8);
   if (route === "js-json" || route === "js-v8") {
     const json = route === "js-json";
     const convert = json ? base64 : (value) => value;
     const write = json
       ? (data) => Buffer.from(JSON.stringify(data))
       : serialize;
-    const action = ready
+    const emit = ready
       ? () => write(buffers(n, columns, convert))
       : () => write(rows);
+    const action = checked
+      ? () => {
+          if (ready) validateColumns(shape, n, columns);
+          else validateRows(shape, rows);
+          return emit();
+        }
+      : emit;
     const payload = action();
     const decoded = json
       ? JSON.parse(payload.toString("utf8"))
@@ -172,6 +186,58 @@ function job(shape, rows, columns, source, route, codec, frame) {
   return [action, expected];
 }
 
+function preflight(rows, columns, codec, frame) {
+  const n = rows.length;
+  const [fromRows] = job(
+    "stock",
+    rows,
+    columns,
+    "rows",
+    "js-json.checked",
+    codec,
+    frame,
+  );
+  const [fromColumns] = job(
+    "stock",
+    rows,
+    columns,
+    "ready",
+    "js-json.checked",
+    codec,
+    frame,
+  );
+  const first = rows[0];
+  for (const patch of [
+    { active: 1 },
+    { on_hand: -1 },
+    { note: "Ω".repeat(25) },
+    { extra: 1 },
+  ]) {
+    rows[0] = { ...first, ...patch };
+    assert.throws(fromRows, RangeError);
+    rows[0] = first;
+  }
+  const offsets = new Uint8Array(4 * (n + 1));
+  const words = new DataView(offsets.buffer);
+  for (let i = 1; i <= n; i++) words.setUint32(4 * i, Math.min(2, i), true);
+  const invalid = columns[1].values.slice();
+  invalid[0] = 255;
+  for (const [i, patch] of [
+    [0, { values: new TextEncoder().encode("é"), offsets }],
+    [1, { values: invalid }],
+    [2, { fieldId: 2 }],
+    [4, { values: columns[4].values.slice(1) }],
+    [10, { values: new Uint8Array(n).fill(2) }],
+    [11, { tags: new Uint8Array(n) }],
+    [12, { tags: new Uint8Array(n).fill(3) }],
+  ]) {
+    const original = columns[i];
+    columns[i] = { ...original, ...patch };
+    assert.throws(fromColumns, RangeError);
+    columns[i] = original;
+  }
+}
+
 const { javascript, scenarios, warmups, samples } = JSON.parse(
   readFileSync("plan.json", "utf8"),
 );
@@ -186,6 +252,7 @@ for (const [shape, n] of scenarios) {
   const codec = shape === "key" ? lookup : stock;
   const frame = codec.encode(rows, Layout.Columnar);
   const columns = packed(shape, rows);
+  if (shape === "stock" && n === 16) preflight(rows, columns, codec, frame);
   assert.deepEqual(codec.decode(frame), rows);
   const size = columns.reduce(
     (sum, c) =>
