@@ -12,6 +12,10 @@ python tools/report.py --pair docs/measurements/primary docs/measurements/repeat
 
 Open the result locally. It works offline. Change the control to Postcard to see where an optimized binary format closes the gap. For validation, compare with the typed General reader. For prepared pages, first compare the same preparation in both formats. Then use **Fresh · same codec** to isolate the gain from preparing in advance. For exclusive edits, use **Immutable · same codec** to see what changing ownership contributed. A control that covers only part of a study narrows the displayed cases to those with a matching baseline. The count describes the visible cases.
 
+In Rust studies with at least two format controls, choose **Fastest format** to compare against the lowest control time in each process. The report selects the fastest of JSON, Postcard and, for quantity scans that include it, streaming JSON. It chooses separately for the median and p95 before combining ratios across processes. The winner can change across runs, so the combined control has no single byte count. Select a named format to inspect its size. Copies, alternate preparation strategies and other diagnostics stay separate.
+
+The Rust **Update** and **Change sweep** panels distinguish three questions. **Full replacement** compares sending a complete page in each format. **Delta against full** compares a patch with JSON and Postcard replacements. **Adaptive fallback** includes discovery before sending a full General page. At 200 rows, the capped sender still sends a delta for 25 changes and falls back on the 26th. These groups preserve every case. The summary CSV and command-line comparison keep their original controls and groupings.
+
 A row clears the target when **both** studies reach 10× for the median and p95 ratios. The two dots show the lower result for each measure separately. A lower result below 1× means the control was faster in at least one study. Expand a row to inspect both measurements, byte counts and how often the gain reached 10× in individual processes. The targets use exact ratios of raw batch durations, with calls per batch accounted for before comparisons. The times shown separately can have different middle processes, so dividing the displayed times can give a different result. The p95 describes the distribution of timed batches within each process.
 
 For index tests, the size selector refers to source rows. A lookup returns one record. Page operations return at most the last 16. The byte count covers the indexed input for a lookup and the emitted frame for a page. Expand a case to check the samples per process. In a quick check with 11 samples the nearest-rank p95 is the maximum, so use full studies for decisions about the target.
@@ -167,6 +171,26 @@ The [benchmark](../benchmarks/src/pages.rs) uses the same projected 15-field rec
 
 Each [primary](measurements/pages-primary/summary.csv) and [repeat](measurements/pages-repeat/summary.csv) study ran ten fresh processes. Within each operation the order rotates and reverses, with six warmups and 101 measured samples per process (51 at 4,096 rows). A one-record sample averages 96 calls. Other samples cover a single call. The table reports the median of process medians and of nearest-rank process p95s. Interference from other laptop work is visible in replacement tails. See [verification](verification.md#prepared-pages) to reproduce the runs and check the raw archives.
 
+## Current Rust index and projection controls
+
+The [index study](../benchmarks/src/index.rs) compares General and Compact with JSON and Postcard on 1, 16, 200, 500 and 4,096 records. Each index gets the source count. Postcard checks the serialized count, parses every borrowed row to find its end, then checks for trailing data. Lookups use the same rotating positions for every format. A copied Postcard page gets its own count prefix, so it can go to a receiver with no source index. Each page is checked against fresh serialization. The study reports input bytes for reads and output bytes for pages.
+
+A Postcard index keeps the whole input alive, plus four bytes per record for its end offset and four bytes for the first record's start. This excludes container metadata and spare capacity. Lookup and copy reuse the index. Reserialization starts with materialized rows. A copied page owns its bytes, so the original input can be released once all borrows end.
+
+The [quantity study](../benchmarks/src/main.rs) reads a complete batch each time. The original JSON projection keeps one integer per record. Streaming JSON sums the same field without allocating that vector. Postcard walks typed records and checks the end of the sequence. Columnar validates the full frame before reading the selected field. These controls cover valid inputs. JSON can skip unselected fields, so a matching sum alone cannot establish equivalent validation of malformed data.
+
+Use two fresh directories with the same revision and options for each comparison. The CSV keeps the original JSON reference. The offline report also offers the other controls for each operation.
+
+```sh
+python tools/bench.py --index --runs 10 --output target/index-a
+python tools/bench.py --index --runs 10 --output target/index-b
+python tools/bench.py --runs 10 --output target/batch-a
+python tools/bench.py --runs 10 --output target/batch-b
+python tools/report.py --pair target/index-a target/index-b --pair target/batch-a target/batch-b --output target/reads.html
+```
+
+The historical tables below retain their original work and controls. The verifier can replay those complete archives, and the report refuses to pair different case sets.
+
 ## Repeated Rust lookups in 0.2
 
 In 20 fresh processes on the development laptop, an indexed General lookup in a 200-row frame took about **76–78 ns** per record, compared with **777–811 ns** for similarly indexed JSON. A fully decoded vector returned a borrowed copy in **15–16 ns**. Choose a vector when that extra memory is worthwhile. The new index stores 800 bytes of offsets for this frame, compared with 27,200 bytes of borrowed records in the vector. Both keep the source frame alive. These are logical storage sizes on this 64-bit build, excluding container headers and allocator capacity.
@@ -186,11 +210,7 @@ Each study has ten processes and 67,260 measured samples. The short lookup, copy
 
 [Primary table](measurements/index-primary/summary.csv) · [Repeat table](measurements/index-repeat/summary.csv) · [Primary samples](measurements/index-primary/samples.csv.gz) · [Repeat samples](measurements/index-repeat/samples.csv.gz)
 
-```sh
-python tools/bench.py --index --runs 10 --output target/index-a
-python tools/bench.py --index --runs 10 --output target/index-b
-python tools/bench.py --compare target/index-a target/index-b
-```
+Use `python tools/bench.py --compare docs/measurements/index-primary docs/measurements/index-repeat` to check these archived results.
 
 The [inventory pilot](pilot.md) measures Python, Rust relay and JavaScript costs separately from these Rust-only results. The [batching study](batching.md) measures the same selection under different request sizes and separates the first usable rows from complete page time.
 
@@ -255,7 +275,7 @@ The JSON page is 49,681 bytes. Postcard uses 15,777 bytes. Gains against Postcar
 
 ### How does this compare with another binary format?
 
-Of the 224 batch comparisons, 220 have a Postcard baseline. The four quantity scans use only JSON as a control. Across both studies, Custom Serializer won 189 of those 220 comparisons on median elapsed time and Postcard won 23. The other eight had a tie or a different winner on the repeat. **None reached 10× against Postcard in both studies.** Ranking each comparison by the lower of its two gains, the best result came from writing 16 inline records with Fixed at 4.48× / 4.67×. Postcard uses a schema known to both peers and omits the field descriptors.
+In the original studies, 220 of 224 batch comparisons had a Postcard baseline. Those four quantity scans used only JSON as a control. Across both studies, Custom Serializer won 189 of those 220 comparisons on median elapsed time and Postcard won 23. The other eight had a tie or a different winner on the repeat. **None reached 10× against Postcard in both studies.** Ranking each comparison by the lower of its two gains, the best result came from writing 16 inline records with Fixed at 4.48× / 4.67×. Postcard uses a schema known to both peers and omits the field descriptors.
 
 The difference also depends on the operation. For fresh writes all 48 comparisons favored Custom Serializer in both studies. For fresh reads 36 of 48 did. A client that already uses a binary format should measure that path directly.
 
@@ -367,7 +387,7 @@ The [benchmark](../benchmarks/src/main.rs) uses a synthetic inventory page of 1,
 - **Read** creates and drops a fresh vector of complete records. **Refresh** reuses a vector and its fields. Serde uses `Deserialize::deserialize_in_place` with the derive crate's `deserialize_in_place` feature and checks for trailing bytes. All implementations produce the same ownership model.
 - **Borrowed** strings refer to the input. **Owned** strings use independent `String` allocations. **Inline** strings have capacities of 16, 48, 16 and 8 UTF-8 bytes. All readers produce the corresponding Rust type.
 - **Convert and write** starts from the same storage model with owned strings and scaled integers. It builds a projected vector, checks integer narrowing and encodes that vector. **Stream and write** performs the identical conversion through an exact-length iterator. JSON and Postcard use Serde's `collect_seq`. The three row layouts use `encode_iter`. Columnar needs several passes and has no streaming case.
-- **Quantity scan** sums one column. JSON deserializes a projected record containing just that field. Columnar validates the full frame, builds a directory of borrowed slices and iterates the selected column. This comparison includes the different amounts of work the formats require for projection.
+- **Quantity scan** sums one column. See the [current controls](#current-rust-index-and-projection-controls) for the difference between the original projection and the streaming readers.
 
 **Refresh request** starts with an independent client page of owned records and a sender snapshot. The timer includes creating and dropping a fresh message, validating it and updating the client. JSON and Postcard send the full page and deserialize in place. General uses a full frame and `decode_into`. Delta compares the sender's records first. Known delta receives a complete list of changed positions. The two strategies labeled “reuse storage” use the same wire format and retain the rows displaced by the preceding patch. The preflight and warmup steps populate this per-client buffer before measurement. The fresh variants allocate replacements for each request and release the displaced rows. The capped strategy starts discovery and calls `Delta::encode_if_sparse` with a budget of one eighth of the page, rounded down. On exceeding that budget the sender stops discovery and sends a full General frame. This fraction is a benchmark setting. The application chooses its own cutoff. Each trial alternates the inputs and checks both directions before timing. One fractional field changes in zero, one or all rows. With one row the last two cases are identical and measured once. A request uses a fresh revision pair and an existing client vector. These comparisons measure a full refresh strategy against an update strategy. They do not compare competing delta formats. A producer must still supply a stable selection, an exact base and an applicable revision.
 
@@ -375,6 +395,6 @@ The [benchmark](../benchmarks/src/main.rs) uses a synthetic inventory page of 1,
 
 The test creates and verifies frames before timing. Each process rotates the case order and alternates direction. After six warmups it records 101 samples per case, or 51 for 4,096 rows. A one-row sample contains 96 calls and a 16-row sample contains eight. Larger batches use one call per sample. Outputs pass through `black_box`. Times include the codec work and normal result disposal. Only the two explicit conversion cases include model projection. No database, transport or rendering is timed.
 
-The additional binary control is [Postcard 1.1.3](https://docs.rs/postcard/1.1.3/postcard/). It uses a fresh vector or a reusable slice for writes. Both reading paths check for a trailing remainder. It uses the already agreed Rust types without carrying the CSF1 field descriptors. `postcard_x` compares the Postcard median to the row's median within each process. A value below one means Postcard was faster. The column scan omits that control. For updates, `postcard_x` compares against a complete replacement sent with Postcard. For the copy controls it is diagnostic only.
+The additional binary control is [Postcard 1.1.3](https://docs.rs/postcard/1.1.3/postcard/). It uses a fresh vector or a reusable slice for writes. Both reading paths check for a trailing remainder. It uses the already agreed Rust types without carrying the CSF1 field descriptors. `postcard_x` compares the Postcard median to the row's median within each process. A value below one means Postcard was faster. The original 0.1 quantity scans omitted that control. For updates, `postcard_x` compares against a complete replacement sent with Postcard. For the copy controls it is diagnostic only.
 
 The summary reports the median of the per-process medians. `p95_ns` is the median of per-process nearest-rank p95s. Ratios divide the JSON statistic by the corresponding binary statistic within each process before taking the median of those ratios. The result can differ from dividing the two displayed times. The minimum and count of runs at or above 10× expose variability. All byte counts include headers and descriptors.

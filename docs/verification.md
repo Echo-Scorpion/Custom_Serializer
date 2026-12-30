@@ -4,7 +4,7 @@ The [first](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1), [secon
 
 ## Paired timing evidence
 
-Run `python -B -m unittest tools.test_tools` to check the benchmark and distribution tools. A synthetic comparison includes a ratio just below 10× that rounds to 10 at ordinary display precision. The [offline report](performance.md#inspect-two-studies-together) must retain the miss, check the summary against the raw samples, reject repeated processes and distinguish JSON from Postcard at both percentiles. CI also renders a checked study from the source tree.
+Run `python -B -m unittest tools.test_tools` to check the benchmark and distribution tools. A synthetic comparison includes a ratio just below 10× that rounds to 10 at ordinary display precision. The [offline report](performance.md#inspect-two-studies-together) must retain the miss, check the summary against the raw samples, reject repeated processes and distinguish JSON from Postcard at both percentiles. In a second test, JSON and Postcard trade places between processes. Each reaches 10× separately while the fastest available control yields 9×. The tests also check the cap at 25 and 26 changes on a 200-row page and preserve older studies with a single control. CI also renders a checked study from the source tree.
 
 ## Checked Rust refreshes
 
@@ -15,6 +15,8 @@ Run `cargo test --locked -p serializer-bench --bin serializer-pages approval` fo
 Run `cargo test --all-features --test column_input` for dense and little-endian inputs, malformed presence and offset buffers, limit failures and recovery. The generated Python consumer builds the complete v1 fixture from packed columns. It has to match the golden bytes and pass independent Rust and TypeScript reads. Run `python tools/bench.py --columns --runs 1 --output target/columns-smoke` and `python tools/bench.py --verify target/columns-smoke` to check the 150 cases, including every control. The release-mode harness checks complete frames against the row writer before timing.
 
 ## Prepared pages
+
+Run `python tools/bench.py --index --runs 1 --output target/index-smoke` and `python tools/bench.py --verify target/index-smoke` for all 125 index cases. The Postcard control checks the count, row boundaries and trailing bytes. Tests cover selection lengths on both sides of the 127-row count prefix boundary. The batch benchmark checks that streaming JSON and Postcard totals agree with the original JSON projection, Columnar view and input records. Fresh measurements require every control. Verification can also replay the two complete historical grids with their original summaries.
 
 Run `python tools/bench.py --pages --runs 1 --output target/pages-smoke` and `python tools/bench.py --verify target/pages-smoke` for the same check as CI. Use an unused destination. The executable compares each output with its ordinary encoder before timing. It checks sorted, shuffled and repeated positions and verifies the original and updated bytes after a replacement. Timings on shared runners have no speed threshold.
 
@@ -96,6 +98,6 @@ The [CI workflow](../.github/workflows/ci.yml) runs on public branch pushes and 
 | Portable on Linux | Python 3.13, Node 24, Ruff, `python -B -m unittest tools.test_tools`, cross-language vectors, types, benchmark checks, offline report, extracted source, seven archived study pairs, installed packages and the Chrome replay. |
 | Native on Linux and Windows | Native formatting and Clippy, client installation, pilot checks and browser replay with Python 3.13 and Chrome on Linux or Python 3.14 and Edge on Windows. |
 
-Choose **Actions → CI → Run workflow** on the revision to check for an extended run. This adds an eighth job for Windows with Python 3.13. It also exercises the stress corpus and installed consumers, verifies quick, index, single-record and change-budget smoke results, and rebuilds all three native wheels from extracted source. Each runner verifies its own bundle without uploading it. The version argument selects the local rebuild checks and creates no Git tag.
+Choose **Actions → CI → Run workflow** on the revision to check for an extended run. This adds an eighth job for Windows with Python 3.13. It also exercises the stress corpus and installed consumers, verifies quick, single-record and change-budget smoke results, and rebuilds all three native wheels from extracted source. Each runner verifies its own bundle without uploading it. The version argument selects the local rebuild checks and creates no Git tag.
 
 Record the commit and the jobs that actually ran. Skipped jobs provide no test result. Timings on shared runners have no speed threshold. See [cross-platform assembly](development.md#verify-the-release-across-platforms) for comparing complete bundles separately.

@@ -250,7 +250,13 @@ function draw() {
     fragment.append(group);
   }
   byId("cases").replaceChildren(fragment);
-  byId("basis").textContent = panel.note;
+  let basis = panel.note;
+  if (control.value === "Fastest format") {
+    const names = list.some(item => item.row.controls["Streaming JSON"])
+      ? "JSON, streaming JSON and Postcard" : "JSON and Postcard";
+    basis += " Each process compares " + names + " and uses the lowest time at each percentile. There is no single control byte count.";
+  }
+  byId("basis").textContent = basis;
   byId("design").textContent = "2 studies · " + panel.runs + " processes per study";
   const links = byId("sources");
   links.replaceChildren();

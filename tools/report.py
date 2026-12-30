@@ -23,8 +23,7 @@ DESCRIPTIONS = {
     "exclusive": "Mutate and apply edit one owner’s batch. Staged and apply start with a prepared patch. Discovery is excluded.",
     "revisions": "Compare revision messages from ordinary records and prepared inputs with the same changed positions.",
     "index": "Lookup reads one record from the indexed input. Page and serialize page return the last 16 records or fewer. Bytes show the input for lookup and the output for pages.",
-    "update": "JSON and Postcard send full replacements. Known deltas begin with a list of changed positions.",
-    "scan": "Aggregate quantities without materializing all rows. This test has no Postcard control.",
+    "scan": "Sum quantities from the full input. JSON projects one field. Streaming JSON avoids a vector. Postcard walks borrowed records. Columnar validates every column. Older studies only include the original JSON control.",
     "inline": "Inline strings use a fixed capacity. Keep these results separate from heap-owned and borrowed text.",
     "owned": "Read allocates owned strings. Refresh can reuse existing storage.",
     "borrow": "Decoded text borrows from the original frame. Write and reuse have different allocation costs.",
@@ -41,24 +40,41 @@ def values(times, key):
     ]
 
 
-def reference(times, key, control):
-    # Divide within each process before combining runs. Never take the
-    # ratio of two independently rounded summaries to determine a pass.
-    ratios = [
-        [
-            Fraction(total * bench.calls(key), data[key][trial] * bench.calls(control))
-            for trial, total in data[control].items()
-        ]
-        for data in (times.medians, times.highs)
-    ]
-    return paired_score(values(times, control), ratios)
+def reference(times, key, control, *alternatives):
+    # A different format can be fastest at each percentile in each process.
+    # Normalize first. Round only after the paired decision.
+    durations = []
+    ratios = []
+    for data in (times.medians, times.highs):
+        best = {
+            trial: min(
+                Fraction(data[ref][trial], bench.calls(ref))
+                for ref in (control, *alternatives)
+            )
+            for trial in data[key]
+        }
+        durations.append(float(typical(list(best.values()))))
+        ratios.append(
+            [
+                elapsed * bench.calls(key) / data[key][trial]
+                for trial, elapsed in best.items()
+            ]
+        )
+    size = None if alternatives else times.sizes[control]
+    return paired_score([*durations, size], ratios)
+
+
+def format_controls(keys, key):
+    yield "JSON", (*key[:3], "json")
+    if (*key[:3], "postcard") in keys:
+        yield "Postcard", (*key[:3], "postcard")
+    if key[0] == "scan" and (*key[:3], "json_stream") in keys:
+        yield "Streaming JSON", (*key[:3], "json_stream")
 
 
 def controls(keys, key):
     scope, n, task, variant = key
-    yield "JSON", (*key[:3], "json")
-    if (*key[:3], "postcard") in keys:
-        yield "Postcard", (*key[:3], "postcard")
+    yield from format_controls(keys, key)
     if scope == "columns" and variant not in ("general", "columnar"):
         yield "Columnar from rows", bench.row_writer(key)
     if scope == "approval" and task.startswith("adjust_"):
@@ -96,6 +112,41 @@ def controls(keys, key):
         )
 
 
+def comparisons(a, b, key):
+    keys = a.sizes.keys()
+    scores = {
+        name: [reference(data, key, ref) for data in (a, b)]
+        for name, ref in controls(keys, key)
+    }
+    formats = [ref for _, ref in format_controls(keys, key)]
+    if len(formats) > 1:
+        scores["Fastest format"] = [reference(data, key, *formats) for data in (a, b)]
+    return scores
+
+
+def describe(key, sweep):
+    scope, n, task, variant = key
+    if scope != "update":
+        suffix = " · single" if task.startswith(("direct_", "vector_")) else ""
+        return scope.capitalize() + suffix, DESCRIPTIONS[scope]
+
+    prefix = "Change sweep · " if sweep else "Update · "
+    if variant == "general":
+        return (
+            prefix + "full replacement",
+            "Each format writes the entire page and refreshes an existing client.",
+        )
+    if variant == "capped" and bench.capped_payload(n, task) == "general":
+        return (
+            prefix + "adaptive fallback",
+            "Discovery exceeds one eighth of the page. The sender stops and writes a full General frame. JSON and Postcard send a full page immediately.",
+        )
+    return (
+        prefix + "delta against full",
+        "JSON and Postcard replace the full page. Known deltas start with changed positions. Reuse retains displaced rows. Capped discovery stays within one eighth of the page.",
+    )
+
+
 def pairs(inputs):
     panels = {}
     seen = set()
@@ -113,18 +164,14 @@ def pairs(inputs):
             scope, n, task, variant = key
             if variant in bench.CONTROLS:
                 continue
-            title = scope.capitalize()
-            if task.startswith(("direct_", "vector_")):
-                title += " · single"
-            if sweep:
-                title += " · change sweep"
+            title, note = describe(key, sweep)
             if title in panels:
                 raise ValueError("overlapping study groups")
             panel = groups.setdefault(
                 title,
                 dict(
                     title=title,
-                    note=DESCRIPTIONS[scope],
+                    note=note,
                     runs=left[0]["runs"],
                     quick=quick,
                     rows=[],
@@ -137,10 +184,7 @@ def pairs(inputs):
                     "n": int(n),
                     "variant": variant,
                     "values": [values(data, key) for data in (a, b)],
-                    "controls": {
-                        name: [reference(data, key, ref) for data in (a, b)]
-                        for name, ref in controls(keys, key)
-                    },
+                    "controls": comparisons(a, b, key),
                 }
             )
             if scope == "index":

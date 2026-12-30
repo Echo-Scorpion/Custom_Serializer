@@ -1957,12 +1957,95 @@ class Evidence(unittest.TestCase):
             self.assertEqual(reference["Postcard"][1]["pass"], [True, False])
             self.assertEqual(reference["Postcard"][1]["gain"], [10, 9.999995])
             scan = next(r for r in rows if r["task"] == "quantity")
-            self.assertNotIn("Postcard", scan["controls"])
+            self.assertEqual(scan["controls"]["Postcard"][0]["pass"], [True, True])
+            self.assertEqual(scan["controls"]["Streaming JSON"][0]["gain"], [1, 1])
             with self.assertRaisesRegex(ValueError, "same samples"):
                 report.pairs([(a, a)])
             (b / "summary.csv").write_text("changed", encoding="ascii")
             with self.assertRaisesRegex(ValueError, "summary disagrees"):
                 report.pairs([(a, b)])
+
+    def test_report_pairs_the_fastest_format_per_process_and_percentile(self):
+        from tools import report
+
+        # Both named controls hit tenfold when assessed separately.
+        # Each wins a different run at the median and a different one at p95.
+        def records(scale):
+            for trial in (1, 2):
+                for row in self.samples():
+                    row[0] = trial
+                    mid, tail = {
+                        "json": (90, 220) if trial == 1 else (110, 180),
+                        "postcard": (110, 180) if trial == 1 else (90, 220),
+                        "json_stream": (70, 160),
+                    }.get(row[4], (10, 20))
+                    row[-1] = scale * (tail if row[-2] == 10 else mid)
+                    yield row
+
+        with tempfile.TemporaryDirectory() as temp:
+            first = self.write_study(Path(temp) / "a", list(records(1)))
+            second = self.write_study(Path(temp) / "b", list(records(2)))
+            groups = {p["title"]: p["rows"] for p in report.pairs([(first, second)])}
+
+        row = next(
+            r
+            for r in groups["Borrow"]
+            if r["task"] == "write" and r["variant"] == "general"
+        )
+        refs = row["controls"]
+        for named in ("JSON", "Postcard"):
+            self.assertTrue(all(v["pass"] == [True, True] for v in refs[named]))
+        for scale, score in enumerate(refs["Fastest format"], start=1):
+            self.assertEqual(score["gain"], [9, 9])
+            self.assertEqual(score["pass"], [False, False])
+            self.assertEqual(score["runs"], [0, 0])
+            self.assertEqual(score["values"], [90 * scale, 180 * scale, None])
+        scan = groups["Scan"][0]["controls"]["Fastest format"]
+        self.assertTrue(all(x["gain"] == [7, 8] for x in scan))
+        self.assertEqual(len(groups["Update · full replacement"]), 3)
+        self.assertEqual(len(groups["Update · delta against full"]), 14)
+        fallback = groups["Update · adaptive fallback"]
+        self.assertEqual(
+            [(r["variant"], r["task"]) for r in fallback], [("capped", "all_changed")]
+        )
+        self.assertEqual(sum(len(rows) for rows in groups.values()), 74)
+
+    def test_fastest_format_uses_only_available_format_controls(self):
+        from tools import report
+
+        # A copy is not a format. A legacy archive can have JSON alone.
+        key = ("borrow", "1", "write", "general")
+        timings = {"json": 11_000, "general": 1_100, "copy_frame": 1}
+
+        def scores():
+            data = {(*key[:3], name): {1: ns} for name, ns in timings.items()}
+            times = bench.ProcessTimes(
+                dict.fromkeys(data, 111), data, data, dict.fromkeys(data, 101)
+            )
+            return report.comparisons(times, times, key)
+
+        self.assertEqual(list(scores()), ["JSON"])
+        timings["postcard"] = 11_001
+        self.assertEqual(scores()["Fastest format"][0]["pass"], [True, True])
+        # Display precision cannot distinguish these durations.
+        timings.update(general=10**17, json=10**18, postcard=10**18 - 1)
+        decision = scores()["Fastest format"][0]
+        self.assertEqual(decision["gain"], [10.0, 10.0])
+        self.assertEqual(decision["pass"], [False, False])
+
+    def test_capped_update_groups_by_actual_message_at_the_cutoff(self):
+        from tools import report
+
+        for placement in ("first", "last", "spread"):
+            for k, group in ((25, "delta against full"), (26, "adaptive fallback")):
+                key = ("update", "200", f"{placement}_{k}", "capped")
+                title, _ = report.describe(key, sweep=True)
+                self.assertEqual(title, "Change sweep · " + group)
+        for rows, group in (("1", "adaptive fallback"), ("16", "delta against full")):
+            title, _ = report.describe(
+                ("update", rows, "one_changed", "capped"), sweep=False
+            )
+            self.assertEqual(title, "Update · " + group)
 
     def test_offline_report_is_self_contained_and_does_not_replace_another_file(self):
         from tools import report
@@ -2063,9 +2146,53 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "single-record"):
             self.report(records(True))
 
+    def test_projection_controls_check_source_bytes_and_complete_grids(self):
+        rows = list(self.samples())
+        scans = [r for r in rows if r[1] == "scan"]
+        self.assertEqual(
+            {r[4] for r in scans}, {"json", "json_stream", "postcard", "columnar"}
+        )
+        for codec in ("postcard", "json_stream", "columnar"):
+            with self.subTest(codec=codec):
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    self.report(
+                        r for r in rows if not (r[1] == "scan" and r[4] == codec)
+                    )
+                with self.assertRaisesRegex(ValueError, "scan"):
+                    self.report(
+                        [*r[:5], r[5] + 1, *r[6:]]
+                        if r[1] == "scan" and r[4] == codec
+                        else r
+                        for r in rows
+                    )
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.report(
+                r for r in rows if r[1] != "scan" or r[4] in ("json", "columnar")
+            )
+
+    def test_previous_archives_retain_their_actual_controls(self):
+        from tools import report
+
+        for path, scope in (("primary", "scan"), ("index-primary", "index")):
+            with self.subTest(scope=scope):
+                folder = package.ROOT / "docs" / "measurements" / path
+                _, samples = bench.verified_study(folder)
+                keys = samples.sizes.keys()
+                self.assertTrue(any(key[0] == scope for key in keys))
+                for key in keys:
+                    if key[0] == scope and key[3] not in bench.CONTROLS:
+                        self.assertEqual(
+                            list(report.controls(keys, key)),
+                            [("JSON", (*key[:3], "json"))],
+                        )
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    list(bench.summarize(folder / "samples.csv.gz"))
+
     def test_index_audit_matches_wire_sizes_and_does_not_count_a_cached_vector(self):
         cases = list(bench.index_cases())
-        self.assertEqual(len(cases), 76)
+        self.assertEqual(len(cases), 125)
+        self.assertEqual(sum(key[3] == "postcard" for key in cases), 30)
+        self.assertIn(("index", "500", "page", "postcard"), cases)
 
         def records(bad=False):
             for key in cases:
@@ -2078,16 +2205,33 @@ class Evidence(unittest.TestCase):
                     else 1
                 )
                 size = 500 if op in ("page", "serialize_page") and int(n) > 16 else 1000
-                if bad and op == "serialize_page":
+                if bad and op == "serialize_page" and codec == "postcard":
                     size += 1
                 for i in range(51 if n == "4096" else 101):
                     yield [1, *key, size, batch, i, 100 if codec == "json" else 10]
 
         rows = self.report(records())
         paired = bench.compare(rows, rows)
-        self.assertEqual(paired["index", "all"], (48, 48, 48, 48))
+        self.assertEqual(paired["index", "all"], (60, 60, 60, 60))
+        self.assertTrue(
+            all(r["postcard_x"] == 1 for r in rows if r["codec"] == "general")
+        )
+        for omit in (
+            lambda row: row[4] == "postcard",
+            lambda row: row[2] == "500",
+            lambda row: row[3] == "scan" and row[4] == "postcard",
+        ):
+            with self.assertRaisesRegex(ValueError, "missing"):
+                self.report(r for r in records() if not omit(r))
         with self.assertRaisesRegex(ValueError, "index"):
             self.report(records(True))
+        # Two matching but incorrect lengths must not pass as a valid selection.
+        whole = list(records())
+        for row in whole:
+            if row[2] == "500" and row[4] == "postcard":
+                row[5] = 1000
+        with self.assertRaisesRegex(ValueError, "index"):
+            self.report(whole)
 
         from tools import report
 
@@ -2101,6 +2245,7 @@ class Evidence(unittest.TestCase):
             self.assertFalse(panel["quick"])
             self.assertEqual(panel["unit"], "source rows")
             for row in panel["rows"]:
+                self.assertIn("Postcard", row["controls"])
                 n = row["n"]
                 self.assertEqual(row["samples"], 51 if n == 4096 else 101)
                 if row["task"] in ("page", "serialize_page"):
