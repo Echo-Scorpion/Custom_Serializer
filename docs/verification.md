@@ -4,7 +4,7 @@ The [first](https://github.com/Echo-Scorpion/Custom_Serializer/issues/1), [secon
 
 ## Paired timing evidence
 
-Run `python -B -m unittest tools.test_tools` to check the benchmark and distribution tools. A synthetic comparison includes a ratio just below 10× that rounds to 10 at ordinary display precision. The [offline report](performance.md#inspect-two-studies-together) must retain the miss, check the summary against the raw samples, reject repeated processes and distinguish JSON from Postcard at both percentiles. CI also renders a checked study from the source tree.
+Run `python -B -m unittest tools.test_tools` to check the benchmark and distribution tools. A synthetic comparison includes a ratio just below 10× that rounds to 10 at ordinary display precision. The [offline report](performance.md#inspect-two-studies-together) must retain the miss, check the summary against the raw samples, reject repeated processes and distinguish JSON from Postcard at both percentiles. In a second test, JSON and Postcard trade places between processes. Each reaches 10× separately while the fastest available control yields 9×. The tests also check the cap at 25 and 26 changes on a 200-row page and preserve older studies with a single control. CI also renders a checked study from the source tree.
 
 ## Checked Rust refreshes
 

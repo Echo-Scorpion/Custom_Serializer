@@ -1965,6 +1965,88 @@ class Evidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "summary disagrees"):
                 report.pairs([(a, b)])
 
+    def test_report_pairs_the_fastest_format_per_process_and_percentile(self):
+        from tools import report
+
+        # Both named controls hit tenfold when assessed separately.
+        # Each wins a different run at the median and a different one at p95.
+        def records(scale):
+            for trial in (1, 2):
+                for row in self.samples():
+                    row[0] = trial
+                    mid, tail = {
+                        "json": (90, 220) if trial == 1 else (110, 180),
+                        "postcard": (110, 180) if trial == 1 else (90, 220),
+                        "json_stream": (70, 160),
+                    }.get(row[4], (10, 20))
+                    row[-1] = scale * (tail if row[-2] == 10 else mid)
+                    yield row
+
+        with tempfile.TemporaryDirectory() as temp:
+            first = self.write_study(Path(temp) / "a", list(records(1)))
+            second = self.write_study(Path(temp) / "b", list(records(2)))
+            groups = {p["title"]: p["rows"] for p in report.pairs([(first, second)])}
+
+        row = next(
+            r
+            for r in groups["Borrow"]
+            if r["task"] == "write" and r["variant"] == "general"
+        )
+        refs = row["controls"]
+        for named in ("JSON", "Postcard"):
+            self.assertTrue(all(v["pass"] == [True, True] for v in refs[named]))
+        for scale, score in enumerate(refs["Fastest format"], start=1):
+            self.assertEqual(score["gain"], [9, 9])
+            self.assertEqual(score["pass"], [False, False])
+            self.assertEqual(score["runs"], [0, 0])
+            self.assertEqual(score["values"], [90 * scale, 180 * scale, None])
+        scan = groups["Scan"][0]["controls"]["Fastest format"]
+        self.assertTrue(all(x["gain"] == [7, 8] for x in scan))
+        self.assertEqual(len(groups["Update · full replacement"]), 3)
+        self.assertEqual(len(groups["Update · delta against full"]), 14)
+        fallback = groups["Update · adaptive fallback"]
+        self.assertEqual(
+            [(r["variant"], r["task"]) for r in fallback], [("capped", "all_changed")]
+        )
+        self.assertEqual(sum(len(rows) for rows in groups.values()), 74)
+
+    def test_fastest_format_uses_only_available_format_controls(self):
+        from tools import report
+
+        # A copy is not a format. A legacy archive can have JSON alone.
+        key = ("borrow", "1", "write", "general")
+        timings = {"json": 11_000, "general": 1_100, "copy_frame": 1}
+
+        def scores():
+            data = {(*key[:3], name): {1: ns} for name, ns in timings.items()}
+            times = bench.ProcessTimes(
+                dict.fromkeys(data, 111), data, data, dict.fromkeys(data, 101)
+            )
+            return report.comparisons(times, times, key)
+
+        self.assertEqual(list(scores()), ["JSON"])
+        timings["postcard"] = 11_001
+        self.assertEqual(scores()["Fastest format"][0]["pass"], [True, True])
+        # Display precision cannot distinguish these durations.
+        timings.update(general=10**17, json=10**18, postcard=10**18 - 1)
+        decision = scores()["Fastest format"][0]
+        self.assertEqual(decision["gain"], [10.0, 10.0])
+        self.assertEqual(decision["pass"], [False, False])
+
+    def test_capped_update_groups_by_actual_message_at_the_cutoff(self):
+        from tools import report
+
+        for placement in ("first", "last", "spread"):
+            for k, group in ((25, "delta against full"), (26, "adaptive fallback")):
+                key = ("update", "200", f"{placement}_{k}", "capped")
+                title, _ = report.describe(key, sweep=True)
+                self.assertEqual(title, "Change sweep · " + group)
+        for rows, group in (("1", "adaptive fallback"), ("16", "delta against full")):
+            title, _ = report.describe(
+                ("update", rows, "one_changed", "capped"), sweep=False
+            )
+            self.assertEqual(title, "Update · " + group)
+
     def test_offline_report_is_self_contained_and_does_not_replace_another_file(self):
         from tools import report
 

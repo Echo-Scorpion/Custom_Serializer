@@ -20,6 +20,7 @@ This preview preserves the v1 bytes. See [issue #5](https://github.com/Echo-Scor
 - Use a Python receiver to accept exact repeats and copy independent row dictionaries for all or part of a verified snapshot.
 - Approve named snapshots synchronously with `accept_checked` in Python or `acceptChecked` in TypeScript. Inspect the proposed replacements before advancing. Reuse the retained row sequence on an empty delta.
 - Choose `codec.receiver(stream, sparse=True)` in Python to reduce copying when keeping large, mostly unchanged pages. The flat receiver stays the default. The [refresh study](docs/pilot.md#measure-checked-refreshes) includes both storage options for JSON and MessagePack as well.
+- Compare Rust results with the fastest available format control in each process at both percentiles. The [offline report](docs/performance.md#inspect-two-studies-together) separates full replacements, deltas and adaptive fallbacks.
 - Compare indexed reads and quantity scans with Postcard. The [benchmark report](docs/performance.md#current-rust-index-and-projection-controls) also adds streaming JSON for quantity scans and preserves older comparisons.
 - Compare checked and trusted writers, packed column input and application approval costs with the [pilot](docs/pilot.md). The refresh study checks ordered keys and eight totals on each delivery.
 - Send authorized page and snapshot selections to blocking Rust writers with bounded vectored I/O. Indexed reads now advance before running adapters, even when skipping backward.

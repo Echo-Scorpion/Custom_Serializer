@@ -165,6 +165,16 @@ def calls(key):
     return CALLS_PER_SAMPLE.get(key[1], 1)
 
 
+def capped_payload(rows, operation):
+    """Mirror the benchmark's discovery limit, including the last allowed change."""
+    count = int(rows)
+    if operation.startswith(("first_", "spread_", "last_")):
+        changes = int(operation.split("_")[1])
+    else:
+        changes = {"unchanged": 0, "one_changed": 1, "all_changed": count}[operation]
+    return "delta" if changes <= count // 8 else "general"
+
+
 def sweep_cases():
     # Exercise both sides of the 25-row cutoff, including late discovery.
     for n in (
@@ -342,14 +352,7 @@ def load_samples(path, *, allow_legacy=False):
             if sizes[key] != sizes[(*key[:3], "delta")]:
                 raise ValueError("delta size differs between equivalent strategies")
         if key[3] == "capped":
-            count = int(key[1])
-            if sweep:
-                changes = int(key[2].split("_")[1])
-            else:
-                changes = {"unchanged": 0, "one_changed": 1, "all_changed": count}[
-                    key[2]
-                ]
-            selected = "delta" if changes <= count // 8 else "general"
+            selected = capped_payload(key[1], key[2])
             if sizes[key] != sizes[(*key[:3], selected)]:
                 raise ValueError("capped strategy selected an unexpected payload size")
         expected = 11 if quick else (51 if key[1] == "4096" else 101)
